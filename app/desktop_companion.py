@@ -50,6 +50,14 @@ SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
 SM_CXVIRTUALSCREEN = 78
 SM_CYVIRTUALSCREEN = 79
+SM_CXSCREEN = 0
+SM_CYSCREEN = 1
+MONITORINFOF_PRIMARY = 1
+GA_ROOT = 2
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+
+ScreenBounds = tuple[int, int, int, int]
 
 APP_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = APP_DIR.parent
@@ -68,6 +76,41 @@ ENVIRONMENT_SETTING_FIELDS = [
     ("humidity_warning_low_percent", "重点低湿(≤下限)", "%"),
     ("humidity_warning_high_percent", "重点高湿(≥上限)", "%"),
 ]
+
+
+def _window_center_is_on_screen(
+    position: tuple[int, int],
+    window_size: tuple[int, int],
+    screens: list[ScreenBounds],
+) -> bool:
+    '''Return whether the restored window belongs to a currently connected screen.'''
+
+    x, y = position
+    width, height = window_size
+    center_x = x + width // 2
+    center_y = y + height // 2
+    return any(left <= center_x < right and top <= center_y < bottom for left, top, right, bottom in screens)
+
+
+def _center_window_in_bounds(window_size: tuple[int, int], bounds: ScreenBounds) -> tuple[int, int]:
+    '''Calculate the top-left coordinate that centers a window in the given bounds.'''
+
+    width, height = window_size
+    left, top, right, bottom = bounds
+    return left + (right - left - width) // 2, top + (bottom - top - height) // 2
+
+
+def _resolve_restored_position(
+    saved_position: tuple[int, int],
+    window_size: tuple[int, int],
+    screens: list[ScreenBounds],
+    primary_screen: ScreenBounds,
+) -> tuple[int, int]:
+    '''Keep a valid saved position, otherwise fall back to the primary-screen center.'''
+
+    if _window_center_is_on_screen(saved_position, window_size, screens):
+        return saved_position
+    return _center_window_in_bounds(window_size, primary_screen)
 
 
 class DesktopCompanion:
@@ -137,6 +180,8 @@ class DesktopCompanion:
 
         self.drag_x = 0
         self.drag_y = 0
+        self.drag_window_x = 0
+        self.drag_window_y = 0
         self.was_dragged = False
         self.hearts: list[dict[str, Any]] = []
         self.animating_hearts = False
@@ -411,13 +456,21 @@ class DesktopCompanion:
         _left, _top, right, bottom = self._virtual_screen_bounds()
         x = right - self.canvas_w - 80
         y = bottom - self.canvas_h - 80
+        saved_position: tuple[int, int] | None = None
         if POSITION_FILE.exists():
             try:
                 data = json.loads(POSITION_FILE.read_text(encoding="utf-8"))
-                x = int(data.get("x", x))
-                y = int(data.get("y", y))
-            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                saved_position = (int(data["x"]), int(data["y"]))
+            except (OSError, KeyError, ValueError, TypeError, json.JSONDecodeError):
                 pass
+        if saved_position is not None:
+            screens, primary_screen = self._screen_layout()
+            x, y = _resolve_restored_position(
+                saved_position,
+                (self.canvas_w, self.canvas_h),
+                screens,
+                primary_screen,
+            )
         x, y = self._clamp_position(x, y)
         self._apply_window_geometry(x, y)
 
@@ -439,7 +492,55 @@ class DesktopCompanion:
         )
 
     def _apply_window_geometry(self, x: int, y: int) -> None:
+        if self._apply_native_window_geometry(self.root, x, y, self.canvas_w, self.canvas_h):
+            return
         self.root.geometry(f"{self.canvas_w}x{self.canvas_h}{self._geometry_offset(x, y)}")
+
+    @staticmethod
+    def _apply_native_window_geometry(
+        window: tk.Misc,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+    ) -> bool:
+        """Place a Tk window at absolute virtual-screen coordinates on Windows."""
+
+        if not sys.platform.startswith("win"):
+            return False
+        try:
+            window.update_idletasks()
+            user32 = ctypes.windll.user32
+            get_ancestor = user32.GetAncestor
+            get_ancestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            get_ancestor.restype = ctypes.c_void_p
+            tk_window = ctypes.c_void_p(int(window.winfo_id()))
+            top_level_window = get_ancestor(tk_window, GA_ROOT) or tk_window
+
+            set_window_pos = user32.SetWindowPos
+            set_window_pos.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            set_window_pos.restype = ctypes.c_int
+            return bool(
+                set_window_pos(
+                    top_level_window,
+                    None,
+                    int(x),
+                    int(y),
+                    int(width),
+                    int(height),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            )
+        except Exception:
+            return False
 
     def _virtual_screen_bounds(self) -> tuple[int, int, int, int]:
         if sys.platform.startswith("win"):
@@ -464,22 +565,90 @@ class DesktopCompanion:
             pass
         return 0, 0, int(self.root.winfo_screenwidth()), int(self.root.winfo_screenheight())
 
+    def _screen_layout(self) -> tuple[list[ScreenBounds], ScreenBounds]:
+        """Return connected monitor bounds and the primary-monitor bounds."""
+
+        if sys.platform.startswith("win"):
+            try:
+                user32 = ctypes.windll.user32
+
+                class Rect(ctypes.Structure):
+                    _fields_ = [
+                        ("left", ctypes.c_long),
+                        ("top", ctypes.c_long),
+                        ("right", ctypes.c_long),
+                        ("bottom", ctypes.c_long),
+                    ]
+
+                class MonitorInfo(ctypes.Structure):
+                    _fields_ = [
+                        ("cbSize", ctypes.c_ulong),
+                        ("rcMonitor", Rect),
+                        ("rcWork", Rect),
+                        ("dwFlags", ctypes.c_ulong),
+                    ]
+
+                screens: list[ScreenBounds] = []
+                primary_screen: ScreenBounds | None = None
+                callback_type = ctypes.WINFUNCTYPE(
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.POINTER(Rect),
+                    ctypes.c_ssize_t,
+                )
+
+                def collect_monitor(monitor: int, _dc: int, _rect: Any, _data: int) -> int:
+                    nonlocal primary_screen
+                    info = MonitorInfo()
+                    info.cbSize = ctypes.sizeof(MonitorInfo)
+                    if user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                        rect = info.rcMonitor
+                        bounds = (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+                        screens.append(bounds)
+                        if info.dwFlags & MONITORINFOF_PRIMARY:
+                            primary_screen = bounds
+                    return 1
+
+                callback = callback_type(collect_monitor)
+                if user32.EnumDisplayMonitors(None, None, callback, 0) and screens:
+                    return screens, primary_screen or self._primary_screen_bounds()
+            except Exception:
+                pass
+
+        virtual_screen = self._virtual_screen_bounds()
+        return [virtual_screen], self._primary_screen_bounds()
+
+    def _primary_screen_bounds(self) -> ScreenBounds:
+        if sys.platform.startswith("win"):
+            try:
+                user32 = ctypes.windll.user32
+                width = int(user32.GetSystemMetrics(SM_CXSCREEN))
+                height = int(user32.GetSystemMetrics(SM_CYSCREEN))
+                if width > 0 and height > 0:
+                    return 0, 0, width, height
+            except Exception:
+                pass
+        return 0, 0, int(self.root.winfo_screenwidth()), int(self.root.winfo_screenheight())
+
     @staticmethod
     def _geometry_offset(x: int, y: int) -> str:
         return f"{int(x):+d}{int(y):+d}"
 
     def _on_press(self, event: tk.Event) -> None:
-        self.drag_x = int(event.x)
-        self.drag_y = int(event.y)
+        self.drag_x = int(event.x_root)
+        self.drag_y = int(event.y_root)
+        self.drag_window_x = self.root.winfo_x()
+        self.drag_window_y = self.root.winfo_y()
         self.was_dragged = False
 
     def _on_drag(self, event: tk.Event) -> None:
-        dx = int(event.x) - self.drag_x
-        dy = int(event.y) - self.drag_y
+        dx = int(event.x_root) - self.drag_x
+        dy = int(event.y_root) - self.drag_y
         if abs(dx) > DRAG_DEAD_ZONE or abs(dy) > DRAG_DEAD_ZONE:
             self.was_dragged = True
-        x, y = self._clamp_position(self.root.winfo_x() + dx, self.root.winfo_y() + dy)
-        self.root.geometry(self._geometry_offset(x, y))
+        x, y = self._clamp_position(self.drag_window_x + dx, self.drag_window_y + dy)
+        self._apply_window_geometry(x, y)
 
     def _on_release(self, _event: tk.Event) -> None:
         self._save_position()
