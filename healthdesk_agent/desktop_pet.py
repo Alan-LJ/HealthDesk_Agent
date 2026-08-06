@@ -1,0 +1,1459 @@
+"""Xiao Ling desktop companion for the focused HealthDesk MVP.
+
+The current character, chat, reminder and animation shell is retained. Camera
+use is intentionally limited to local PositionDetect-style posture scoring.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import threading
+import time
+import tkinter as tk
+import base64
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
+
+from tkinter import messagebox, ttk
+
+from .companion import (
+    CHAT_ROLE_LABELS,
+    CompanionPetBase,
+    calculate_bubble_placement,
+    save_config,
+)
+from .posture import (
+    CameraPostureWorker,
+    CalibrationData,
+    PostureMonitorConfig,
+    PostureSnapshot,
+    discover_cameras,
+)
+
+
+@dataclass(slots=True)
+class PetAction:
+    emotion: str = "calm"
+    animation: str = "idle"
+    message: str = "我在呀，会陪你一起留意工作和身体状态。"
+    priority: int = 1
+    interruptible: bool = True
+    reason: str = "startup"
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> "PetAction":
+        return cls(
+            emotion=str(value.get("emotion", "calm")),
+            animation=str(value.get("animation", "idle")),
+            message=str(value.get("message", "状态已经更新啦。"))[:240],
+            priority=max(0, min(int(value.get("priority", 1)), 5)),
+            interruptible=bool(value.get("interruptible", True)),
+            reason=str(value.get("reason", "agent")),
+        )
+
+    def frame_state(self) -> str:
+        if self.reason == "api_offline":
+            return "failed"
+        if self.priority >= 5 or self.emotion == "alert":
+            return "review"
+        return {
+            "idle": "idle",
+            "wave": "waving",
+            "breathe": "waiting",
+            "stretch": "jumping",
+            "drink": "waving",
+            "alert": "review",
+        }.get(self.animation, "idle")
+
+
+CHINA_STANDARD_TIME = timezone(timedelta(hours=8), name="Asia/Shanghai")
+
+
+def _local_time_label(value: Any) -> str:
+    if not value:
+        return "等待数据"
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(CHINA_STANDARD_TIME).strftime("%H:%M:%S")
+    except (TypeError, ValueError):
+        return "时间未知"
+
+
+def build_health_dashboard_view(snapshot: dict[str, Any]) -> dict[str, str]:
+    """Convert the deterministic Agent snapshot into user-facing metric text."""
+
+    quality_labels = {"high": "高", "medium": "中", "low": "低", "unknown": "未知"}
+    ppg = snapshot.get("ppg_vital") if isinstance(snapshot, dict) else None
+    if isinstance(ppg, dict):
+        payload = ppg.get("payload") if isinstance(ppg.get("payload"), dict) else {}
+        heart_rate = payload.get("heart_rate_bpm")
+        stale = bool(ppg.get("stale"))
+        age = ppg.get("age_seconds")
+        quality = quality_labels.get(str(ppg.get("quality", "unknown")), "未知")
+        age_text = f"{float(age):.0f} 秒前" if isinstance(age, (int, float)) else "刚刚"
+        connection = "数据已过期" if stale else "在线"
+        ppg_status = f"Polar {connection} · 质量{quality} · {age_text}"
+        if heart_rate is None:
+            heart_rate_value = "—"
+            if payload.get("raw_ppg_available"):
+                rate = payload.get("ppg_sample_rate_hz") or "未知"
+                heart_rate_detail = f"原始 PPG {rate} Hz；当前模式不输出心率"
+            else:
+                heart_rate_detail = "Polar 在线，等待标准心率特征"
+        else:
+            heart_rate_value = str(int(heart_rate))
+            heart_rate_detail = "BPM · 当前值" + (" · 已过期" if stale else "")
+        avg_30 = payload.get("avg_hr_30s")
+        avg_60 = payload.get("avg_hr_60s")
+        averages_value = (
+            f"{float(avg_30):.1f} / {float(avg_60):.1f}"
+            if isinstance(avg_30, (int, float)) and isinstance(avg_60, (int, float))
+            else "—"
+        )
+        averages_detail = "30 秒 / 60 秒平均 BPM"
+        ppg_updated = ppg.get("observed_at") or payload.get("last_update_time")
+    else:
+        heart_rate_value = averages_value = "—"
+        heart_rate_detail = "尚未收到 Polar 心率数据"
+        averages_detail = "等待连续心率样本"
+        ppg_status = "Polar 数据源未连接"
+        ppg_updated = snapshot.get("generated_at") if isinstance(snapshot, dict) else None
+
+    posture = snapshot.get("posture") if isinstance(snapshot, dict) else None
+    if isinstance(posture, dict):
+        payload = posture.get("payload") if isinstance(posture.get("payload"), dict) else {}
+        score = payload.get("score")
+        if score is not None:
+            posture_value = str(int(score))
+            posture_detail = "当前评分 · 3 秒中位数评估"
+        elif posture.get("last_valid_score") is not None:
+            posture_value = str(int(posture["last_valid_score"]))
+            age = posture.get("last_valid_score_age_seconds")
+            age_text = f"{float(age):.0f} 秒前" if isinstance(age, (int, float)) else "刚刚"
+            posture_detail = f"最近有效评分 · 当前关键点不足 · {age_text}"
+        elif payload.get("posture_state") == "calibrating":
+            posture_value = "校准中"
+            posture_detail = "请保持耳部、肩部和髋部稳定入镜"
+        else:
+            posture_value = "—"
+            posture_detail = str(
+                payload.get("quality_hint") or "关键点不稳定或坐姿评估未就绪"
+            )
+    else:
+        posture_value = "—"
+        posture_detail = "本地坐姿评估未启动"
+
+    environment = snapshot.get("environment") if isinstance(snapshot, dict) else None
+    if isinstance(environment, dict):
+        payload = environment.get("payload") if isinstance(environment.get("payload"), dict) else {}
+        temperature = payload.get("temperature_c")
+        humidity = payload.get("humidity_percent")
+        environment_value = (
+            f"{float(temperature):.1f} °C"
+            if isinstance(temperature, (int, float))
+            else "—"
+        )
+        environment_detail = (
+            f"相对湿度 {float(humidity):.0f} %RH"
+            if isinstance(humidity, (int, float))
+            else "等待湿度数据"
+        )
+    else:
+        environment_value = "—"
+        environment_detail = "温湿度传感器未接入"
+
+    return {
+        "heart_rate": heart_rate_value,
+        "heart_detail": heart_rate_detail,
+        "averages": averages_value,
+        "averages_detail": averages_detail,
+        "posture": posture_value,
+        "posture_detail": posture_detail,
+        "environment": environment_value,
+        "environment_detail": environment_detail,
+        "ppg_status": ppg_status,
+        "updated_at": f"北京时间 {_local_time_label(ppg_updated)}",
+    }
+
+
+class LocalAgentClient:
+    """Small standard-library client for the local HealthDesk Agent API."""
+
+    def __init__(self, base_url: str) -> None:
+        self.base_url = base_url.rstrip("/")
+
+    def run_agent(self, task: str, user_id: str = "desktop-pet") -> dict[str, Any]:
+        request = urllib.request.Request(
+            f"{self.base_url}/api/v1/agent/run",
+            data=json.dumps(
+                {"task": task, "user_id": user_id}, ensure_ascii=False
+            ).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "Accept": "application/json",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=25) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    def health(self) -> dict[str, Any]:
+        request = urllib.request.Request(
+            f"{self.base_url}/health", headers={"Accept": "application/json"}
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    def current_state(self) -> dict[str, Any]:
+        request = urllib.request.Request(
+            f"{self.base_url}/api/v1/state/current",
+            headers={"Accept": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    def get_thresholds(self) -> dict[str, Any]:
+        request = urllib.request.Request(
+            f"{self.base_url}/api/v1/config/thresholds",
+            headers={"Accept": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    def put_thresholds(self, values: dict[str, Any]) -> dict[str, Any]:
+        request = urllib.request.Request(
+            f"{self.base_url}/api/v1/config/thresholds",
+            data=json.dumps(values, ensure_ascii=False).encode("utf-8"),
+            method="PUT",
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "Accept": "application/json",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=8) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    def push_feature(self, feature: dict[str, Any]) -> dict[str, Any]:
+        request = urllib.request.Request(
+            f"{self.base_url}/api/v1/ingestion/features",
+            data=json.dumps(feature, ensure_ascii=False).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "Accept": "application/json",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=8) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    def listen(
+        self,
+        stop: threading.Event,
+        callback: Callable[[str, dict[str, Any]], None],
+    ) -> None:
+        while not stop.is_set():
+            request = urllib.request.Request(
+                f"{self.base_url}/api/v1/events/stream",
+                headers={"Accept": "text/event-stream", "Cache-Control": "no-cache"},
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=45) as response:
+                    event_type = "message"
+                    data_lines: list[str] = []
+                    while not stop.is_set():
+                        raw = response.readline()
+                        if not raw:
+                            break
+                        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                        if line.startswith("event:"):
+                            event_type = line[6:].strip()
+                        elif line.startswith("data:"):
+                            data_lines.append(line[5:].strip())
+                        elif not line and data_lines:
+                            callback(event_type, json.loads("\n".join(data_lines)))
+                            event_type, data_lines = "message", []
+            except (OSError, ValueError, urllib.error.URLError):
+                stop.wait(3)
+
+
+class HealthDeskPet(CompanionPetBase):
+    """Xiao Ling companion driven by Polar, environment and posture facts."""
+
+    def __init__(self, api_url: str | None = None) -> None:
+        self.agent_stop_event = threading.Event()
+        self.agent_actions: queue.Queue[tuple[PetAction, bool]] = queue.Queue()
+        self.agent_ui_callbacks: queue.Queue[
+            tuple[Callable[[Any, Exception | None], None], Any, Exception | None]
+        ] = queue.Queue()
+        self._last_agent_action_signature = ""
+        self._last_agent_action_at = 0.0
+        self.posture_event_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self.posture_worker: CameraPostureWorker | None = None
+        self.posture_snapshot: PostureSnapshot | None = None
+        self.posture_panel: tk.Toplevel | None = None
+        self.posture_preview_label: tk.Label | None = None
+        self.posture_preview_image: tk.PhotoImage | None = None
+        self.posture_status_var: tk.StringVar | None = None
+        self.posture_score_var: tk.StringVar | None = None
+        self.posture_stage_var: tk.StringVar | None = None
+        self.posture_quality_var: tk.StringVar | None = None
+        self.health_panel: tk.Toplevel | None = None
+        self.health_metric_vars: dict[str, tk.StringVar] = {}
+        self.health_status_var: tk.StringVar | None = None
+        self.health_refresh_button: tk.Button | None = None
+        self._health_refresh_inflight = False
+        self._health_refresh_after_id: str | None = None
+        self._last_posture_push_at = 0.0
+        self._posture_push_error_at = 0.0
+        super().__init__()
+
+        configured_url = api_url or os.getenv("HEALTHDESK_AGENT_API") or str(
+            self.config.get("agent_api_url", "http://127.0.0.1:8000")
+        )
+        self.agent_client = LocalAgentClient(configured_url)
+        self.agent_muted = bool(self.config.get("mute_proactive", False))
+        self.agent_muted_var = tk.BooleanVar(value=self.agent_muted)
+        self.posture_enabled_var = tk.BooleanVar(
+            value=bool(self.config.get("posture_enabled", False))
+        )
+        self._augment_menu()
+        self._start_agent_listener()
+        self.root.after(100, self._poll_agent_events)
+        self.root.after(
+            700,
+            lambda: self._request_healthdesk(
+                "请同步当前办公健康快照。",
+                show_action=True,
+                user_id="desktop-pet-startup",
+            ),
+        )
+        if self.posture_enabled_var.get():
+            self.root.after(1000, self._start_posture)
+
+    def _augment_menu(self) -> None:
+        health_menu = tk.Menu(self.menu, tearoff=False)
+        health_menu.add_command(
+            label="实时健康指标…", command=self.open_health_dashboard
+        )
+        health_menu.add_separator()
+        health_menu.add_command(
+            label="立即分析健康状态", command=self.request_health_snapshot
+        )
+        health_menu.add_command(
+            label="检查传感器状态", command=self.request_sensor_status
+        )
+        health_menu.add_separator()
+        health_menu.add_checkbutton(
+            label="启用本地坐姿评估",
+            variable=self.posture_enabled_var,
+            command=self._toggle_posture,
+        )
+        health_menu.add_command(label="坐姿评估面板…", command=self.open_posture_panel)
+        health_menu.add_command(label="重新校准正坐姿", command=self._recalibrate_posture)
+        health_menu.add_separator()
+        health_menu.add_checkbutton(
+            label="静音主动健康提醒",
+            variable=self.agent_muted_var,
+            command=self._toggle_agent_mute,
+        )
+        self.menu.insert_cascade(2, label="HealthDesk 健康", menu=health_menu)
+
+    def _start_agent_listener(self) -> None:
+        self.agent_stop_event.clear()
+        threading.Thread(
+            target=self.agent_client.listen,
+            args=(self.agent_stop_event, self._receive_agent_event),
+            name="healthdesk-pet-sse",
+            daemon=True,
+        ).start()
+
+    def _restart_agent_listener(self) -> None:
+        self.agent_stop_event.set()
+        self.agent_stop_event = threading.Event()
+        self._start_agent_listener()
+
+    def _toggle_agent_mute(self) -> None:
+        self.agent_muted = bool(self.agent_muted_var.get())
+        self.config["mute_proactive"] = self.agent_muted
+        save_config(self.config)
+        message = (
+            "主动健康提醒已静音；手动分析仍会显示结果。"
+            if self.agent_muted
+            else "主动健康提醒已恢复。"
+        )
+        self.show_bubble(message, 4200)
+
+    def _receive_agent_event(self, event_type: str, data: dict[str, Any]) -> None:
+        if event_type == "pet_action" and not self.agent_muted:
+            self.agent_actions.put((PetAction.from_dict(data), False))
+
+    def _request_healthdesk(
+        self,
+        task: str,
+        callback: Callable[[dict[str, Any], Exception | None], None] | None = None,
+        *,
+        show_action: bool = True,
+        user_id: str = "desktop-pet",
+    ) -> None:
+        self.play_state("waiting", 20)
+
+        def work() -> None:
+            try:
+                response = self.agent_client.run_agent(task, user_id=user_id)
+                output = response["output"]
+                if show_action:
+                    self.agent_actions.put(
+                        (PetAction.from_dict(output["pet_action"]), True)
+                    )
+                if callback is not None:
+                    self.agent_ui_callbacks.put((callback, response, None))
+            except (OSError, KeyError, ValueError, urllib.error.URLError) as exc:
+                if show_action:
+                    self.agent_actions.put(
+                        (
+                            PetAction(
+                                "concerned",
+                                "alert",
+                                f"HealthDesk Agent 暂时没连上：{exc}",
+                                3,
+                                True,
+                                "api_offline",
+                            ),
+                            True,
+                        )
+                    )
+                if callback is not None:
+                    self.agent_ui_callbacks.put((callback, None, exc))
+
+        threading.Thread(target=work, name="healthdesk-pet-agent", daemon=True).start()
+
+    def _poll_agent_events(self) -> None:
+        if self._exiting:
+            return
+        self._poll_posture_events()
+        try:
+            while True:
+                callback, value, error = self.agent_ui_callbacks.get_nowait()
+                callback(value, error)
+        except queue.Empty:
+            pass
+
+        candidates: list[tuple[PetAction, bool]] = []
+        try:
+            while True:
+                candidates.append(self.agent_actions.get_nowait())
+        except queue.Empty:
+            pass
+        if candidates:
+            action, force = max(candidates, key=lambda item: item[0].priority)
+            signature = json.dumps(
+                {
+                    "message": action.message,
+                    "reason": action.reason,
+                    "animation": action.animation,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            now = time.monotonic()
+            duplicate = (
+                signature == self._last_agent_action_signature
+                and now - self._last_agent_action_at < 2.5
+            )
+            if not duplicate and (force or not self.agent_muted):
+                self._last_agent_action_signature = signature
+                self._last_agent_action_at = now
+                duration = max(5.0, min(14.0, 5.0 + action.priority * 1.5))
+                self.play_state(action.frame_state(), duration)
+                if action.message:
+                    self.show_bubble(action.message, int(duration * 1000))
+        self.root.after(100, self._poll_agent_events)
+
+    def request_health_snapshot(self) -> None:
+        self._request_healthdesk(
+            "请结合最新 Polar 心率/PPG、温湿度和坐姿评分进行一次办公健康分析。",
+            show_action=True,
+            user_id="desktop-pet-manual-health",
+        )
+
+    def request_sensor_status(self) -> None:
+        self._request_healthdesk(
+            "请检查当前所有传感器的连接、数据新鲜度与质量。",
+            show_action=True,
+            user_id="desktop-pet-sensor-check",
+        )
+
+    def open_health_dashboard(self) -> None:
+        if self.health_panel is not None and self.health_panel.winfo_exists():
+            self.health_panel.deiconify()
+            self.health_panel.lift()
+            self._request_health_dashboard_refresh()
+            return
+
+        window = tk.Toplevel(self.root)
+        self.health_panel = window
+        window.title("小灵 · 实时健康指标")
+        window.geometry("680x530")
+        window.minsize(620, 500)
+        window.attributes("-topmost", True)
+        window.configure(bg="#f0f9ff")
+
+        header = tk.Frame(window, bg="#0c4a6e", padx=20, pady=16)
+        header.pack(fill="x")
+        title_group = tk.Frame(header, bg="#0c4a6e")
+        title_group.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            title_group,
+            text="实时健康指标",
+            bg="#0c4a6e",
+            fg="white",
+            font=("Microsoft YaHei UI", 16, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            title_group,
+            text="直接读取本地 Agent 特征 · 2 秒自动刷新",
+            bg="#0c4a6e",
+            fg="#bae6fd",
+            font=("Microsoft YaHei UI", 9),
+        ).pack(anchor="w", pady=(3, 0))
+        self.health_refresh_button = tk.Button(
+            header,
+            text="立即刷新",
+            command=self._request_health_dashboard_refresh,
+            bg="#0284c7",
+            fg="white",
+            activebackground="#0369a1",
+            activeforeground="white",
+            relief="flat",
+            cursor="hand2",
+            padx=16,
+            pady=9,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        )
+        self.health_refresh_button.pack(side="right")
+
+        body = tk.Frame(window, bg="#f0f9ff", padx=18, pady=14)
+        body.pack(fill="both", expand=True)
+        self.health_status_var = tk.StringVar(value="正在读取 HealthDesk Agent…")
+        tk.Label(
+            body,
+            textvariable=self.health_status_var,
+            bg="#f0f9ff",
+            fg="#075985",
+            anchor="w",
+            font=("Microsoft YaHei UI", 9),
+        ).pack(fill="x", pady=(0, 10))
+
+        metrics = tk.Frame(body, bg="#f0f9ff")
+        metrics.pack(fill="both", expand=True)
+        metrics.columnconfigure(0, weight=1, uniform="metric")
+        metrics.columnconfigure(1, weight=1, uniform="metric")
+        metrics.rowconfigure(0, weight=1)
+        metrics.rowconfigure(1, weight=1)
+
+        def metric_card(row: int, column: int, title: str, key: str, detail_key: str) -> None:
+            card = tk.Frame(
+                metrics,
+                bg="white",
+                padx=16,
+                pady=13,
+                highlightbackground="#bae6fd",
+                highlightthickness=1,
+            )
+            card.grid(
+                row=row,
+                column=column,
+                sticky="nsew",
+                padx=(0, 6) if column == 0 else (6, 0),
+                pady=(0, 6) if row == 0 else (6, 0),
+            )
+            tk.Label(
+                card,
+                text=title,
+                bg="white",
+                fg="#475569",
+                font=("Microsoft YaHei UI", 9),
+            ).pack(anchor="w")
+            value_var = tk.StringVar(value="—")
+            detail_var = tk.StringVar(value="等待数据")
+            self.health_metric_vars[key] = value_var
+            self.health_metric_vars[detail_key] = detail_var
+            tk.Label(
+                card,
+                textvariable=value_var,
+                bg="white",
+                fg="#0c4a6e",
+                font=("Microsoft YaHei UI", 26, "bold"),
+            ).pack(anchor="w", pady=(5, 2))
+            tk.Label(
+                card,
+                textvariable=detail_var,
+                bg="white",
+                fg="#64748b",
+                justify="left",
+                wraplength=270,
+                font=("Microsoft YaHei UI", 9),
+            ).pack(anchor="w")
+
+        metric_card(0, 0, "当前心率", "heart_rate", "heart_detail")
+        metric_card(0, 1, "心率趋势", "averages", "averages_detail")
+        metric_card(1, 0, "坐姿评分", "posture", "posture_detail")
+        metric_card(1, 1, "办公环境", "environment", "environment_detail")
+
+        strip = tk.Frame(body, bg="#e8f2f8", padx=12, pady=10)
+        strip.pack(fill="x", pady=(12, 0))
+        self.health_metric_vars["ppg_status"] = tk.StringVar(value="Polar 状态待同步")
+        self.health_metric_vars["updated_at"] = tk.StringVar(value="北京时间 --:--:--")
+        tk.Label(
+            strip,
+            textvariable=self.health_metric_vars["ppg_status"],
+            bg="#e8f2f8",
+            fg="#0c4a6e",
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side="left")
+        tk.Label(
+            strip,
+            textvariable=self.health_metric_vars["updated_at"],
+            bg="#e8f2f8",
+            fg="#475569",
+            font=("Microsoft YaHei UI", 9),
+        ).pack(side="right")
+        tk.Label(
+            body,
+            text="指标来自确定性解析与本地聚合，仅用于办公健康趋势参考，不用于医疗诊断。",
+            bg="#f0f9ff",
+            fg="#64748b",
+            anchor="w",
+            font=("Microsoft YaHei UI", 9),
+        ).pack(fill="x", pady=(10, 0))
+
+        def close_panel() -> None:
+            if self._health_refresh_after_id is not None:
+                try:
+                    self.root.after_cancel(self._health_refresh_after_id)
+                except tk.TclError:
+                    pass
+            self._health_refresh_after_id = None
+            self._health_refresh_inflight = False
+            self.health_metric_vars = {}
+            self.health_status_var = None
+            self.health_refresh_button = None
+            self.health_panel = None
+            window.destroy()
+
+        window.protocol("WM_DELETE_WINDOW", close_panel)
+        self._request_health_dashboard_refresh()
+
+    def _request_health_dashboard_refresh(self) -> None:
+        if self.health_panel is None or not self.health_panel.winfo_exists():
+            return
+        if self._health_refresh_inflight:
+            return
+        if self._health_refresh_after_id is not None:
+            try:
+                self.root.after_cancel(self._health_refresh_after_id)
+            except tk.TclError:
+                pass
+            self._health_refresh_after_id = None
+        self._health_refresh_inflight = True
+        if self.health_status_var is not None:
+            self.health_status_var.set("正在同步本地 Agent 特征…")
+        if self.health_refresh_button is not None:
+            self.health_refresh_button.configure(
+                state="disabled", text="同步中…", cursor="arrow"
+            )
+
+        def work() -> None:
+            try:
+                value = self.agent_client.current_state()
+                self.agent_ui_callbacks.put((self._apply_health_dashboard, value, None))
+            except Exception as exc:
+                self.agent_ui_callbacks.put((self._apply_health_dashboard, None, exc))
+
+        threading.Thread(target=work, name="health-dashboard-refresh", daemon=True).start()
+
+    def _apply_health_dashboard(self, value: Any, error: Exception | None) -> None:
+        self._health_refresh_inflight = False
+        if self.health_panel is None or not self.health_panel.winfo_exists():
+            return
+        if self.health_refresh_button is not None:
+            self.health_refresh_button.configure(
+                state="normal", text="立即刷新", cursor="hand2"
+            )
+        if error is not None or not isinstance(value, dict):
+            if self.health_status_var is not None:
+                self.health_status_var.set(f"Agent 暂时不可用：{error} · 2 秒后重试")
+        else:
+            view = build_health_dashboard_view(value)
+            for key, text in view.items():
+                variable = self.health_metric_vars.get(key)
+                if variable is not None:
+                    variable.set(text)
+            if self.health_status_var is not None:
+                self.health_status_var.set("Agent 在线 · 数值未经过大模型改写")
+        self._health_refresh_after_id = self.root.after(
+            2000, self._request_health_dashboard_refresh
+        )
+
+    def _toggle_posture(self) -> None:
+        if self.posture_enabled_var.get():
+            self._start_posture()
+        else:
+            self._stop_posture(persist=True)
+            self.show_bubble("本地坐姿评估已关闭，摄像头已释放。", 3800)
+
+    def _start_posture(self) -> None:
+        if self._exiting:
+            return
+        if self.posture_worker is not None and self.posture_worker.running:
+            return
+        try:
+            config = PostureMonitorConfig.from_mapping(self.config)
+        except (TypeError, ValueError) as exc:
+            self.posture_enabled_var.set(False)
+            self.show_bubble(f"坐姿设置无效：{exc}", 5200)
+            return
+        self.config["posture_enabled"] = True
+        save_config(self.config)
+        worker = CameraPostureWorker(config, self.posture_event_queue)
+        self.posture_worker = worker
+        if self.posture_panel is not None and self.posture_panel.winfo_exists():
+            worker.set_preview_enabled(True)
+        worker.start()
+
+    def _stop_posture(self, *, persist: bool = False) -> None:
+        worker = self.posture_worker
+        self.posture_worker = None
+        if worker is not None:
+            worker.stop()
+        if persist:
+            self.config["posture_enabled"] = False
+            save_config(self.config)
+            self.posture_enabled_var.set(False)
+
+    def _recalibrate_posture(self) -> None:
+        worker = self.posture_worker
+        if worker is None or not worker.running:
+            self.posture_enabled_var.set(True)
+            self.config.pop("posture_baseline", None)
+            save_config(self.config)
+            self._start_posture()
+            return
+        worker.request_recalibration()
+        self.show_bubble("请自然正坐约 3 秒，小灵正在重新记录你的个人基线。", 5000)
+
+    def _push_posture_snapshot(self, snapshot: PostureSnapshot) -> None:
+        payload = snapshot.to_payload()
+        quality = str(payload["signal_quality"])
+        feature = {
+            "schema_version": "1.0",
+            "sensor_id": f"camera-{snapshot.camera_index}",
+            "sensor_kind": "posture",
+            "observed_at": snapshot.observed_at,
+            "quality": quality,
+            "confidence": snapshot.confidence,
+            "payload": payload,
+        }
+
+        def work() -> None:
+            try:
+                self.agent_client.push_feature(feature)
+            except (OSError, ValueError, urllib.error.URLError) as exc:
+                now = time.monotonic()
+                if now - self._posture_push_error_at > 30:
+                    self._posture_push_error_at = now
+                    self.posture_event_queue.put(("push_error", str(exc)))
+
+        threading.Thread(target=work, name="posture-feature-push", daemon=True).start()
+
+    def _poll_posture_events(self) -> None:
+        try:
+            while True:
+                kind, payload = self.posture_event_queue.get_nowait()
+                if kind == "started":
+                    if self.posture_status_var is not None:
+                        self.posture_status_var.set(str(payload))
+                elif kind == "calibrating":
+                    if self.posture_status_var is not None:
+                        self.posture_status_var.set(str(payload))
+                elif kind == "calibrated" and isinstance(payload, CalibrationData):
+                    self.config["posture_baseline"] = payload.to_mapping()
+                    save_config(self.config)
+                    self.show_bubble("正坐姿基线已记录。之后只上传评分和角度，不上传画面。", 5200)
+                elif kind == "snapshot" and isinstance(payload, PostureSnapshot):
+                    self.posture_snapshot = payload
+                    now = time.monotonic()
+                    if payload.alert_triggered or now - self._last_posture_push_at >= 2.5:
+                        self._last_posture_push_at = now
+                        self._push_posture_snapshot(payload)
+                    self._refresh_posture_panel()
+                elif kind == "error":
+                    self.posture_enabled_var.set(False)
+                    self.config["posture_enabled"] = False
+                    save_config(self.config)
+                    if self.posture_status_var is not None:
+                        self.posture_status_var.set(f"坐姿评估停止：{payload}")
+                    self.show_bubble(f"坐姿评估暂时不可用：{payload}", 6500)
+                elif kind == "push_error" and self.posture_status_var is not None:
+                    self.posture_status_var.set(f"坐姿评分暂未推送到 Agent：{payload}")
+                elif kind == "stopped" and self.posture_status_var is not None:
+                    self.posture_status_var.set("坐姿评估已停止。")
+        except queue.Empty:
+            pass
+
+    def open_posture_panel(self) -> None:
+        if self.posture_panel is not None and self.posture_panel.winfo_exists():
+            self.posture_panel.deiconify()
+            self.posture_panel.lift()
+            return
+        window = tk.Toplevel(self.root)
+        self.posture_panel = window
+        window.title("小灵 · 本地坐姿评估")
+        window.geometry("720x680")
+        window.minsize(620, 590)
+        window.attributes("-topmost", True)
+
+        body = ttk.Frame(window, padding=16)
+        body.pack(fill="both", expand=True)
+        header = ttk.Frame(body)
+        header.pack(fill="x", pady=(0, 10))
+        ttk.Label(
+            header,
+            text="PositionDetect 坐姿评估",
+            font=("Microsoft YaHei UI", 13, "bold"),
+        ).pack(side="left")
+        ttk.Button(header, text="启动", command=lambda: (self.posture_enabled_var.set(True), self._start_posture())).pack(
+            side="right", padx=(8, 0)
+        )
+        ttk.Button(header, text="停止", command=lambda: self._stop_posture(persist=True)).pack(side="right")
+        ttk.Button(header, text="重新校准", command=self._recalibrate_posture).pack(side="right", padx=(0, 8))
+
+        self.posture_status_var = tk.StringVar(
+            value="启动后请自然正坐，程序会先记录个人基线。"
+        )
+        ttk.Label(
+            body,
+            textvariable=self.posture_status_var,
+            foreground="#0c4a6e",
+            wraplength=660,
+        ).pack(fill="x", pady=(0, 10))
+        summary = tk.Frame(body, bg="#f0f9ff")
+        summary.pack(fill="x", pady=(0, 10))
+        summary.columnconfigure(0, weight=1, uniform="posture-summary")
+        summary.columnconfigure(1, weight=1, uniform="posture-summary")
+        summary.columnconfigure(2, weight=1, uniform="posture-summary")
+        self.posture_score_var = tk.StringVar(value="— 分")
+        self.posture_stage_var = tk.StringVar(value="等待启动")
+        self.posture_quality_var = tk.StringVar(value="关键点 —")
+
+        for column, (title, variable) in enumerate(
+            (
+                ("当前评分", self.posture_score_var),
+                ("评估阶段", self.posture_stage_var),
+                ("识别质量", self.posture_quality_var),
+            )
+        ):
+            card = tk.Frame(
+                summary,
+                bg="white",
+                padx=12,
+                pady=9,
+                highlightbackground="#bae6fd",
+                highlightthickness=1,
+            )
+            card.grid(
+                row=0,
+                column=column,
+                sticky="ew",
+                padx=(0, 5) if column == 0 else ((5, 5) if column == 1 else (5, 0)),
+            )
+            tk.Label(
+                card,
+                text=title,
+                bg="white",
+                fg="#64748b",
+                font=("Microsoft YaHei UI", 8),
+            ).pack(anchor="w")
+            tk.Label(
+                card,
+                textvariable=variable,
+                bg="white",
+                fg="#0c4a6e",
+                font=("Microsoft YaHei UI", 13, "bold"),
+            ).pack(anchor="w", pady=(3, 0))
+        self.posture_preview_label = tk.Label(
+            body,
+            text="本地预览（画面不保存、不上传）",
+            bg="#0f172a",
+            fg="#cbd5e1",
+            font=("Microsoft YaHei UI", 11),
+        )
+        self.posture_preview_label.pack(fill="both", expand=True)
+        ttk.Label(
+            body,
+            text=(
+                "评分沿用 PositionDetect：头部 35%、躯干 45%、肩线 20%；"
+                "3 秒中位数窗口，低于 50 分进入提醒状态，60 分以上恢复。"
+            ),
+            wraplength=660,
+            foreground="#475569",
+        ).pack(fill="x", pady=(10, 0))
+
+        def close_panel() -> None:
+            if self.posture_worker is not None:
+                self.posture_worker.set_preview_enabled(False)
+            self.posture_preview_label = None
+            self.posture_preview_image = None
+            self.posture_status_var = None
+            self.posture_score_var = None
+            self.posture_stage_var = None
+            self.posture_quality_var = None
+            self.posture_panel = None
+            window.destroy()
+
+        window.protocol("WM_DELETE_WINDOW", close_panel)
+        if self.posture_worker is not None:
+            self.posture_worker.set_preview_enabled(True)
+        self._refresh_posture_panel()
+
+    def _refresh_posture_panel(self) -> None:
+        if self.posture_panel is None or not self.posture_panel.winfo_exists():
+            return
+        snapshot = self.posture_snapshot
+        if self.posture_status_var is not None and snapshot is not None:
+            if snapshot.posture_state == "calibrating":
+                if snapshot.calibration_sample_count > 0:
+                    text = (
+                        "校准中：请保持自然正坐，稳定样本 "
+                        f"{snapshot.calibration_sample_count}/{snapshot.calibration_sample_target}。"
+                    )
+                else:
+                    text = snapshot.quality_hint or (
+                        "请自然正坐并让耳朵、肩膀和髋部进入画面。"
+                    )
+            elif snapshot.posture_state == "no_pose":
+                text = snapshot.quality_hint or (
+                    "未获得稳定关键点：请调整摄像头，使上半身完整入镜。"
+                )
+            else:
+                angles = snapshot.angles
+                angle_text = (
+                    f"头部 {angles.head_angle:.1f}° · 躯干 {angles.spine_angle:.1f}° · "
+                    f"肩线 {angles.shoulder_angle:.1f}°"
+                    if angles is not None
+                    else "等待角度"
+                )
+                text = f"坐姿 {snapshot.score if snapshot.score is not None else '--'} 分 · {angle_text}"
+            self.posture_status_var.set(text)
+        if snapshot is not None:
+            if self.posture_score_var is not None:
+                self.posture_score_var.set(
+                    f"{snapshot.score} 分" if snapshot.score is not None else "— 分"
+                )
+            if self.posture_stage_var is not None:
+                if snapshot.posture_state == "calibrating":
+                    stage = (
+                        f"校准 {snapshot.calibration_sample_count}/"
+                        f"{snapshot.calibration_sample_target or '?'}"
+                    )
+                else:
+                    stage = {
+                        "good": "坐姿良好",
+                        "attention": "需要关注",
+                        "bad": "提醒状态",
+                        "no_pose": "关键点不稳",
+                    }.get(snapshot.posture_state, "等待评估")
+                self.posture_stage_var.set(stage)
+            if self.posture_quality_var is not None:
+                self.posture_quality_var.set(f"关键点 {snapshot.confidence * 100:.0f}%")
+        worker = self.posture_worker
+        if worker is None or self.posture_preview_label is None:
+            return
+        png = worker.latest_preview_png()
+        if not png:
+            return
+        try:
+            photo = tk.PhotoImage(data=base64.b64encode(png))
+        except tk.TclError:
+            return
+        self.posture_preview_image = photo
+        self.posture_preview_label.configure(image=photo, text="")
+
+    def open_chat(self) -> None:
+        if self.chat_window and self.chat_window.winfo_exists():
+            self.chat_window.deiconify()
+            self.chat_window.lift()
+            return
+        window = tk.Toplevel(self.root)
+        self.chat_window = window
+        window.title("和小灵聊健康与工作")
+        window.geometry("520x600")
+        window.minsize(440, 480)
+        window.attributes("-topmost", True)
+        window.configure(bg="#f8fbfd")
+        window.grid_columnconfigure(0, weight=1)
+        window.grid_rowconfigure(2, weight=1)
+
+        header = tk.Frame(window, bg="#0c4a6e", padx=14, pady=10)
+        header.grid(row=0, column=0, sticky="ew")
+        tk.Label(
+            header,
+            text="小灵 · HealthDesk",
+            bg="#0c4a6e",
+            fg="white",
+            font=("Microsoft YaHei UI", 13, "bold"),
+        ).pack(side="left")
+        provider = str(self.config.get("chat_provider", "healthdesk_agent"))
+        tk.Label(
+            header,
+            text="本地 Agent" if provider == "healthdesk_agent" else "兼容模型",
+            bg="#0c4a6e",
+            fg="#bae6fd",
+            font=("Microsoft YaHei UI", 9),
+        ).pack(side="right")
+
+        quick = tk.Frame(window, bg="#f8fbfd", padx=10, pady=8)
+        quick.grid(row=1, column=0, sticky="ew")
+        for label, task in (
+            ("健康快照", "请分析我当前的办公健康状态。"),
+            ("传感器", "请检查当前传感器状态。"),
+            ("坐姿", "请分析我当前的坐姿评分。"),
+        ):
+            tk.Button(
+                quick,
+                text=label,
+                command=lambda value=task: self._send_chat_text(value),
+                bg="#e8f2f8",
+                fg="#0c4a6e",
+                activebackground="#bae6fd",
+                relief="flat",
+                cursor="hand2",
+                padx=10,
+                pady=4,
+            ).pack(side="left", padx=(0, 7))
+
+        self.chat_log = tk.Text(
+            window,
+            wrap="word",
+            state="disabled",
+            bg="#ffffff",
+            fg="#243b4a",
+            font=("Microsoft YaHei UI", 10),
+            padx=14,
+            pady=12,
+            relief="flat",
+        )
+        self.chat_log.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 7))
+        self.chat_log.tag_configure(
+            "user", foreground="#075985", spacing1=9, spacing3=7
+        )
+        self.chat_log.tag_configure(
+            "assistant", foreground="#166534", spacing1=9, spacing3=7
+        )
+        self.chat_log.tag_configure(
+            "error", foreground="#b91c1c", spacing1=9, spacing3=7
+        )
+
+        input_frame = tk.Frame(
+            window,
+            bg="#f8fbfd",
+            padx=10,
+            pady=10,
+            highlightbackground="#bae6fd",
+            highlightthickness=1,
+        )
+        input_frame.grid(row=3, column=0, sticky="ew", padx=10, pady=(0, 10))
+        tk.Label(
+            input_frame,
+            text="输入消息",
+            bg="#f8fbfd",
+            fg="#475569",
+            anchor="w",
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(fill="x", pady=(0, 6))
+        input_row = tk.Frame(input_frame, bg="#f8fbfd")
+        input_row.pack(fill="x")
+        self.chat_entry = tk.Entry(
+            input_row,
+            font=("Microsoft YaHei UI", 10),
+            relief="solid",
+            bd=1,
+            highlightbackground="#cbd5e1",
+            highlightcolor="#0284c7",
+            highlightthickness=1,
+        )
+        self.chat_entry.pack(side="left", fill="x", expand=True, padx=(0, 8), ipady=7)
+
+        def submit_chat(_event: tk.Event | None = None) -> str:
+            self.send_chat()
+            return "break"
+
+        self.chat_entry.bind("<Return>", submit_chat)
+        self.chat_send = tk.Button(
+            input_row,
+            text="发送",
+            command=self.send_chat,
+            bg="#0284c7",
+            fg="white",
+            activebackground="#0369a1",
+            activeforeground="white",
+            relief="flat",
+            cursor="hand2",
+            padx=18,
+            pady=7,
+        )
+        self.chat_send.pack(side="right")
+        self._append_chat(
+            "assistant",
+            "我在呀。可以问我实时心率、PPG 数据质量、传感器状态，"
+            "也可以问温湿度和当前坐姿。医疗健康知识库会在下一阶段接入。",
+        )
+        self.chat_entry.focus_set()
+
+    def _send_chat_text(self, text: str) -> None:
+        if not self.chat_entry or not self.chat_entry.winfo_exists():
+            return
+        self.chat_entry.delete(0, "end")
+        self.chat_entry.insert(0, text)
+        self.send_chat()
+
+    def send_chat(self) -> None:
+        if not self.chat_entry or not self.chat_send:
+            return
+        text = self.chat_entry.get().strip()
+        if not text:
+            return
+        self.chat_entry.delete(0, "end")
+        self.chat_entry.configure(state="disabled")
+        self.chat_send.configure(state="disabled")
+        self._append_chat("user", text)
+        self.messages.append({"role": "user", "content": text})
+        self._trim_messages()
+
+        provider = str(self.config.get("chat_provider", "healthdesk_agent"))
+        if provider == "openai_compatible":
+            self._send_external_chat()
+            return
+
+        task = text
+
+        def completed(value: Any, error: Exception | None) -> None:
+            if error is not None or not isinstance(value, dict):
+                self._append_chat("error", f"HealthDesk Agent 暂时不可用：{error}")
+                self.play_state("failed", 5)
+                self._enable_chat_input()
+                return
+            output = value.get("output", {})
+            lines = [str(output.get("summary", "状态已更新。"))]
+            recommendations = output.get("recommendations") or []
+            lines.extend(f"· {item}" for item in recommendations)
+            notice = str(output.get("guardrail_notice", "")).strip()
+            if notice:
+                lines.append(notice)
+            answer = "\n".join(lines)
+            self._finish_chat_answer(answer)
+
+        self._request_healthdesk(
+            task,
+            completed,
+            show_action=False,
+            user_id="desktop-pet-chat",
+        )
+
+    def _send_external_chat(self) -> None:
+        self.play_state("waiting", 60)
+        request_messages = [dict(message) for message in self.messages]
+
+        def work() -> None:
+            try:
+                answer = self.client.chat(request_messages)
+                self.agent_ui_callbacks.put((self._external_chat_completed, answer, None))
+            except Exception as exc:
+                self.agent_ui_callbacks.put((self._external_chat_completed, None, exc))
+
+        threading.Thread(target=work, name="desktop-pet-chat", daemon=True).start()
+
+    def _external_chat_completed(self, value: Any, error: Exception | None) -> None:
+        if error is not None:
+            self._append_chat("error", str(error))
+            self.play_state("failed", 5)
+            self._enable_chat_input()
+            return
+        self._finish_chat_answer(str(value))
+
+    def _finish_chat_answer(self, answer: str) -> None:
+        self.messages.append({"role": "assistant", "content": answer})
+        self._trim_messages()
+        self._append_chat("assistant", answer)
+        self.play_state("waving", 4)
+        self._enable_chat_input()
+
+    def open_settings(self) -> None:
+        window = tk.Toplevel(self.root)
+        window.title("小灵 HealthDesk 设置")
+        window.geometry("660x650")
+        window.minsize(600, 580)
+        window.attributes("-topmost", True)
+
+        shell = ttk.Frame(window, padding=16)
+        shell.pack(fill="both", expand=True)
+        ttk.Label(
+            shell,
+            text="设置",
+            font=("Microsoft YaHei UI", 15, "bold"),
+        ).pack(anchor="w")
+        ttk.Label(
+            shell,
+            text="按场景分组，医疗知识库与久坐/饮水监测暂不在本版中。",
+            foreground="#475569",
+        ).pack(anchor="w", pady=(2, 12))
+        settings_status_var = tk.StringVar(value="正在读取 Agent 阈值…")
+        ttk.Label(
+            shell,
+            textvariable=settings_status_var,
+            foreground="#0369a1",
+        ).pack(anchor="w", pady=(0, 8))
+        notebook = ttk.Notebook(shell)
+        notebook.pack(fill="both", expand=True)
+
+        def tab(title: str) -> ttk.Frame:
+            frame = ttk.Frame(notebook, padding=18)
+            frame.columnconfigure(1, weight=1)
+            notebook.add(frame, text=title)
+            return frame
+
+        base_tab = tab("基础")
+        environment_tab = tab("环境阈值")
+        posture_tab = tab("坐姿评估")
+        model_tab = tab("模型（可选）")
+
+        entries: dict[str, ttk.Entry] = {}
+
+        def add_entry(
+            parent: ttk.Frame,
+            row: int,
+            label: str,
+            key: str,
+            default: Any = "",
+            helper: str = "",
+        ) -> ttk.Entry:
+            ttk.Label(parent, text=label).grid(row=row, column=0, sticky="nw", pady=8)
+            field = ttk.Entry(parent)
+            field.insert(0, str(self.config.get(key, default)))
+            field.grid(row=row, column=1, sticky="ew", padx=(16, 0), pady=8)
+            entries[key] = field
+            if helper:
+                ttk.Label(
+                    parent,
+                    text=helper,
+                    foreground="#64748b",
+                    wraplength=360,
+                ).grid(row=row + 1, column=1, sticky="w", padx=(16, 0), pady=(0, 6))
+            return field
+
+        add_entry(base_tab, 0, "HealthDesk Agent 地址", "agent_api_url", "http://127.0.0.1:8000")
+        add_entry(base_tab, 1, "活动提醒间隔（分钟）", "reminder_interval_minutes", 45)
+        add_entry(base_tab, 2, "提醒确认宽限（秒）", "reminder_grace_seconds", 60)
+        mute_var = tk.BooleanVar(value=bool(self.config.get("mute_proactive", False)))
+        reduced_var = tk.BooleanVar(value=bool(self.config.get("reduced_motion", False)))
+        ttk.Checkbutton(base_tab, text="静音主动健康提醒", variable=mute_var).grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(14, 5)
+        )
+        ttk.Checkbutton(base_tab, text="减少桌宠动画", variable=reduced_var).grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=5
+        )
+
+        environment_defaults = {
+            "environment_temperature_low_c": 22.0,
+            "environment_temperature_high_c": 26.0,
+            "environment_humidity_low_percent": 40.0,
+            "environment_humidity_high_percent": 60.0,
+        }
+        add_entry(environment_tab, 0, "舒适温度下限（°C）", "environment_temperature_low_c", 22.0)
+        add_entry(environment_tab, 1, "舒适温度上限（°C）", "environment_temperature_high_c", 26.0)
+        add_entry(environment_tab, 2, "舒适湿度下限（%RH）", "environment_humidity_low_percent", 40.0)
+        add_entry(environment_tab, 3, "舒适湿度上限（%RH）", "environment_humidity_high_percent", 60.0)
+        ttk.Label(
+            environment_tab,
+            text="超出舒适区时，小灵只给出办公环境调整建议，不进行疾病判断。",
+            foreground="#475569",
+            wraplength=500,
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(18, 0))
+
+        posture_auto_var = tk.BooleanVar(value=bool(self.config.get("posture_enabled", False)))
+        add_entry(posture_tab, 0, "摄像头编号", "posture_camera_index", 0)
+        add_entry(posture_tab, 1, "不良坐姿持续时间（秒）", "posture_slouch_threshold_sec", 5)
+        add_entry(posture_tab, 2, "提醒冷却时间（分钟）", "posture_cooldown_min", 5)
+        ttk.Checkbutton(
+            posture_tab,
+            text="启动小灵时自动开启坐姿评估",
+            variable=posture_auto_var,
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(14, 6))
+        ttk.Label(
+            posture_tab,
+            text=(
+                "首次启动会记录个人正坐姿基线。程序只向 Agent 推送评分、角度和质量，"
+                "摄像头画面不落盘、不上传。"
+            ),
+            foreground="#475569",
+            wraplength=500,
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(12, 0))
+
+        provider_var = tk.StringVar(value=str(self.config.get("chat_provider", "healthdesk_agent")))
+        ttk.Label(model_tab, text="对话服务").grid(row=0, column=0, sticky="w", pady=8)
+        ttk.Combobox(
+            model_tab,
+            textvariable=provider_var,
+            values=("healthdesk_agent", "openai_compatible"),
+            state="readonly",
+        ).grid(row=0, column=1, sticky="ew", padx=(16, 0), pady=8)
+        add_entry(model_tab, 1, "OpenAI 兼容接口", "base_url")
+        add_entry(model_tab, 2, "模型名", "model")
+        add_entry(model_tab, 3, "API Key 环境变量", "api_key_env", "DEEPSEEK_API_KEY")
+        ttk.Label(
+            model_tab,
+            text=(
+                "默认本地 Agent 无需模型也可完成状态判断；模型只负责润色小灵话术。"
+                "密钥只从 Windows 环境变量读取。"
+            ),
+            foreground="#475569",
+            wraplength=500,
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(16, 0))
+
+        def apply_loaded_thresholds(value: Any, error: Exception | None) -> None:
+            if not window.winfo_exists():
+                return
+            if error is not None or not isinstance(value, dict):
+                settings_status_var.set("Agent 暂未连接，当前显示本地保存值。")
+                return
+            mapping = {
+                "temperature_low_c": "environment_temperature_low_c",
+                "temperature_high_c": "environment_temperature_high_c",
+                "humidity_low_percent": "environment_humidity_low_percent",
+                "humidity_high_percent": "environment_humidity_high_percent",
+            }
+            for api_key, config_key in mapping.items():
+                if api_key in value:
+                    field = entries[config_key]
+                    field.delete(0, "end")
+                    field.insert(0, str(value[api_key]))
+            settings_status_var.set("已读取 Agent 当前环境阈值。")
+
+        def load_thresholds() -> None:
+            try:
+                value = self.agent_client.get_thresholds()
+                self.agent_ui_callbacks.put((apply_loaded_thresholds, value, None))
+            except Exception as exc:
+                self.agent_ui_callbacks.put((apply_loaded_thresholds, None, exc))
+
+        threading.Thread(target=load_thresholds, name="settings-threshold-load", daemon=True).start()
+
+        def apply_settings() -> None:
+            updated = dict(self.config)
+            try:
+                text_keys = ("agent_api_url", "base_url", "model", "api_key_env")
+                for key in text_keys:
+                    updated[key] = entries[key].get().strip()
+                updated["reminder_interval_minutes"] = max(1, int(entries["reminder_interval_minutes"].get()))
+                updated["reminder_grace_seconds"] = max(1, int(entries["reminder_grace_seconds"].get()))
+                updated["posture_camera_index"] = max(0, int(entries["posture_camera_index"].get()))
+                updated["posture_slouch_threshold_sec"] = max(
+                    2.0, float(entries["posture_slouch_threshold_sec"].get())
+                )
+                updated["posture_cooldown_min"] = max(0.5, float(entries["posture_cooldown_min"].get()))
+                for key in environment_defaults:
+                    updated[key] = float(entries[key].get())
+                if updated["environment_temperature_high_c"] <= updated["environment_temperature_low_c"]:
+                    raise ValueError("温度上限必须大于下限")
+                if updated["environment_humidity_high_percent"] <= updated["environment_humidity_low_percent"]:
+                    raise ValueError("湿度上限必须大于下限")
+                if not 0 <= updated["environment_humidity_low_percent"] <= 100 or not 0 <= updated["environment_humidity_high_percent"] <= 100:
+                    raise ValueError("湿度阈值必须在 0 到 100 之间")
+            except ValueError as exc:
+                messagebox.showerror(
+                    "设置错误",
+                    f"请检查设置值：{exc}",
+                    parent=window,
+                )
+                return
+            updated["chat_provider"] = provider_var.get()
+            updated["mute_proactive"] = mute_var.get()
+            updated["reduced_motion"] = reduced_var.get()
+            updated["posture_enabled"] = posture_auto_var.get()
+            posture_was_running = bool(self.posture_worker and self.posture_worker.running)
+            save_config(updated)
+            self.config = updated
+            self.client.update_config(updated)
+            self.agent_client = LocalAgentClient(updated["agent_api_url"])
+            self._restart_agent_listener()
+            self.agent_muted = bool(mute_var.get())
+            self.agent_muted_var.set(mute_var.get())
+            self.posture_enabled_var.set(posture_auto_var.get())
+            if posture_was_running:
+                self._stop_posture(persist=False)
+                self._start_posture()
+            if self.activity_mode == "study" and self.reminder_window is None:
+                self._schedule_next_reminder()
+
+            threshold_updates = {
+                "temperature_low_c": updated["environment_temperature_low_c"],
+                "temperature_high_c": updated["environment_temperature_high_c"],
+                "humidity_low_percent": updated["environment_humidity_low_percent"],
+                "humidity_high_percent": updated["environment_humidity_high_percent"],
+            }
+
+            def threshold_saved(_value: Any, error: Exception | None) -> None:
+                if error is None:
+                    self.show_bubble("设置已保存，环境阈值已同步到 HealthDesk Agent。", 4200)
+                else:
+                    self.show_bubble("本地设置已保存；Agent 暂时离线，环境阈值尚未同步。", 5200)
+
+            def push_thresholds() -> None:
+                try:
+                    values = self.agent_client.get_thresholds()
+                    values.update(threshold_updates)
+                    result = self.agent_client.put_thresholds(values)
+                    self.agent_ui_callbacks.put((threshold_saved, result, None))
+                except Exception as exc:
+                    self.agent_ui_callbacks.put((threshold_saved, None, exc))
+
+            threading.Thread(target=push_thresholds, name="settings-threshold-save", daemon=True).start()
+            window.destroy()
+
+        footer = ttk.Frame(shell)
+        footer.pack(fill="x", pady=(14, 0))
+        ttk.Button(footer, text="取消", command=window.destroy).pack(side="right")
+        ttk.Button(footer, text="保存设置", command=apply_settings).pack(side="right", padx=(0, 8))
+
+    def _animate(self) -> None:
+        if bool(getattr(self, "config", {}).get("reduced_motion", False)):
+            if getattr(self, "frames", None):
+                current = self.frames.get(self.state, self.frames["idle"])
+                self.canvas.itemconfigure(self.canvas_image, image=current[0])
+            self.root.after(700, self._animate)
+            return
+        super()._animate()
+
+    def exit_app(self) -> None:
+        self.agent_stop_event.set()
+        self._stop_posture(persist=False)
+        super().exit_app()
+
+
+def main() -> None:
+    api_url = os.getenv("HEALTHDESK_AGENT_API")
+    try:
+        HealthDeskPet(api_url).run()
+    except (tk.TclError, RuntimeError) as exc:
+        print(f"小灵 HealthDesk 桌宠启动失败：{exc}")
+
+
+if __name__ == "__main__":
+    main()

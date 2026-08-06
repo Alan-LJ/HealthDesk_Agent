@@ -1,0 +1,222 @@
+"""FastAPI application for Collector ingestion, Agent tools, SSE and pet actions."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+import threading
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import StreamingResponse
+
+from .events import EventBroker
+from .repository import AgentRepository
+from .rag.models import KnowledgeSearchRequest, KnowledgeSearchResponse
+from .rag.service import HealthKnowledgeService
+from .runtime import HealthDeskRuntime
+from .schemas import (
+    AgentRunRequest,
+    AgentRunResponse,
+    AgentThresholds,
+    FeatureEnvelope,
+    IngestionResponse,
+)
+from .tools import HealthDeskTools
+
+
+class HealthDeskService:
+    def __init__(self, db_path: str | Path) -> None:
+        self.repository = AgentRepository(db_path)
+        self.knowledge = HealthKnowledgeService(
+            os.getenv("HDA_RAG_DB", "data/rag/healthdesk_knowledge.db")
+        )
+        self.tools = HealthDeskTools(self.repository, self.knowledge)
+        self.runtime = HealthDeskRuntime(self.repository, self.tools)
+        self.events = EventBroker()
+        self._last_proactive: dict[str, float] = {}
+        self._cooldown_lock = threading.RLock()
+
+    def should_emit_proactive(self, reason: str) -> bool:
+        cooldown = self.repository.get_thresholds().proactive_cooldown_sec
+        now = time.monotonic()
+        with self._cooldown_lock:
+            last = self._last_proactive.get(reason, 0.0)
+            if now - last < cooldown:
+                return False
+            self._last_proactive[reason] = now
+        return True
+
+
+def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
+    service = HealthDeskService(db_path)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        yield
+        service.knowledge.close()
+        service.repository.close()
+
+    app = FastAPI(
+        title="HealthDesk Agent API",
+        version="0.5.0",
+        description=(
+            "Local-first office health Agent for Polar PPG, BLE environment data, "
+            "local posture assessment and Xiao Ling companion actions."
+        ),
+        lifespan=lifespan,
+    )
+    app.state.healthdesk = service
+
+    @app.get("/")
+    async def root() -> dict[str, Any]:
+        return {
+            "name": "HealthDesk Agent",
+            "version": app.version,
+            "docs": "/docs",
+            "health": "/health",
+            "capabilities": [
+                "polar_ppg",
+                "ble_environment",
+                "local_posture_assessment",
+                "langgraph_single_agent",
+                "desktop_pet_sse",
+                "local_health_rag",
+            ],
+        }
+
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        return {"status": "ok", "time": datetime.now(timezone.utc).isoformat()}
+
+    @app.post("/api/v1/ingestion/features", response_model=IngestionResponse)
+    async def ingest_feature(feature: FeatureEnvelope) -> IngestionResponse:
+        if feature.observed_at > datetime.now(timezone.utc) + timedelta(minutes=5):
+            raise HTTPException(status_code=422, detail="observed_at cannot be more than 5 minutes in the future")
+        event_id = service.repository.save_feature(feature)
+        service.events.publish(
+            "sensor_update",
+            {
+                "event_id": event_id,
+                "sensor_kind": feature.sensor_kind,
+                "sensor_id": feature.sensor_id,
+                "observed_at": feature.observed_at.isoformat(),
+                "quality": feature.quality,
+            },
+        )
+        proactive_action = None
+        reason = service.runtime.proactive_reason(feature)
+        if reason and service.should_emit_proactive(reason):
+            response = await asyncio.to_thread(
+                service.runtime.run,
+                f"传感器触发主动办公健康提醒：{reason}",
+                "local-user",
+            )
+            proactive_action = response.output.pet_action
+            service.events.publish("pet_action", proactive_action.model_dump(mode="json"))
+        return IngestionResponse(event_id=event_id, proactive_action=proactive_action)
+
+    @app.post("/sensors/vital/update", response_model=IngestionResponse, deprecated=True)
+    async def legacy_vital_update(payload: dict[str, Any]) -> IngestionResponse:
+        observed_at = payload.get("last_update_time") or datetime.now(timezone.utc).isoformat()
+        feature = FeatureEnvelope(
+            sensor_id=str(payload.get("source") or "legacy-vital"),
+            sensor_kind="ppg_vital",
+            observed_at=observed_at,
+            quality=payload.get("signal_quality", "unknown"),
+            confidence=payload.get("confidence", 0.0),
+            payload=payload,
+        )
+        return await ingest_feature(feature)
+
+    @app.get("/api/v1/state/current")
+    @app.get("/state/current", include_in_schema=False)
+    async def current_state() -> dict[str, Any]:
+        return service.tools.get_health_snapshot()
+
+    @app.get("/api/v1/sensors/health")
+    async def sensor_health() -> dict[str, Any]:
+        return service.tools.get_sensor_health()
+
+    @app.get("/api/v1/history/{metric}")
+    async def metric_history(
+        metric: str,
+        hours: float = Query(default=1.0, gt=0, le=168),
+        limit: int = Query(default=300, ge=1, le=2000),
+    ) -> list[dict[str, Any]]:
+        try:
+            return service.tools.query_metric_history(metric, hours, limit)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/tools")
+    async def tool_definitions() -> list[dict[str, str]]:
+        return service.tools.definitions()
+
+    @app.get("/api/v1/knowledge/status")
+    async def knowledge_status() -> dict[str, Any]:
+        return service.knowledge.status()
+
+    @app.post("/api/v1/knowledge/search", response_model=KnowledgeSearchResponse)
+    async def knowledge_search(request: KnowledgeSearchRequest) -> KnowledgeSearchResponse:
+        if not service.knowledge.ready:
+            raise HTTPException(status_code=503, detail="Local knowledge database has not been built")
+        result = await asyncio.to_thread(
+            service.knowledge.search,
+            request.query,
+            top_k=request.top_k,
+            domains=request.domains,
+            audience=request.audience,
+            use_dense=request.use_dense,
+        )
+        return KnowledgeSearchResponse.model_validate(result)
+
+    @app.get("/api/v1/agent/graph")
+    async def agent_graph() -> dict[str, str]:
+        return {"format": "mermaid", "diagram": service.runtime.graph_mermaid()}
+
+    @app.post("/api/v1/agent/run", response_model=AgentRunResponse)
+    @app.post("/agent/run", response_model=AgentRunResponse, include_in_schema=False)
+    async def run_agent(request: AgentRunRequest) -> AgentRunResponse:
+        response = await asyncio.to_thread(service.runtime.run, request.task, request.user_id)
+        service.events.publish("agent_result", response.output.model_dump(mode="json"))
+        service.events.publish("pet_action", response.output.pet_action.model_dump(mode="json"))
+        return response
+
+    @app.get("/api/v1/config/thresholds", response_model=AgentThresholds)
+    async def get_thresholds() -> AgentThresholds:
+        return service.repository.get_thresholds()
+
+    @app.put("/api/v1/config/thresholds", response_model=AgentThresholds)
+    async def put_thresholds(settings: AgentThresholds) -> AgentThresholds:
+        service.repository.set_thresholds(settings)
+        service.events.publish("configuration", {"thresholds": settings.model_dump(mode="json")})
+        return settings
+
+    @app.get("/api/v1/events/stream")
+    async def event_stream() -> StreamingResponse:
+        subscriber = service.events.subscribe()
+
+        async def generate():
+            try:
+                yield "retry: 3000\n\n"
+                while True:
+                    try:
+                        event = await asyncio.wait_for(subscriber.queue.get(), timeout=15)
+                        yield service.events.encode(event)
+                    except asyncio.TimeoutError:
+                        yield ": keep-alive\n\n"
+            finally:
+                service.events.unsubscribe(subscriber)
+
+        return StreamingResponse(
+            generate(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    return app

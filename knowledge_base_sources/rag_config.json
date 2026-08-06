@@ -1,0 +1,60 @@
+{
+  "schema_version": "1.0",
+  "exclude": {
+    "office_health/NHC_Health_Literacy_Explained_2024_draft.pdf": "与正式中文命名文件 SHA-256 相同，仅保留为重复别名，不重复入库",
+    "README.md": "语料目录说明，不属于健康证据",
+    "metadata/VALIDATION.md": "下载校验记录，不属于健康证据"
+  },
+  "overrides": {
+    "environment/GBT+18883-2022.pdf": {
+      "id": "gbt_18883_2022",
+      "title": "GB/T 18883-2022 室内空气质量标准",
+      "authority": "国家市场监督管理总局、国家标准化管理委员会",
+      "version": "GB/T 18883-2022，2023-02-01 实施",
+      "language": "zh-CN",
+      "source_url": "https://openstd.samr.gov.cn/bzgk/std/newGbInfo?hcno=6188E23AE55E8F557043401FC2EDC436",
+      "status": "downloaded_local_snapshot",
+      "recommended_indexing": true,
+      "evidence_tier": 1,
+      "audience": "health",
+      "notes": "内嵌字体映射异常；构建时强制执行中文 OCR，并保留页码。"
+    },
+    "office_health/中国公民健康素养-基本知识与技能释义.pdf": {
+      "id": "nhc_health_literacy_explained_2024",
+      "title": "中国公民健康素养——基本知识与技能释义（2024年版）",
+      "authority": "国家卫生健康委员会",
+      "version": "2024",
+      "language": "zh-CN",
+      "source_url": "https://www.nhc.gov.cn/xcs/c100122/202405/f251e896a50a49ff8c632b4b3da93126.shtml",
+      "status": "downloaded_local_snapshot",
+      "recommended_indexing": true,
+      "evidence_tier": 1,
+      "audience": "health"
+    }
+  },
+  "domain_defaults": {
+    "cardiovascular": {
+      "audience": "health",
+      "evidence_tier": 2
+    },
+    "device_protocols": {
+      "audience": "developer",
+      "evidence_tier": 1
+    },
+    "environment": {
+      "audience": "health",
+      "evidence_tier": 1
+    },
+    "office_health": {
+      "audience": "health",
+      "evidence_tier": 1
+    },
+    "wellbeing": {
+      "audience": "health",
+      "evidence_tier": 1
+    }
+  },
+  "force_ocr": [
+    "environment/GBT+18883-2022.pdf"
+  ]
+}

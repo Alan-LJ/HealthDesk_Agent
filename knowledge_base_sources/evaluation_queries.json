@@ -1,0 +1,45 @@
+[
+  {
+    "query": "GB/T 18883-2022 对夏季室内温度和相对湿度有什么要求？",
+    "expected_source_ids": ["gbt_18883_2022"],
+    "expected_top_page": 5,
+    "domains": ["environment"]
+  },
+  {
+    "query": "Polar Verity Sense 的 PPI 数据包含哪些字段？",
+    "expected_source_ids": ["polar_ppi_data", "polar_verity_sense"],
+    "domains": ["device_protocols"],
+    "audience": "developer"
+  },
+  {
+    "query": "Bluetooth Heart Rate Measurement 中 RR-Interval 字段怎样编码？",
+    "expected_source_ids": ["bluetooth_hrs_1_0"],
+    "domains": ["device_protocols"],
+    "audience": "developer"
+  },
+  {
+    "query": "成年人每周应该进行多少身体活动？",
+    "expected_source_ids": ["who_physical_activity_sedentary_2020_zh"],
+    "domains": ["office_health"]
+  },
+  {
+    "query": "久坐行为对健康有哪些风险，应该如何减少久坐？",
+    "expected_source_ids": ["who_physical_activity_sedentary_2020_zh"],
+    "domains": ["office_health"]
+  },
+  {
+    "query": "工作场所可以采取哪些心理健康支持措施？",
+    "expected_source_ids": ["who_mental_health_work_2022_zh", "who_mental_health_work_2022_en"],
+    "domains": ["wellbeing"]
+  },
+  {
+    "query": "What are the established time-domain measures of heart rate variability?",
+    "expected_source_ids": ["hrv_task_force_1996"],
+    "domains": ["cardiovascular"]
+  },
+  {
+    "query": "运动时的目标心率区间怎样估算？",
+    "expected_source_ids": ["aha_target_heart_rates"],
+    "domains": ["cardiovascular"]
+  }
+]

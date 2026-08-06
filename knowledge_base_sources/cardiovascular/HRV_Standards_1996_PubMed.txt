@@ -1,0 +1,43 @@
+
+PMID- 8598068
+OWN - NLM
+STAT- MEDLINE
+DCOM- 19960424
+LR  - 20241017
+IS  - 0009-7322 (Print)
+IS  - 0009-7322 (Linking)
+VI  - 93
+IP  - 5
+DP  - 1996 Mar 1
+TI  - Heart rate variability: standards of measurement, physiological interpretation 
+      and clinical use. Task Force of the European Society of Cardiology and the North 
+      American Society of Pacing and Electrophysiology.
+PG  - 1043-65
+LA  - eng
+PT  - Guideline
+PT  - Journal Article
+PT  - Practice Guideline
+PL  - United States
+TA  - Circulation
+JT  - Circulation
+JID - 0147763
+SB  - IM
+CIN - Circulation. 1997 Jan 7;95(1):280-1. PMID: 8994452
+CIN - Circulation. 1997 Aug 5;96(3):1056-7. PMID: 9264529
+CIN - Circulation. 1997 Sep 16;96(6):2082-3. PMID: 9323107
+CIN - Circulation. 1998 Oct 13;98(15):1589-90. PMID: 9769317
+MH  - Diabetic Neuropathies/diagnosis
+MH  - Electrocardiography
+MH  - Heart Rate/*physiology
+MH  - Humans
+MH  - Methods
+MH  - Myocardial Infarction/diagnosis
+MH  - Reproducibility of Results
+EDAT- 1996/03/01 00:00
+MHDA- 1996/03/01 00:01
+CRDT- 1996/03/01 00:00
+PHST- 1996/03/01 00:00 [pubmed]
+PHST- 1996/03/01 00:01 [medline]
+PHST- 1996/03/01 00:00 [entrez]
+PST - ppublish
+SO  - Circulation. 1996 Mar 1;93(5):1043-65.

@@ -1,0 +1,1032 @@
+"""PySide6 desktop UI for the four independent collection modes."""
+
+from __future__ import annotations
+
+import csv
+import json
+import logging
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import Qt, QThreadPool, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QPixmap
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QSplitter,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..adapters.healthdesk_api import HealthDeskApiClient
+from ..services.event_bus import EventBus
+from ..services.environment_aggregator import EnvironmentAggregator
+from ..services.vital_aggregator import VitalAggregator
+from ..storage.db import SQLiteStorage
+from ..storage.file_store import LocalFileStore
+from ..storage.models import EnvironmentReading, PolarVerityPpgFrame, ReceivedFile, VitalTrend
+from ..transports.ble_transport import BLETransport, HEART_RATE_MEASUREMENT_UUID
+from ..transports.bluetooth_file_watcher import BluetoothFileWatcherTransport
+from ..transports.bluetooth_serial_transport import BluetoothSerialTransport
+from ..transports.http_upload_transport import HttpUploadTransport
+from .widgets import EventBridge, FunctionWorker, StatCard
+
+
+APP_STYLE = """
+QMainWindow, QWidget { background: #f0f9ff; color: #0c4a6e; font-family: "Segoe UI", "Microsoft YaHei UI"; font-size: 13px; }
+QLabel, QCheckBox { background: transparent; }
+QFrame#header { background: #0b2239; border-radius: 0; }
+QFrame#header QLabel { background: transparent; }
+QLabel#brand { color: white; font-size: 22px; font-weight: 700; }
+QLabel#subtitle { color: #bae6fd; font-size: 12px; }
+QPushButton#modeButton { background: transparent; color: #d9eef9; border: 0; border-radius: 8px; padding: 10px 14px; min-height: 22px; }
+QPushButton#modeButton:hover { background: #123b5a; color: white; }
+QPushButton#modeButton:checked { background: #0284c7; color: white; font-weight: 600; }
+QPushButton { background: #ffffff; border: 1px solid #bae6fd; border-radius: 8px; padding: 8px 13px; min-height: 22px; }
+QPushButton:hover { border-color: #0284c7; color: #0369a1; background: #f0f9ff; }
+QPushButton:focus { border: 2px solid #0284c7; }
+QPushButton:disabled { background: #e8f2f8; color: #94a3b8; border-color: #d7e7ef; }
+QPushButton#primary { background: #0284c7; border-color: #0284c7; color: white; font-weight: 600; }
+QPushButton#primary:hover { background: #0369a1; border-color: #0369a1; color: white; }
+QPushButton#danger { background: #fff; border-color: #fca5a5; color: #dc2626; }
+QFrame#actionBar, QFrame#sensorToolbar { background: #ffffff; border: 1px solid #bae6fd; border-radius: 10px; }
+QGroupBox { background: white; border: 1px solid #bae6fd; border-radius: 12px; margin-top: 14px; padding: 14px 12px 12px; font-weight: 600; }
+QGroupBox::title { subcontrol-origin: margin; left: 14px; padding: 0 6px; color: #0c4a6e; }
+QLabel#sectionLabel { color: #0c4a6e; font-size: 13px; font-weight: 700; }
+QLabel#streamStatus { color: #0369a1; background: #e8f2f8; border-radius: 6px; padding: 5px 8px; }
+QLineEdit, QComboBox, QSpinBox { background: white; border: 1px solid #bae6fd; border-radius: 7px; padding: 7px; min-height: 20px; }
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border: 2px solid #0284c7; }
+QTableWidget, QTextEdit { background: white; border: 1px solid #bae6fd; border-radius: 8px; gridline-color: #e8f2f8; selection-background-color: #dbeafe; selection-color: #0c4a6e; }
+QTableWidget::item { padding: 5px; }
+QHeaderView::section { background: #e8f2f8; color: #0c4a6e; padding: 7px; border: 0; border-bottom: 1px solid #bae6fd; font-weight: 600; }
+QFrame#statCard { background: white; border: 1px solid #bae6fd; border-radius: 10px; }
+QFrame#heroStatCard { background: #0c4a6e; border: 1px solid #0c4a6e; border-radius: 12px; }
+QFrame#statCard QLabel, QFrame#heroStatCard QLabel { background: transparent; border: none; }
+QLabel#statTitle { color: #64748b; font-size: 11px; font-weight: 500; }
+QLabel#statValue { color: #0c4a6e; font-family: "Cascadia Mono", "Consolas"; font-size: 24px; font-weight: 700; }
+QLabel#statSuffix { color: #64748b; font-size: 10px; }
+QFrame#heroStatCard QLabel#statTitle { color: #bae6fd; font-size: 13px; font-weight: 600; }
+QFrame#heroStatCard QLabel#statValue { color: #ffffff; font-size: 42px; font-weight: 700; }
+QFrame#heroStatCard QLabel#statSuffix { color: #d9eef9; font-size: 12px; }
+QFrame#metricMeta { background: #f8fcff; border: 1px solid #d7e7ef; border-radius: 8px; }
+QLabel#statusPill { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; border-radius: 10px; padding: 6px 11px; }
+QLabel#warning { background: #fffbeb; color: #92400e; border: 1px solid #fcd34d; border-radius: 8px; padding: 10px; }
+QTextEdit#dataLog { font-family: "Cascadia Mono", "Consolas"; font-size: 11px; }
+QScrollArea#metricScroll { background: transparent; border: 0; }
+QScrollArea#metricScroll > QWidget > QWidget { background: transparent; }
+QSplitter::handle { background: #d7e7ef; }
+QSplitter::handle:hover { background: #7dd3fc; }
+"""
+
+
+BEIJING_TIMEZONE = timezone(timedelta(hours=8), name="UTC+08:00")
+
+
+def format_beijing_time(value: str | None) -> str:
+    """Format an ISO-8601 timestamp for the Collector's Beijing-time UI."""
+
+    if not value:
+        return "—"
+    try:
+        normalized = value.strip()
+        if normalized.endswith(("Z", "z")):
+            normalized = f"{normalized[:-1]}+00:00"
+        parsed = datetime.fromisoformat(normalized)
+        if parsed.tzinfo is None:
+            # Collector timestamps are UTC by contract; tolerate older naive rows.
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        localized = parsed.astimezone(BEIJING_TIMEZONE)
+    except (AttributeError, TypeError, ValueError):
+        return "—"
+    return f"{localized:%Y-%m-%d %H:%M:%S}（北京时间）"
+
+
+def _hex_preview(value: str | None, max_bytes: int = 32) -> str:
+    if not value:
+        return "—"
+    limit = max_bytes * 2
+    return value if len(value) <= limit else f"{value[:limit]}…(+{(len(value) - limit) // 2} B)"
+
+
+def format_packet_line(packet: Any, clock: str) -> str:
+    """Render sensor packets without pretending binary PMD bytes are UTF-8 text."""
+
+    parsed = packet.parsed_json or {}
+    parser_name = str(packet.parser_name or "")
+    prefix = f"[{clock}] {packet.device_name or packet.device_address or packet.source_type}"
+    if parser_name == "polar_verity_pmd_data" and parsed.get("measurement") == "ppg":
+        ranges = "; ".join(
+            f"CH{index + 1} {values[0]}..{values[1]}"
+            for index, values in enumerate(parsed.get("ppg_ranges") or [])
+        ) or "—"
+        return (
+            f"{prefix} | PPG {parsed.get('sample_rate_hz')} Hz | "
+            f"{parsed.get('sample_count')} samples | "
+            f"{'compressed' if parsed.get('compressed') else 'raw'} | "
+            f"last={parsed.get('last_ppg') or '—'} | ranges={ranges} | "
+            f"ambient={parsed.get('ambient_range') or '—'} | "
+            f"hex={_hex_preview(packet.payload_hex)}"
+        )
+    if parser_name == "polar_verity_pmd_data" and parsed.get("measurement") == "ppi":
+        return (
+            f"{prefix} | PPI | HR={parsed.get('heart_rate_bpm')} BPM | "
+            f"intervals={parsed.get('pp_intervals_ms') or []} ms | "
+            f"hex={_hex_preview(packet.payload_hex)}"
+        )
+    if parser_name == "polar_verity_pmd_control_point":
+        return (
+            f"{prefix} | PMD control | op={parsed.get('opcode')} | "
+            f"type={parsed.get('measurement_type')} | status={parsed.get('status')} | "
+            f"params={parsed.get('parameters_hex') or '—'}"
+        )
+
+    parts = [
+        prefix,
+        str(packet.channel or "—"),
+        f"hex={_hex_preview(packet.payload_hex)}",
+    ]
+    if packet.payload_text:
+        parts.append(f"text={packet.payload_text.replace(chr(10), r'\n')}")
+    if parsed:
+        parts.append(f"parsed={json.dumps(parsed, ensure_ascii=False, separators=(',', ':'))}")
+    return " | ".join(parts)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, data_dir: str | Path = "data") -> None:
+        super().__init__()
+        self.data_dir = Path(data_dir).resolve()
+        self.storage = SQLiteStorage(self.data_dir / "local_collector.db")
+        self.file_store = LocalFileStore(self.data_dir / "received")
+        self.aggregator = VitalAggregator()
+        self.environment_aggregator = EnvironmentAggregator()
+        self.bridge = EventBridge()
+        self.thread_pool = QThreadPool.globalInstance()
+        self._workers: set[FunctionWorker] = set()
+        self._ble_devices: list[dict[str, Any]] = []
+
+        self.ble_events = EventBus()
+        self.file_events = EventBus()
+        self.serial_events = EventBus()
+        self.http_events = EventBus()
+        self.ble = BLETransport(
+            self.storage,
+            self.aggregator,
+            self.ble_events,
+            environment_aggregator=self.environment_aggregator,
+        )
+        self.file_watcher = BluetoothFileWatcherTransport(self.storage, self.file_store, self.file_events)
+        self.serial = BluetoothSerialTransport(self.storage, self.serial_events)
+        self.http = HttpUploadTransport(self.storage, self.file_store, self.http_events)
+        self.agent = HealthDeskApiClient(on_status=lambda ok, msg: self.bridge.agent_status.emit(ok, msg))
+
+        self._wire_events()
+        self._build_ui()
+        self._load_known_ble_devices()
+        self._load_recent_files()
+        self.setWindowTitle("HealthDesk Local Data Collector")
+        self.setMinimumSize(1200, 760)
+        self.resize(1440, 900)
+        self.setStyleSheet(APP_STYLE)
+        QTimer.singleShot(0, self.refresh_ports)
+        if self.agent.enabled_by_environment:
+            self.push_checkbox.setChecked(True)
+
+    def _wire_events(self) -> None:
+        self.ble_events.subscribe("devices", self.bridge.ble_devices.emit)
+        self.ble_events.subscribe("gatt", self.bridge.ble_gatt.emit)
+        self.ble_events.subscribe("packet", self.bridge.packet.emit)
+        self.ble_events.subscribe("vital_trend", self.bridge.trend.emit)
+        self.ble_events.subscribe("environment", self.bridge.environment.emit)
+        self.ble_events.subscribe("ppg_frame", self.bridge.ppg_frame.emit)
+        self.ble_events.subscribe("polar_stream_status", self.bridge.polar_stream_status.emit)
+        self.ble_events.subscribe("connections", self.bridge.ble_connections.emit)
+        self.file_events.subscribe("file", self.bridge.received_file.emit)
+        self.serial_events.subscribe("packet", self.bridge.packet.emit)
+        self.serial_events.subscribe("sensor_sample", self.bridge.sensor_sample.emit)
+        self.http_events.subscribe("file", self.bridge.received_file.emit)
+        for bus in (self.ble_events, self.file_events, self.serial_events, self.http_events):
+            bus.subscribe("status", self.bridge.status.emit)
+            bus.subscribe("error", self.bridge.error.emit)
+
+        self.bridge.ble_devices.connect(self._show_ble_devices)
+        self.bridge.ble_gatt.connect(self._show_gatt)
+        self.bridge.packet.connect(self._show_packet)
+        self.bridge.trend.connect(self._show_trend)
+        self.bridge.environment.connect(self._show_environment)
+        self.bridge.ppg_frame.connect(self._show_ppg_frame)
+        self.bridge.polar_stream_status.connect(self._show_polar_stream_status)
+        self.bridge.ble_connections.connect(self._show_ble_connections)
+        self.bridge.received_file.connect(self._add_file)
+        self.bridge.sensor_sample.connect(self._show_sensor_sample)
+        self.bridge.status.connect(lambda status: self._log(status.message))
+        self.bridge.error.connect(self._show_error)
+        self.bridge.agent_status.connect(self._show_agent_status)
+
+    def _build_ui(self) -> None:
+        root = QWidget()
+        root_layout = QVBoxLayout(root)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+        root_layout.addWidget(self._build_header())
+
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(22, 18, 22, 18)
+        body_layout.setSpacing(12)
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self._build_ble_page())
+        self.pages.addWidget(self._build_file_page())
+        self.pages.addWidget(self._build_serial_page())
+        self.pages.addWidget(self._build_http_page())
+        body_layout.addWidget(self.pages, 1)
+        log_label = QLabel("运行状态")
+        log_label.setObjectName("sectionLabel")
+        body_layout.addWidget(log_label)
+        self.global_log = QTextEdit()
+        self.global_log.setObjectName("dataLog")
+        self.global_log.setReadOnly(True)
+        self.global_log.setMaximumHeight(90)
+        self.global_log.document().setMaximumBlockCount(400)
+        self.global_log.setPlaceholderText("运行日志将在这里显示…")
+        body_layout.addWidget(self.global_log)
+        root_layout.addWidget(body, 1)
+        self.setCentralWidget(root)
+
+    def _build_header(self) -> QWidget:
+        header = QFrame()
+        header.setObjectName("header")
+        layout = QHBoxLayout(header)
+        layout.setContentsMargins(22, 14, 22, 14)
+        brand_box = QVBoxLayout()
+        brand = QLabel("HealthDesk Local Data Collector")
+        brand.setObjectName("brand")
+        subtitle = QLabel("本地采集 · 结构化存储 · 可选 Agent 推送")
+        subtitle.setObjectName("subtitle")
+        brand_box.addWidget(brand)
+        brand_box.addWidget(subtitle)
+        layout.addLayout(brand_box)
+        layout.addStretch()
+        self.mode_group = QButtonGroup(self)
+        self.mode_group.setExclusive(True)
+        names = ["BLE 传感器", "蓝牙文件接收", "蓝牙串口 / SPP", "Wi-Fi 上传"]
+        for index, name in enumerate(names):
+            button = QPushButton(name)
+            button.setObjectName("modeButton")
+            button.setCheckable(True)
+            self.mode_group.addButton(button, index)
+            layout.addWidget(button)
+            if index == 0:
+                button.setChecked(True)
+        self.mode_group.idClicked.connect(self.pages_set_index)
+        return header
+
+    def pages_set_index(self, index: int) -> None:
+        if hasattr(self, "pages"):
+            self.pages.setCurrentIndex(index)
+
+    def _build_ble_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        action_bar = QFrame()
+        action_bar.setObjectName("actionBar")
+        toolbar = QHBoxLayout(action_bar)
+        toolbar.setContentsMargins(10, 8, 10, 8)
+        toolbar.setSpacing(8)
+        self.scan_button = QPushButton("扫描设备（5 秒）")
+        self.scan_button.setObjectName("primary")
+        self.scan_button.clicked.connect(self.scan_ble)
+        self.fast_scan_checkbox = QCheckBox("历史设备优先")
+        self.fast_scan_checkbox.setChecked(True)
+        self.fast_scan_checkbox.setToolTip("发现曾成功连接的设备后立即停止扫描；取消勾选可完整扫描新设备")
+        self.connect_ble_button = QPushButton("连接所选设备")
+        self.connect_ble_button.setToolTip("BLE GATT 直连，无需点击 Windows 的“添加设备”通知")
+        self.connect_ble_button.clicked.connect(self.connect_ble)
+        self.disconnect_ble_button = QPushButton("断开当前设备")
+        self.disconnect_ble_button.setObjectName("danger")
+        self.disconnect_ble_button.clicked.connect(lambda: self._run_task(self.ble.disconnect, None, "BLE 断开失败"))
+        self.ble_status = QLabel("● 未连接")
+        self.ble_status.setObjectName("statusPill")
+        toolbar.addWidget(self.scan_button)
+        toolbar.addWidget(self.fast_scan_checkbox)
+        toolbar.addWidget(self.connect_ble_button)
+        toolbar.addWidget(self.disconnect_ble_button)
+        toolbar.addStretch()
+        toolbar.addWidget(self.ble_status)
+        layout.addWidget(action_bar)
+
+        content = QSplitter(Qt.Orientation.Horizontal)
+        content.setChildrenCollapsible(False)
+
+        left_panel = QWidget()
+        left = QVBoxLayout(left_panel)
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(12)
+        device_group = QGroupBox("附近 BLE 设备")
+        device_layout = QVBoxLayout(device_group)
+        self.ble_device_table = self._table(["设备名称", "Address", "RSSI", "广播 Service UUID"])
+        self.ble_device_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.ble_device_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.ble_device_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.ble_device_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        device_layout.addWidget(self.ble_device_table)
+        left.addWidget(device_group, 1)
+
+        gatt_group = QGroupBox("GATT Services / Characteristics")
+        gatt_layout = QVBoxLayout(gatt_group)
+        self.gatt_table = self._table(["Service", "Characteristic", "属性"])
+        self.gatt_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.gatt_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.gatt_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.gatt_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        gatt_layout.addWidget(self.gatt_table)
+        gatt_actions = QHBoxLayout()
+        read_button = QPushButton("Read")
+        read_button.clicked.connect(self.read_characteristic)
+        notify_button = QPushButton("订阅 Notify")
+        notify_button.clicked.connect(self.subscribe_characteristic)
+        gatt_actions.addWidget(read_button)
+        gatt_actions.addWidget(notify_button)
+        gatt_actions.addStretch()
+        gatt_layout.addLayout(gatt_actions)
+        left.addWidget(gatt_group, 1)
+
+        right = QSplitter(Qt.Orientation.Vertical)
+        right.setChildrenCollapsible(False)
+        polar_group = QGroupBox("BLE 生理与环境传感器")
+        polar_layout = QVBoxLayout(polar_group)
+        polar_layout.setSpacing(8)
+
+        sensor_toolbar = QFrame()
+        sensor_toolbar.setObjectName("sensorToolbar")
+        verity_controls = QHBoxLayout(sensor_toolbar)
+        verity_controls.setContentsMargins(8, 7, 8, 7)
+        verity_controls.setSpacing(7)
+        self.polar_stream_combo = QComboBox()
+        self.polar_stream_combo.addItem("原始 PPG", "ppg")
+        self.polar_stream_combo.addItem("PPI 间期", "ppi")
+        self.polar_rate_combo = QComboBox()
+        self.polar_rate_combo.addItems(["28", "44", "55", "135", "176"])
+        self.polar_rate_combo.setCurrentText("55")
+        self.polar_sdk_mode = QCheckBox("SDK Mode")
+        self.polar_start_button = QPushButton("启动 Verity 数据流")
+        self.polar_start_button.setObjectName("primary")
+        self.polar_start_button.clicked.connect(self.start_polar_stream)
+        self.polar_stop_button = QPushButton("停止数据流")
+        self.polar_stop_button.clicked.connect(self.stop_polar_stream)
+        self.polar_stream_status = QLabel("PMD：未启动")
+        self.polar_stream_status.setObjectName("streamStatus")
+        self.polar_stream_combo.currentIndexChanged.connect(self._update_polar_stream_controls)
+        verity_label = QLabel("Verity Sense")
+        verity_label.setObjectName("sectionLabel")
+        verity_controls.addWidget(verity_label)
+        verity_controls.addWidget(self.polar_stream_combo)
+        verity_controls.addWidget(QLabel("采样率"))
+        verity_controls.addWidget(self.polar_rate_combo)
+        verity_controls.addWidget(self.polar_sdk_mode)
+        verity_controls.addStretch()
+        verity_controls.addWidget(self.polar_start_button)
+        verity_controls.addWidget(self.polar_stop_button)
+        polar_layout.addWidget(sensor_toolbar)
+        polar_layout.addWidget(self.polar_stream_status)
+
+        metrics_label = QLabel("关键生命体征")
+        metrics_label.setObjectName("sectionLabel")
+        polar_layout.addWidget(metrics_label)
+
+        primary_cards = QGridLayout()
+        primary_cards.setContentsMargins(0, 0, 0, 0)
+        primary_cards.setHorizontalSpacing(10)
+        primary_cards.setVerticalSpacing(10)
+        self.hr_card = StatCard("当前心率", "—", "BPM · 标准 BLE 心率服务", emphasis=True)
+        self.avg30_card = StatCard("30 秒平均", "—", "BPM")
+        self.avg60_card = StatCard("60 秒平均", "—", "BPM")
+        self.rmssd_card = StatCard("RMSSD", "—", "ms")
+        self.quality_card = StatCard("信号质量", "unknown", "confidence 0.00")
+        primary_cards.addWidget(self.hr_card, 0, 0, 2, 1)
+        primary_cards.addWidget(self.avg30_card, 0, 1)
+        primary_cards.addWidget(self.avg60_card, 0, 2)
+        primary_cards.addWidget(self.rmssd_card, 1, 1)
+        primary_cards.addWidget(self.quality_card, 1, 2)
+        for column in range(3):
+            primary_cards.setColumnStretch(column, 1)
+        polar_layout.addLayout(primary_cards)
+
+        sensor_label = QLabel("传感器与环境")
+        sensor_label.setObjectName("sectionLabel")
+        polar_layout.addWidget(sensor_label)
+        secondary_cards = QGridLayout()
+        secondary_cards.setContentsMargins(0, 0, 0, 0)
+        secondary_cards.setHorizontalSpacing(10)
+        self.rr_card = StatCard("RR 间期数", "0", "最近 60 秒")
+        self.temperature_card = StatCard("环境温度", "—", "°C")
+        self.humidity_card = StatCard("相对湿度", "—", "%RH")
+        self.raw_ppg_card = StatCard("原始 PPG", "未启用", "Verity Sense PMD")
+        self.ppg_frame_card = StatCard("PPG 帧", "—", "样本/帧")
+        for index, card in enumerate((self.rr_card, self.raw_ppg_card, self.ppg_frame_card, self.temperature_card, self.humidity_card)):
+            secondary_cards.addWidget(card, 0, index)
+        for column in range(5):
+            secondary_cards.setColumnStretch(column, 1)
+        polar_layout.addLayout(secondary_cards)
+
+        metric_meta = QFrame()
+        metric_meta.setObjectName("metricMeta")
+        metric_meta_layout = QHBoxLayout(metric_meta)
+        metric_meta_layout.setContentsMargins(10, 7, 10, 7)
+        self.rr_label = QLabel("RR intervals: —")
+        self.last_update_label = QLabel("最后更新：—")
+        metric_meta_layout.addWidget(self.rr_label)
+        metric_meta_layout.addStretch()
+        metric_meta_layout.addWidget(self.last_update_label)
+        polar_layout.addWidget(metric_meta)
+        flags = QHBoxLayout()
+        sqlite_check = QCheckBox("写入 SQLite")
+        sqlite_check.setChecked(True)
+        sqlite_check.setEnabled(False)
+        self.push_checkbox = QCheckBox("推送给 HealthDesk Agent")
+        self.push_checkbox.toggled.connect(self.toggle_agent_push)
+        flags.addWidget(sqlite_check)
+        flags.addWidget(self.push_checkbox)
+        polar_layout.addLayout(flags)
+        warning = QLabel("SDK Mode 可采集原始 PPG，但该模式下 Polar 不提供 Heart Rate 与 PPI；生命体征仅供办公健康趋势参考，不用于医疗诊断。")
+        warning.setWordWrap(True)
+        warning.setObjectName("warning")
+        polar_layout.addWidget(warning)
+
+        polar_group.setMinimumHeight(620)
+        polar_scroll = QScrollArea()
+        polar_scroll.setObjectName("metricScroll")
+        polar_scroll.setWidgetResizable(True)
+        polar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        polar_scroll.setWidget(polar_group)
+        right.addWidget(polar_scroll)
+
+        packet_group = QGroupBox("实时数据")
+        packet_layout = QVBoxLayout(packet_group)
+        self.ble_packet_log = QTextEdit()
+        self.ble_packet_log.setObjectName("dataLog")
+        self.ble_packet_log.setReadOnly(True)
+        self.ble_packet_log.setMinimumHeight(100)
+        self.ble_packet_log.setPlaceholderText("BLE 二进制包显示为结构化摘要和十六进制预览，不按 UTF-8 文本解码。")
+        self.ble_packet_log.document().setMaximumBlockCount(500)
+        packet_layout.addWidget(self.ble_packet_log)
+        right.addWidget(packet_group)
+        right.setStretchFactor(0, 4)
+        right.setStretchFactor(1, 1)
+        right.setSizes([640, 170])
+
+        content.addWidget(left_panel)
+        content.addWidget(right)
+        content.setStretchFactor(0, 9)
+        content.setStretchFactor(1, 11)
+        content.setSizes([620, 760])
+        layout.addWidget(content, 1)
+        return page
+
+    def _build_file_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        row = QHBoxLayout()
+        self.watch_directory = QLineEdit(str(Path.home() / "Downloads"))
+        browse = QPushButton("选择目录")
+        browse.clicked.connect(self.choose_watch_directory)
+        self.watch_button = QPushButton("开始监听")
+        self.watch_button.setObjectName("primary")
+        self.watch_button.clicked.connect(self.toggle_file_watch)
+        row.addWidget(QLabel("Windows 蓝牙接收目录"))
+        row.addWidget(self.watch_directory, 1)
+        row.addWidget(browse)
+        row.addWidget(self.watch_button)
+        layout.addLayout(row)
+        note = QLabel("本模式不接管 Windows 蓝牙传输；请先用系统“接收文件”，本工具只监听所选目录并自动入库。")
+        note.setObjectName("warning")
+        layout.addWidget(note)
+        split = QHBoxLayout()
+        files_group = QGroupBox("已接收文件")
+        files_layout = QVBoxLayout(files_group)
+        self.file_table = self._table(["文件名", "类型", "大小", "SHA-256", "来源", "接收时间"])
+        self.file_table.itemSelectionChanged.connect(self.preview_selected_file)
+        files_layout.addWidget(self.file_table)
+        open_button = QPushButton("打开文件所在目录")
+        open_button.clicked.connect(self.open_selected_file_directory)
+        files_layout.addWidget(open_button)
+        preview_group = QGroupBox("预览 / 元数据")
+        preview_layout = QVBoxLayout(preview_group)
+        self.file_image_preview = QLabel("选择文件查看预览")
+        self.file_image_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.file_image_preview.setMinimumSize(300, 240)
+        self.file_image_preview.setScaledContents(False)
+        self.file_text_preview = QTextEdit()
+        self.file_text_preview.setReadOnly(True)
+        preview_layout.addWidget(self.file_image_preview, 2)
+        preview_layout.addWidget(self.file_text_preview, 1)
+        split.addWidget(files_group, 3)
+        split.addWidget(preview_group, 2)
+        layout.addLayout(split, 1)
+        return page
+
+    def _build_serial_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        toolbar = QHBoxLayout()
+        self.port_combo = QComboBox()
+        self.baud_combo = QComboBox()
+        self.baud_combo.addItems(["9600", "19200", "38400", "57600", "115200"])
+        refresh = QPushButton("刷新 COM 口")
+        refresh.clicked.connect(self.refresh_ports)
+        self.serial_button = QPushButton("连接")
+        self.serial_button.setObjectName("primary")
+        self.serial_button.clicked.connect(self.toggle_serial)
+        toolbar.addWidget(QLabel("COM 口"))
+        toolbar.addWidget(self.port_combo, 1)
+        toolbar.addWidget(QLabel("Baudrate"))
+        toolbar.addWidget(self.baud_combo)
+        toolbar.addWidget(refresh)
+        toolbar.addWidget(self.serial_button)
+        layout.addLayout(toolbar)
+        example = QLabel('支持 JSON Line：{"sensor_type":"hydration","value":320,"unit":"ml"}；也支持带表头的 CSV Line。')
+        example.setObjectName("warning")
+        layout.addWidget(example)
+        self.serial_table = self._table(["时间", "Parser", "Sensor type", "原始内容 / parsed_json"])
+        layout.addWidget(self.serial_table, 1)
+        return page
+
+    def _build_http_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        group = QGroupBox("同一局域网内的手机文件上传")
+        group_layout = QVBoxLayout(group)
+        settings = QHBoxLayout()
+        self.http_port = QSpinBox()
+        self.http_port.setRange(1024, 65535)
+        self.http_port.setValue(8765)
+        self.http_button = QPushButton("启动上传服务")
+        self.http_button.setObjectName("primary")
+        self.http_button.clicked.connect(self.toggle_http)
+        settings.addWidget(QLabel("监听端口"))
+        settings.addWidget(self.http_port)
+        settings.addWidget(self.http_button)
+        settings.addStretch()
+        group_layout.addLayout(settings)
+        self.http_address = QLineEdit("服务尚未启动")
+        self.http_address.setReadOnly(True)
+        copy_button = QPushButton("复制地址")
+        copy_button.clicked.connect(lambda: QApplication.clipboard().setText(self.http_address.text()))
+        address_row = QHBoxLayout()
+        address_row.addWidget(QLabel("手机访问地址"))
+        address_row.addWidget(self.http_address, 1)
+        address_row.addWidget(copy_button)
+        group_layout.addLayout(address_row)
+        instructions = QLabel("电脑和 Android 手机需连接同一可信 Wi-Fi。启动后，在手机浏览器打开上方地址即可上传图片、CSV、Excel、PDF 或 Word 文档。首次运行时请允许 Windows 防火墙的“专用网络”访问。")
+        instructions.setWordWrap(True)
+        instructions.setObjectName("warning")
+        group_layout.addWidget(instructions)
+        self.http_files = self._table(["上传时间", "文件名", "大小", "保存路径"])
+        group_layout.addWidget(self.http_files, 1)
+        layout.addWidget(group, 1)
+        return page
+
+    @staticmethod
+    def _table(headers: list[str]) -> QTableWidget:
+        table = QTableWidget(0, len(headers))
+        table.setHorizontalHeaderLabels(headers)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        table.verticalHeader().setVisible(False)
+        table.verticalHeader().setDefaultSectionSize(34)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.setAlternatingRowColors(True)
+        return table
+
+    def _run_task(self, function, success=None, context: str = "操作失败") -> FunctionWorker:
+        worker = FunctionWorker(function)
+        self._workers.add(worker)
+        if success:
+            worker.signals.result.connect(success)
+        worker.signals.error.connect(lambda detail: self._show_error(f"{context}：{detail}"))
+        worker.signals.finished.connect(lambda: self._workers.discard(worker))
+        self.thread_pool.start(worker)
+        return worker
+
+    def scan_ble(self) -> None:
+        self.scan_button.setEnabled(False)
+        self.fast_scan_checkbox.setEnabled(False)
+        stop_on_known = self.fast_scan_checkbox.isChecked()
+        self.scan_button.setText("扫描中（最多 5 秒）…")
+        self.ble_status.setText("● 正在快速查找历史设备…" if stop_on_known else "● 正在扫描新设备…")
+        worker = self._run_task(
+            lambda: self.ble.scan(5, stop_on_known=stop_on_known),
+            None,
+            "BLE 扫描失败",
+        )
+
+        def restore_scan_button() -> None:
+            self.scan_button.setEnabled(True)
+            self.fast_scan_checkbox.setEnabled(True)
+            self.scan_button.setText("扫描设备（5 秒）")
+
+        worker.signals.finished.connect(restore_scan_button)
+
+    def _show_ble_devices(self, devices: list[dict[str, Any]]) -> None:
+        self._ble_devices = devices
+        self.ble_device_table.setRowCount(0)
+        for device in devices:
+            row = self.ble_device_table.rowCount()
+            self.ble_device_table.insertRow(row)
+            advertised_services = ", ".join(device.get("service_uuids") or []) or "—"
+            is_historical = bool(device.get("registered")) and not bool(device.get("available", True))
+            display_name = f"{device['name']}（历史）" if is_historical else device["name"]
+            for column, value in enumerate(
+                (
+                    display_name,
+                    device["address"],
+                    "历史" if is_historical else (device["rssi"] if device["rssi"] is not None else "—"),
+                    advertised_services,
+                )
+            ):
+                item = QTableWidgetItem(str(value))
+                item.setToolTip(str(value))
+                self.ble_device_table.setItem(row, column, item)
+        self.scan_button.setEnabled(True)
+        live_count = sum(1 for device in devices if device.get("available", True))
+        historical_count = len(devices) - live_count
+        if devices and self.ble_device_table.currentRow() < 0:
+            self.ble_device_table.selectRow(0)
+        suffix = f"，另有 {historical_count} 个历史设备" if historical_count else ""
+        self.ble_status.setText(f"● 发现 {live_count} 个在线设备{suffix}")
+
+    def _load_known_ble_devices(self) -> None:
+        devices = self.ble.known_devices
+        if not devices:
+            return
+        self._show_ble_devices(devices)
+        self.ble_device_table.selectRow(0)
+        self.ble_status.setText(f"● 已载入 {len(devices)} 个历史设备，可直接连接")
+
+    def connect_ble(self) -> None:
+        row = self.ble_device_table.currentRow()
+        if row < 0:
+            self._show_error("请先选择一个 BLE 设备")
+            return
+        device = self._ble_devices[row]
+        self.connect_ble_button.setEnabled(False)
+        self.connect_ble_button.setText("正在连接…")
+        self.ble_status.setText("● 正在连接…")
+
+        def connected(_result) -> None:
+            self.connect_ble_button.setEnabled(True)
+            self.connect_ble_button.setText("连接所选设备")
+            self.ble_status.setText(f"● 已连接 {device['name']}（共 {len(self.ble.connected_devices)} 个）")
+
+        worker = self._run_task(lambda: self.ble.connect(device["address"], device["name"]), connected, "BLE 连接失败")
+
+        def restore_connect_button() -> None:
+            self.connect_ble_button.setEnabled(True)
+            self.connect_ble_button.setText("连接所选设备")
+
+        worker.signals.finished.connect(restore_connect_button)
+
+    def _update_polar_stream_controls(self, _index: int | None = None) -> None:
+        is_ppg = self.polar_stream_combo.currentData() == "ppg"
+        self.polar_rate_combo.setEnabled(is_ppg)
+        self.polar_sdk_mode.setEnabled(is_ppg)
+        if not is_ppg:
+            self.polar_sdk_mode.setChecked(False)
+
+    def start_polar_stream(self) -> None:
+        stream_type = str(self.polar_stream_combo.currentData())
+        sample_rate = int(self.polar_rate_combo.currentText())
+        sdk_mode = self.polar_sdk_mode.isChecked()
+        self.polar_start_button.setEnabled(False)
+        self.polar_stream_status.setText("PMD：正在协商设置…")
+
+        def started(result: dict[str, Any]) -> None:
+            self._show_polar_stream_status(result)
+            self.polar_start_button.setEnabled(True)
+
+        worker = self._run_task(
+            lambda: self.ble.start_polar_stream(stream_type, sample_rate, sdk_mode),
+            started,
+            "Verity Sense 数据流启动失败",
+        )
+        worker.signals.finished.connect(lambda: self.polar_start_button.setEnabled(True))
+
+    def stop_polar_stream(self) -> None:
+        stream_type = str(self.polar_stream_combo.currentData())
+        self.polar_stop_button.setEnabled(False)
+        worker = self._run_task(
+            lambda: self.ble.stop_polar_stream(stream_type, disable_sdk_mode=True),
+            self._show_polar_stream_status,
+            "Verity Sense 数据流停止失败",
+        )
+        worker.signals.finished.connect(lambda: self.polar_stop_button.setEnabled(True))
+
+    def _show_gatt(self, characteristics: list[dict[str, Any]]) -> None:
+        self.gatt_table.setRowCount(0)
+        heart_rate_row = -1
+        for item in characteristics:
+            row = self.gatt_table.rowCount()
+            self.gatt_table.insertRow(row)
+            values = (item["service_uuid"], item["uuid"], ", ".join(item["properties"]))
+            for column, value in enumerate(values):
+                cell = QTableWidgetItem(value)
+                cell.setToolTip(value)
+                self.gatt_table.setItem(row, column, cell)
+            if item["uuid"].lower() == HEART_RATE_MEASUREMENT_UUID:
+                heart_rate_row = row
+        if heart_rate_row >= 0:
+            self.gatt_table.selectRow(heart_rate_row)
+            self._run_task(lambda: self.ble.subscribe(HEART_RATE_MEASUREMENT_UUID), None, "Polar H10 自动订阅失败")
+
+    def _selected_characteristic(self) -> str | None:
+        row = self.gatt_table.currentRow()
+        item = self.gatt_table.item(row, 1) if row >= 0 else None
+        return item.text() if item else None
+
+    def read_characteristic(self) -> None:
+        uuid = self._selected_characteristic()
+        if not uuid:
+            self._show_error("请先选择一个 characteristic")
+            return
+        self._run_task(lambda: self.ble.read(uuid), None, "读取 characteristic 失败")
+
+    def subscribe_characteristic(self) -> None:
+        uuid = self._selected_characteristic()
+        if not uuid:
+            self._show_error("请先选择一个 characteristic")
+            return
+        self._run_task(lambda: self.ble.subscribe(uuid), None, "订阅 characteristic 失败")
+
+    def _show_packet(self, packet) -> None:
+        parsed = json.dumps(packet.parsed_json, ensure_ascii=False) if packet.parsed_json else ""
+        line = format_packet_line(packet, self._clock())
+        if packet.source_type == "ble":
+            self.ble_packet_log.append(line)
+        elif packet.source_type == "bluetooth_serial":
+            row = 0
+            self.serial_table.insertRow(row)
+            values = (self._clock(), packet.parser_name, (packet.parsed_json or {}).get("sensor_type", "—"), packet.payload_text or parsed)
+            for column, value in enumerate(values):
+                self.serial_table.setItem(row, column, QTableWidgetItem(str(value)))
+        # Sensor payloads belong to their dedicated data views. The global log is
+        # reserved for operational state, errors and connection feedback.
+        if packet.source_type != "ble":
+            self._log(line)
+
+    def _show_sensor_sample(self, sample) -> None:
+        self._log(f"结构化样本：{sample.sensor_type} {json.dumps(sample.value_json, ensure_ascii=False)}")
+
+    def _show_trend(self, trend: VitalTrend) -> None:
+        rounded = lambda value: "—" if value is None else f"{value:.1f}"
+        self.hr_card.set_value(trend.heart_rate_bpm)
+        self.avg30_card.set_value(rounded(trend.avg_hr_30s))
+        self.avg60_card.set_value(rounded(trend.avg_hr_60s))
+        self.rmssd_card.set_value(rounded(trend.rmssd_ms))
+        self.quality_card.set_value(trend.signal_quality, f"confidence {trend.confidence:.2f}")
+        self.rr_card.set_value(trend.rr_count_60s)
+        if trend.raw_ppg_available:
+            self.raw_ppg_card.set_value(
+                f"{trend.ppg_sample_rate_hz} Hz",
+                f"{trend.ppg_channel_count or 0} PPG channels · 本地保存",
+            )
+        elif trend.ppg_stream_mode == "ppi":
+            self.raw_ppg_card.set_value("PPI 模式", "原始 PPG 未启用")
+        elif trend.ppg_stream_mode == "heart_rate":
+            self.raw_ppg_card.set_value("HR 模式", "标准 BLE 0x2A37")
+        recent_rr = ", ".join(f"{value:.0f}" for value in trend.rr_intervals_ms[-8:]) or "—"
+        self.rr_label.setText(f"RR intervals: {recent_rr} ms")
+        self.last_update_label.setText(f"最后更新：{format_beijing_time(trend.last_update_time)}")
+
+    def _show_ppg_frame(self, frame: PolarVerityPpgFrame) -> None:
+        self.ppg_frame_card.set_value(
+            len(frame.channels),
+            f"样本/帧 · {'压缩' if frame.compressed else '未压缩'}",
+        )
+        self.raw_ppg_card.set_value(frame.sample_rate_hz, "Hz · 3 PPG channels · 本地保存")
+
+    def _show_polar_stream_status(self, status: dict[str, Any]) -> None:
+        if status.get("status") == "streaming":
+            stream = str(status.get("stream_type", "")).upper()
+            rate = status.get("selected_sample_rate_hz")
+            mode = "SDK Mode" if status.get("sdk_mode") else "普通模式"
+            rate_text = f" · {rate} Hz" if rate else ""
+            self.polar_stream_status.setText(f"PMD：{stream} 采集中 · {mode}{rate_text}")
+        else:
+            self.polar_stream_status.setText("PMD：已停止")
+            self.raw_ppg_card.set_value("未启用", "Verity Sense PMD")
+        self._log(f"Polar PMD 状态：{json.dumps(status, ensure_ascii=False)}")
+
+    def _show_environment(self, reading: EnvironmentReading) -> None:
+        temperature = "—" if reading.temperature_c is None else f"{reading.temperature_c:.1f}"
+        humidity = "—" if reading.humidity_percent is None else f"{reading.humidity_percent:.1f}"
+        self.temperature_card.set_value(temperature, f"°C · {reading.signal_quality}")
+        self.humidity_card.set_value(humidity, f"%RH · {reading.signal_quality}")
+
+    def _show_ble_connections(self, connections: list[dict[str, Any]]) -> None:
+        if connections:
+            names = ", ".join(str(item.get("name") or item.get("address")) for item in connections)
+            self.ble_status.setText(f"● 已连接 {len(connections)} 个：{names}")
+        else:
+            self.ble_status.setText("● 未连接")
+
+    def _agent_features(self) -> list[VitalTrend | EnvironmentReading]:
+        result: list[VitalTrend | EnvironmentReading] = []
+        vital = self.aggregator.trend()
+        environment = self.environment_aggregator.reading()
+        if vital.heart_rate_bpm is not None or vital.raw_ppg_available or vital.ppg_stream_mode == "ppi":
+            result.append(vital)
+        if environment.temperature_c is not None or environment.humidity_percent is not None:
+            result.append(environment)
+        return result
+
+    def toggle_agent_push(self, checked: bool) -> None:
+        if checked:
+            self.agent.start(self._agent_features)
+        else:
+            self.agent.stop()
+
+    def _show_agent_status(self, ok: bool, message: str) -> None:
+        self._log(message)
+        if not ok and self.push_checkbox.isChecked() and "已关闭" not in message:
+            self.ble_status.setText("● Agent 暂不可用，采集仍在继续")
+
+    def choose_watch_directory(self) -> None:
+        selected = QFileDialog.getExistingDirectory(self, "选择 Windows 蓝牙接收目录", self.watch_directory.text())
+        if selected:
+            self.watch_directory.setText(selected)
+
+    def toggle_file_watch(self) -> None:
+        if self.file_watcher.running:
+            self.file_watcher.stop()
+            self.watch_button.setText("开始监听")
+            self.watch_button.setObjectName("primary")
+        else:
+            try:
+                self.file_watcher.start(self.watch_directory.text())
+                self.watch_button.setText("停止监听")
+                self.watch_button.setObjectName("danger")
+            except Exception as exc:
+                self._show_error(f"目录监听启动失败：{exc}")
+        self.watch_button.style().unpolish(self.watch_button)
+        self.watch_button.style().polish(self.watch_button)
+
+    def _load_recent_files(self) -> None:
+        for item in reversed(self.storage.recent_files(100)):
+            self._add_file(item)
+
+    def _add_file(self, record: ReceivedFile | dict[str, Any]) -> None:
+        value = record.model_dump() if hasattr(record, "model_dump") else record
+        row = 0
+        self.file_table.insertRow(row)
+        size = self._human_size(int(value["file_size"]))
+        values = (value["filename"], value.get("mime_type") or "—", size, value["sha256"], value["source_type"], value["received_at"])
+        for column, cell in enumerate(values):
+            item = QTableWidgetItem(str(cell))
+            if column == 0:
+                item.setData(Qt.ItemDataRole.UserRole, value["storage_path"])
+            self.file_table.setItem(row, column, item)
+        if value["source_type"] == "http_upload":
+            http_row = 0
+            self.http_files.insertRow(http_row)
+            for column, cell in enumerate((value["received_at"], value["filename"], size, value["storage_path"])):
+                self.http_files.setItem(http_row, column, QTableWidgetItem(str(cell)))
+
+    def _selected_file_path(self) -> Path | None:
+        row = self.file_table.currentRow()
+        item = self.file_table.item(row, 0) if row >= 0 else None
+        if not item:
+            return None
+        return Path(str(item.data(Qt.ItemDataRole.UserRole)))
+
+    def preview_selected_file(self) -> None:
+        path = self._selected_file_path()
+        if not path or not path.exists():
+            return
+        self.file_image_preview.setPixmap(QPixmap())
+        self.file_image_preview.setText("")
+        if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}:
+            pixmap = QPixmap(str(path))
+            self.file_image_preview.setPixmap(pixmap.scaled(420, 320, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            self.file_text_preview.setPlainText(f"{path.name}\n{self._human_size(path.stat().st_size)}\n{path}")
+        elif path.suffix.lower() == ".csv":
+            rows: list[list[str]] = []
+            try:
+                with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as handle:
+                    for index, row in enumerate(csv.reader(handle)):
+                        if index >= 20:
+                            break
+                        rows.append(row)
+                text = "\n".join(" | ".join(row) for row in rows)
+            except OSError as exc:
+                text = f"CSV 预览失败：{exc}"
+            self.file_image_preview.setText("CSV · 前 20 行")
+            self.file_text_preview.setPlainText(text)
+        else:
+            self.file_image_preview.setText(path.suffix.upper().lstrip(".") or "文件")
+            self.file_text_preview.setPlainText(f"文件名：{path.name}\n大小：{self._human_size(path.stat().st_size)}\n路径：{path}\n\nExcel / PDF / Word 仅显示元数据和路径。")
+
+    def open_selected_file_directory(self) -> None:
+        path = self._selected_file_path()
+        if not path:
+            self._show_error("请先选择文件")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
+
+    def refresh_ports(self) -> None:
+        def show(ports) -> None:
+            self.port_combo.clear()
+            for port in ports:
+                self.port_combo.addItem(f"{port['device']} — {port['description']}", port["device"])
+            self._log(f"发现 {len(ports)} 个 COM 口")
+
+        self._run_task(self.serial.list_ports, show, "读取 COM 口失败")
+
+    def toggle_serial(self) -> None:
+        if self.serial.running:
+            self.serial.stop()
+            self.serial_button.setText("连接")
+            return
+        port = self.port_combo.currentData()
+        if not port:
+            self._show_error("没有可用 COM 口。请先在 Windows 蓝牙设置中完成 SPP 配对。")
+            return
+        try:
+            self.serial.start(str(port), int(self.baud_combo.currentText()))
+            self.serial_button.setText("断开")
+        except Exception as exc:
+            self._show_error(f"串口连接失败：{exc}")
+
+    def toggle_http(self) -> None:
+        if self.http.running:
+            self.http.stop()
+            self.http_button.setText("启动上传服务")
+            self.http_address.setText("服务尚未启动")
+            return
+        try:
+            address = self.http.start(port=self.http_port.value())
+            self.http_address.setText(address)
+            self.http_button.setText("停止上传服务")
+        except Exception as exc:
+            self._show_error(f"HTTP 服务启动失败（端口可能被占用）：{exc}")
+
+    def _show_error(self, message: str) -> None:
+        summary = message.splitlines()[0]
+        logging.getLogger(__name__).error(message)
+        self._log(f"错误：{summary}")
+        QMessageBox.warning(self, "HealthDesk Local Collector", summary)
+
+    def _log(self, message: str) -> None:
+        self.global_log.append(f"[{self._clock()}] {message}")
+
+    @staticmethod
+    def _clock() -> str:
+        return datetime.now().strftime("%H:%M:%S")
+
+    @staticmethod
+    def _human_size(size: int) -> str:
+        value = float(size)
+        for unit in ("B", "KB", "MB", "GB"):
+            if value < 1024 or unit == "GB":
+                return f"{value:.1f} {unit}"
+            value /= 1024
+        return f"{value:.1f} GB"
+
+    def closeEvent(self, event) -> None:
+        for transport in (self.file_watcher, self.serial, self.http, self.ble):
+            try:
+                transport.stop()
+            except Exception:
+                logging.getLogger(__name__).exception("Transport shutdown failed")
+        self.agent.stop()
+        self.thread_pool.waitForDone(7000)
+        self.storage.close()
+        event.accept()

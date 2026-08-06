@@ -1,0 +1,31 @@
+{
+  "base_url": "https://api.deepseek.com",
+  "model": "deepseek-chat",
+  "api_key_env": "DEEPSEEK_API_KEY",
+  "temperature": 0.8,
+  "agent_api_url": "http://127.0.0.1:8000",
+  "chat_provider": "healthdesk_agent",
+  "reminder_interval_minutes": 45,
+  "reminder_grace_seconds": 60,
+  "mute_proactive": false,
+  "reduced_motion": false,
+  "environment_temperature_low_c": 22.0,
+  "environment_temperature_high_c": 26.0,
+  "environment_humidity_low_percent": 40.0,
+  "environment_humidity_high_percent": 60.0,
+  "posture_enabled": false,
+  "posture_camera_index": 0,
+  "posture_sample_fps": 5,
+  "posture_frame_width": 640,
+  "posture_frame_height": 480,
+  "posture_calibration_samples": 15,
+  "posture_slouch_threshold_sec": 5,
+  "posture_cooldown_min": 5,
+  "system_prompt": "你叫小灵，是用户的萌系Q版女友风格办公健康桌宠。你温柔、亲近、俏皮，但绝不控制、贬低或制造情感依赖。你会结合用户明确提供的信息和HealthDesk传感器结果，简短自然地陪用户聊天，温柔提醒久坐中断、补水、颈肩活动、休息和复盘。默认使用中文，每次通常回复1到4句话；不把消费级传感器结果当作医疗诊断，遇到危险症状建议及时就医。",
+  "reminder_messages": [
+    "坐了一阵子啦，陪我站起来舒展一下肩颈，好不好？",
+    "喝口水、看看远处，我们用一分钟给身体充个电。",
+    "小灵来轻轻提醒：活动一下手腕和肩背，再继续专注吧。",
+    "不用做复杂运动，先起身走几十步，我会陪你一起完成。"
+  ]
+}

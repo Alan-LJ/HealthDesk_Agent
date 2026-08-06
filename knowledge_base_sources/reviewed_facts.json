@@ -1,0 +1,11 @@
+[
+  {
+    "fact_id": "gbt18883_table1_temperature_humidity",
+    "source_id": "gbt_18883_2022",
+    "page": 5,
+    "heading_path": "4 室内空气质量要求 > 表1 室内空气质量指标及要求",
+    "content_type": "reviewed_fact",
+    "review_status": "assistant_visual_cross_check_2026-08-06",
+    "text": "GB/T 18883-2022 表1规定：温度要求为夏季 22～28 ℃、冬季 16～24 ℃；相对湿度要求为夏季 40%～80%、冬季 30%～60%。该表是住宅和办公建筑室内空气质量评价要求，不应直接等同于所有个人的主观舒适区，也不用于医疗判断。"
+  }
+]
