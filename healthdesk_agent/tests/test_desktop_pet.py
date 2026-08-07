@@ -2,6 +2,8 @@ from healthdesk_agent.desktop_pet import (
     PetAction,
     build_health_dashboard_view,
     calculate_bubble_placement,
+    knowledge_response_mode_label,
+    normalize_knowledge_response_mode,
 )
 
 
@@ -18,6 +20,13 @@ def test_bubble_placement_remains_visible():
     assert side in {"left", "above"}
     assert 12 <= x <= 1920 - 260 - 12
     assert 12 <= y <= 1080 - 100 - 12
+
+
+def test_knowledge_response_mode_maps_ui_labels_and_safe_default():
+    assert normalize_knowledge_response_mode("原始切块") == "raw_chunks"
+    assert normalize_knowledge_response_mode("LLM 提炼") == "llm_refine"
+    assert normalize_knowledge_response_mode("unknown") == "llm_refine"
+    assert knowledge_response_mode_label("raw_chunks") == "原始切块"
 
 
 def test_health_dashboard_shows_current_heart_rate_without_llm():

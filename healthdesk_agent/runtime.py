@@ -24,6 +24,7 @@ except ImportError:  # pragma: no cover - exercised only in incomplete environme
 class AgentGraphState(TypedDict, total=False):
     task: str
     user_id: str
+    knowledge_response_mode: str
     trace_id: str
     selected_tools: list[str]
     observations: dict[str, Any]
@@ -63,12 +64,28 @@ class HealthDeskRuntime:
     _RISK_KNOWLEDGE_TERMS = {
         "ppg_high": "办公静息场景心率偏高的非诊断性处理建议",
         "ppg_low": "办公静息场景心率偏低的非诊断性处理建议",
+        "heart_rate_attention_high": "心率读数偏高时的安全观察和就医提示",
+        "heart_rate_elevated": "办公静息场景心率偏高的非诊断性处理建议",
+        "heart_rate_attention_low": "心率读数偏低时的安全观察和就医提示",
         "temperature_low": "办公环境温度偏低舒适度建议",
         "temperature_high": "办公环境温度偏高舒适度建议",
         "humidity_low": "办公环境相对湿度偏低建议",
         "humidity_high": "办公环境相对湿度偏高建议",
         "posture_bad": "办公坐姿调整和短时活动建议",
         "posture_attention": "办公坐姿调整建议",
+    }
+    _RISK_KNOWLEDGE_DOMAINS = {
+        "ppg_high": "cardiovascular",
+        "ppg_low": "cardiovascular",
+        "heart_rate_attention_high": "cardiovascular",
+        "heart_rate_elevated": "cardiovascular",
+        "heart_rate_attention_low": "cardiovascular",
+        "temperature_low": "environment",
+        "temperature_high": "environment",
+        "humidity_low": "environment",
+        "humidity_high": "environment",
+        "posture_bad": "office_health",
+        "posture_attention": "office_health",
     }
 
     def __init__(
@@ -122,7 +139,11 @@ class HealthDeskRuntime:
         if any(word in lowered for word in ("坐姿", "体态", "姿势", "posture", "slouch")):
             selected.append("get_posture_state")
         selected.append("analyze_current_health")
-        if self.tools.knowledge and self.tools.knowledge.ready:
+        if (
+            (self.tools.knowledge and self.tools.knowledge.ready)
+            or self._is_knowledge_question(task)
+            or "检索主题：" in task
+        ):
             selected.append("search_health_knowledge")
         return list(dict.fromkeys(selected))
 
@@ -138,6 +159,26 @@ class HealthDeskRuntime:
                 "what", "why", "how", "guideline", "recommend", "?", "？",
             )
         )
+
+    @classmethod
+    def _knowledge_domains(cls, task: str, risk_tags: list[str]) -> list[str]:
+        domains = {
+            cls._RISK_KNOWLEDGE_DOMAINS[tag]
+            for tag in risk_tags
+            if tag in cls._RISK_KNOWLEDGE_DOMAINS
+        }
+        lowered = task.lower()
+        token_domains = {
+            "cardiovascular": ("心率", "hrv", "rmssd", "rr", "heart rate"),
+            "environment": ("温度", "湿度", "环境", "temperature", "humidity"),
+            "office_health": ("坐姿", "久坐", "活动", "posture", "sedentary"),
+            "wellbeing": ("情绪", "心理", "压力", "mental", "stress"),
+            "device_protocols": ("polar", "verity", "ble", "gatt", "ppi"),
+        }
+        for domain, tokens in token_domains.items():
+            if any(token in lowered for token in tokens):
+                domains.add(domain)
+        return sorted(domains)
 
     def _load_context_node(self, state: AgentGraphState) -> AgentGraphState:
         selected = self._route_tools(state["task"])
@@ -157,14 +198,20 @@ class HealthDeskRuntime:
                 observations[name] = self.tools.call(name, task=state["task"])
             elif name == "search_health_knowledge":
                 analysis = observations.get("analyze_current_health", {})
+                risk_tags = list(analysis.get("risk_tags", []))
                 risk_terms = [
                     self._RISK_KNOWLEDGE_TERMS[tag]
-                    for tag in analysis.get("risk_tags", [])
+                    for tag in risk_tags
                     if tag in self._RISK_KNOWLEDGE_TERMS
                 ]
                 if risk_terms or self._is_knowledge_question(state["task"]):
                     query = " ".join([state["task"], *risk_terms]).strip()
-                    observations[name] = self.tools.call(name, query=query, top_k=5)
+                    observations[name] = self.tools.call(
+                        name,
+                        query=query,
+                        top_k=5,
+                        domains=self._knowledge_domains(state["task"], risk_tags),
+                    )
                 else:
                     observations[name] = {"query": state["task"], "retrieval_mode": "skipped", "hits": []}
             else:
@@ -199,21 +246,53 @@ class HealthDeskRuntime:
                     },
                 }
             )
-        refined, runtime_name = self.reasoner.refine(state["task"], analysis, knowledge)
+        elif self._is_knowledge_question(state["task"]):
+            analysis.update(
+                {
+                    "task_type": "knowledge_qa",
+                    "risk_tags": [],
+                    "summary": "本地知识库暂未检索到足够相关的资料，我先不凭空回答。",
+                    "recommendations": [],
+                    "confidence": 0.0,
+                    "sources": [],
+                    "pet_action": {
+                        "emotion": "concerned",
+                        "animation": "wave",
+                        "message": "这次没有找到可靠出处，我先不乱下结论。",
+                        "priority": 1,
+                        "interruptible": True,
+                        "reason": "knowledge_not_found",
+                    },
+                }
+            )
+        refined, runtime_name = self.reasoner.refine(
+            state["task"],
+            analysis,
+            knowledge,
+            state.get("knowledge_response_mode", "llm_refine"),
+        )
         return {
             "analysis": refined,
             "runtime_name": runtime_name,
             "trace": [
                 *state.get("trace", []),
-                self._trace("reason", runtime=runtime_name),
+                self._trace(
+                    "reason",
+                    runtime=runtime_name,
+                    requested_knowledge_response_mode=state.get(
+                        "knowledge_response_mode", "llm_refine"
+                    ),
+                ),
             ],
         }
 
-    def _guardrail(self, value: dict[str, Any]) -> dict[str, Any]:
+    def _guardrail(self, value: dict[str, Any], task: str = "") -> dict[str, Any]:
         result = dict(value)
         text = str(result["summary"])
-        for unsafe, replacement in self._UNSAFE_REPLACEMENTS.items():
-            text = text.replace(unsafe, replacement)
+        raw_knowledge = result.get("pet_action", {}).get("reason") == "knowledge_raw_chunks"
+        if not raw_knowledge:
+            for unsafe, replacement in self._UNSAFE_REPLACEMENTS.items():
+                text = text.replace(unsafe, replacement)
         result["summary"] = text
         recommendations = []
         for item in result.get("recommendations", []):
@@ -225,6 +304,24 @@ class HealthDeskRuntime:
         pet = dict(result["pet_action"])
         for unsafe, replacement in self._UNSAFE_REPLACEMENTS.items():
             pet["message"] = str(pet["message"]).replace(unsafe, replacement)
+        if "坐姿评分已连续" in task and "检索主题：" in task:
+            thresholds = self.repository.get_thresholds()
+            duration = thresholds.posture_reminder_duration_sec
+            duration_text = "1 分钟" if duration == 60 else f"{duration} 秒"
+            pet.update(
+                {
+                    "emotion": "encouraging",
+                    "animation": "stretch",
+                    "message": (
+                        f"小灵提醒：坐姿评分连续 {duration_text}低于 "
+                        f"{thresholds.posture_reminder_score} 分啦。"
+                        "先暂停片刻、活动一下，再舒服地坐好吧～"
+                    )[:72],
+                    "priority": max(3, int(pet.get("priority", 1))),
+                    "interruptible": True,
+                    "reason": "posture_low_sustained",
+                }
+            )
         result["pet_action"] = pet
         result["guardrail_notice"] = "仅用于办公健康趋势参考，不用于医疗诊断。"
         result["orchestration"] = "langgraph" if StateGraph is not None else "sequential_fallback"
@@ -233,7 +330,7 @@ class HealthDeskRuntime:
 
     def _guardrail_node(self, state: AgentGraphState) -> AgentGraphState:
         return {
-            "guarded": self._guardrail(state["analysis"]),
+            "guarded": self._guardrail(state["analysis"], state["task"]),
             "trace": [
                 *state.get("trace", []),
                 self._trace("guardrail", status="passed"),
@@ -254,11 +351,17 @@ class HealthDeskRuntime:
         self.repository.save_run(state["task"], output, trace)
         return {"output": output.model_dump(mode="json"), "trace": trace}
 
-    def run(self, task: str, user_id: str = "local-user") -> AgentRunResponse:
+    def run(
+        self,
+        task: str,
+        user_id: str = "local-user",
+        knowledge_response_mode: str = "llm_refine",
+    ) -> AgentRunResponse:
         state = self.graph.invoke(
             {
                 "task": task,
                 "user_id": user_id,
+                "knowledge_response_mode": knowledge_response_mode,
                 "trace_id": uuid4().hex,
             }
         )
@@ -295,6 +398,6 @@ class HealthDeskRuntime:
                 thresholds.humidity_low_percent <= humidity <= thresholds.humidity_high_percent
             ):
                 return "humidity"
-        if feature.sensor_kind == "posture" and payload.get("alert_triggered"):
-            return "posture_bad"
+        # Posture uses the Agent-level continuous window in PostureReminderMonitor.
+        # The camera's legacy alert flag is intentionally not a user-facing trigger.
         return None

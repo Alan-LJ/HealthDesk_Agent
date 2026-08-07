@@ -7,6 +7,13 @@
 1. 健康知识问答：环境温湿度、身体活动与久坐、心率/HRV 基础知识、职场心理健康；
 2. 状态解释：Python 规则先读取传感器派生指标并产生风险标签，RAG 再查找解释和低风险行动建议。
 
+两种入口共用 `search_health_knowledge`，但输出策略不同：
+
+- 主动提醒：坐姿评分连续 60 秒低于 80 分后，按异常类型限定 `office_health` 领域，先完成 Top-5 检索，再生成不超过 72 字的桌宠气泡；引用写入 Agent run，并随 `health_reminder` 事件记录。
+- 健康问答：根据问题推断领域。原始模式展示 Top-5 未改写切块供召回评估；LLM 模式将 Top-5 交给 DeepSeek 提炼，并展示机构/标题/页码引用。
+
+连续窗口和风险标签来自结构化传感器规则，而不是 RAG 或 LLM。若知识库暂不可用，提醒仍会使用明确标注的安全短模板，不能因为检索失败而漏掉已经满足条件的本地提醒。
+
 RAG 不负责从一次心率、RMSSD、温湿度或坐姿分数诊断疾病、压力或疲劳。设备协议资料默认标记为 `developer`，不会混入面向用户的健康建议；AHA 目标心率资料描述运动场景，不能直接作为办公静息心率阈值。
 
 ## 2. 语料审计
@@ -64,7 +71,7 @@ BeautifulSoup 选择 `main/article` 主体，移除脚本、样式、导航、�
 
 ### Embedding
 
-默认 `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`，由 FastEmbed 使用 ONNX 在本地 CPU 推理：约 0.22 GB、384 维、支持约 50 种语言，适合这批中英文资料和 Windows 面试演示。模型只需首次下载，文档文本不会发送给第三方 API。
+默认 `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`，由 FastEmbed 使用 ONNX 在本地 CPU 推理：约 0.22 GB、384 维、支持约 50 种语言，适合这批中英文资料和 Windows 本地演示。模型只需首次下载，文档文本不会发送给第三方 API。
 
 更大的 `multilingual-e5-large` 可能提高复杂跨语种检索质量，但约 2.24 GB；在当前语料规模和笔记本演示场景中不划算。
 
@@ -117,7 +124,12 @@ API：
 - `POST /api/v1/knowledge/search`
 - Agent Tool：`search_health_knowledge`
 
-设置 `HDA_RAG_DB` 可切换数据库路径。未配置 LLM 时，知识问答返回最高相关的带出处证据；配置 OpenAI 兼容模型后，小灵只基于传感器事实和 Top-5 证据生成简短回答，并保留来源。
+设置 `HDA_RAG_DB` 可切换数据库路径。聊天窗口提供两种可持久化模式：
+
+- `原始切块 / raw_chunks`：完全跳过 LLM，按检索排名展示 Top-5 的 score、chunk ID、领域、内容类型、来源和未改写 snippet，用于观察切块、召回与排序效果；
+- `LLM 提炼 / llm_refine`：只把 Top-5 检索证据交给 DeepSeek，提示词禁止复制长原文，要求简洁回答、1～3 条行动建议和 `[K1]` 式证据标记。
+
+默认使用 `llm_refine`。未配置 LLM 或调用失败时自动回退到原始 Top-5，并在聊天窗口标明回退原因，避免把确定性本地文本拼接误认为模型提炼结果。
 
 ## 8. 上线前质量门槛
 

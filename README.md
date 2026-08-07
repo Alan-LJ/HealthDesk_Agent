@@ -1,173 +1,371 @@
-# HealthDesk Agent MVP
+<div align="center">
+  <img src="./docs/assets/demo/xiaoling-character.png" alt="HealthDesk Agent 桌宠小灵" width="150" />
+  <h1>HealthDesk Agent</h1>
+  <p><strong>面向办公人群的本地健康监测与情绪陪伴 Agent</strong></p>
+  <p>真实 BLE 生理数据 · 本地坐姿评估 · 可审计 Agent · 健康知识 RAG · 桌宠主动交互</p>
 
-面向办公久坐人群的本地健康监测与情绪陪伴应用。它把 **Polar Verity Sense、BLE 温湿度、本地摄像头坐姿评分** 汇总为可审计的健康快照，再由单一 Agent 生成结构化建议和“小灵”桌宠动作。
+  <p>
+    <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white" />
+    <img alt="Windows 11" src="https://img.shields.io/badge/Platform-Windows%2011-0078D4?logo=windows11&logoColor=white" />
+    <img alt="HealthDesk Agent MVP 0.5.0" src="https://img.shields.io/badge/Status-MVP%200.5.0-0C4A6E" />
+    <img alt="93 tests passed" src="https://img.shields.io/badge/Tests-93%20passed-059669" />
+    <img alt="Local first" src="https://img.shields.io/badge/Privacy-Local--first-7C3AED" />
+  </p>
+</div>
 
-这版刻意保持小而完整：不做多 Agent、VLM、情绪视觉识别或久坐/饮水监测。项目已加入本地健康 RAG：它为健康知识问答和风险标签解释提供带页码证据；传感器状态与风险标签仍由确定性 Python 规则计算，RAG 不直接诊断或改写测量事实。
+> HealthDesk Agent 用于办公健康趋势观察与健康教育，不是医疗器械，不提供疾病诊断或治疗建议。
 
-## 面试演示主线
+## 项目简介
 
-1. Collector 连接真实 Polar Verity Sense，显示心率/PPG 数据并推送派生特征。
-2. 小灵开启本地坐姿评估，先记录个人正坐姿基线，再输出 0–100 分。
-3. BLE ESS 温湿度模块上报环境数据；没有硬件时可明确使用演示脚本代替。
-4. 用户点击“立即分析健康状态”，LangGraph 依次执行语义 Tool、确定性规则、安全校验。
-5. 小灵用动作和短文字反馈；高心率、不舒适环境或持续不良坐姿可通过 SSE 主动触发。
+普通久坐提醒只看时间，容易被忽略，也无法理解用户当下的生理和行为状态。HealthDesk Agent 将真实传感器数据、本地视觉评估和健康知识检索接入同一条可解释工作流，再由桌宠“小灵”以动作、气泡和对话完成低打扰反馈。
+
+当前 MVP 聚焦三个问题：
+
+1. 如何稳定接收并解析真实 Polar Verity Sense 的 BLE 心率、PPI 和原始 PPG 数据；
+2. 如何在不上传摄像头画面的前提下，用普通笔记本摄像头完成实时坐姿评分；
+3. 如何让 Agent 基于结构化事实和可追溯知识给出简洁、安全、具有陪伴感的反馈。
+
+项目刻意采用一个可审计的 LangGraph 工作流，而不是堆叠多个 Agent。实时状态、工具调用、知识证据、Guardrail 和桌宠动作均可回溯，形成一套可运行、可扩展的 Agent、RAG 与本地多模态应用原型。
+
+## Demo
+
+<table>
+  <tr>
+    <td width="28%" align="center">
+      <img src="./docs/assets/demo/xiaoling-character.png" alt="桌宠小灵" width="180" />
+      <br />
+      <strong>小灵桌宠</strong><br />
+      <sub>拖拽、动画、气泡、聊天与主动关怀</sub>
+    </td>
+    <td width="72%" align="center">
+      <img src="./docs/assets/demo/health-dashboard.png" alt="实时健康指标面板" />
+      <br />
+      <strong>实时健康指标</strong><br />
+      <sub>心率、30/60 秒趋势、坐姿评分、环境状态与数据新鲜度</sub>
+    </td>
+  </tr>
+</table>
+
+### 本地坐姿评估
+
+<table>
+  <tr>
+    <td width="68%" align="center">
+      <img src="./docs/assets/demo/posture-assessment.png" alt="MediaPipe 本地坐姿评估面板" />
+      <br />
+      <sub>MediaPipe Pose Landmarker、本地个人基线、关键点质量与 0–100 分坐姿评分</sub>
+    </td>
+    <td width="32%" align="center">
+      <img src="./docs/assets/demo/xiaoling-health-menu.png" alt="小灵 HealthDesk 健康菜单" />
+      <br />
+      <sub>健康快照、传感器检查、坐姿面板、重新校准与提醒静音</sub>
+    </td>
+  </tr>
+</table>
+
+### Agent 对话与可观测 RAG
+
+<table>
+  <tr>
+    <td width="33%" align="center">
+      <img src="./docs/assets/demo/chat-health-snapshot.png" alt="Agent 综合健康快照" />
+      <br />
+      <sub>综合心率、坐姿和环境状态</sub>
+    </td>
+    <td width="33%" align="center">
+      <img src="./docs/assets/demo/chat-sensor-status.png" alt="Agent 传感器状态检查" />
+      <br />
+      <sub>检查数据源在线状态与新鲜度</sub>
+    </td>
+    <td width="33%" align="center">
+      <img src="./docs/assets/demo/chat-rag-mode-switch.png" alt="原始切块和 LLM 提炼模式切换" />
+      <br />
+      <sub>原始 Top-5 切块 / DeepSeek 提炼</sub>
+    </td>
+  </tr>
+</table>
+
+<details>
+  <summary><strong>查看更多桌宠与聊天效果图</strong></summary>
+  <br />
+  <table>
+    <tr>
+      <td width="33%" align="center"><img src="./docs/assets/demo/xiaoling-main-menu.png" alt="小灵主菜单" /><br /><sub>主菜单</sub></td>
+      <td width="33%" align="center"><img src="./docs/assets/demo/xiaoling-care-menu.png" alt="小灵主动关怀菜单" /><br /><sub>主动关怀</sub></td>
+      <td width="33%" align="center"><img src="./docs/assets/demo/xiaoling-care-reminder.png" alt="小灵健康关怀气泡" /><br /><sub>动作与关怀气泡</sub></td>
+    </tr>
+    <tr>
+      <td width="50%" align="center"><img src="./docs/assets/demo/chat-posture-analysis.png" alt="坐姿分析对话" /><br /><sub>坐姿 Tool 分析</sub></td>
+      <td width="50%" align="center"><img src="./docs/assets/demo/chat-posture-score.png" alt="坐姿低分建议" /><br /><sub>低分坐姿建议</sub></td>
+    </tr>
+  </table>
+</details>
+
+## 当前完成度
+
+| 模块 | 状态 | 当前实现 |
+|---|---|---|
+| Polar Verity Sense | 已完成并实机验证 | Windows BLE 扫描与 GATT 连接；标准 Heart Rate Service；Polar PMD PPG/PPI 控制、订阅与解析 |
+| Local Data Collector | 已完成 | PySide6 桌面端；设备历史、GATT 浏览、实时指标、SQLite、Agent 周期推送 |
+| 本地坐姿评估 | 已完成并实机验证 | MediaPipe Pose Landmarker；上半身评分；个人基线；3 秒中位数窗口；关键点质量与摄像头自动恢复 |
+| 健康状态 Agent | 已完成 | FastAPI + Pydantic + LangGraph；语义 Tool 路由；确定性健康规则；Guardrail；Trace 持久化 |
+| 桌宠“小灵” | 已完成 | Windows 透明桌宠、状态动画、拖拽、菜单、聊天、主动气泡、健康面板与设置 |
+| 坐姿主动提醒 | 已完成 | 有效评分连续 60 秒低于 80 分时触发；断流/丢点重置；恢复后重新布防；阈值可配置 |
+| 本地健康 RAG | 已完成 | PDF/HTML/Markdown 预处理、OCR、父子切块、FTS5 + 多语向量混合召回、来源与页码追踪 |
+| 环境温湿度 | 软件链路已完成，硬件待接入 | 支持标准 BLE ESS `0x181A`、温湿度阈值、模拟数据和 Agent Tool；等待真实模块联调 |
+| 其他 BLE 传感器 | 扩展接口已预留 | 通过统一 `FeatureEnvelope`、Payload Schema 和 Tool 注册机制扩展，不把每个设备写成独立 Agent |
+
+暂未实现且不会在 Demo 中伪装为已完成的能力：疲劳识别、情绪视觉识别、饮水监测和基于时长的连续久坐监测。
+
+## 系统架构
 
 ```mermaid
-flowchart LR
-    P["Polar Verity Sense\nBLE HRS / PMD"] --> C["Local Collector"]
-    E["温湿度模块\nBLE ESS 0x181A"] --> C
-    C --> I["Feature Ingestion API"]
-    W["摄像头\nMediaPipe Pose"] --> S["PositionDetect 风格评分\n个人基线 + 3秒中位数"]
-    S --> I
-    I --> DB["SQLite 最新状态与历史"]
-    DB --> T["语义 Tools\nPPG / 环境 / 坐姿 / 设备状态"]
-    K["本地健康 RAG\nFTS5 + 多语向量 + 页码证据"] --> T
-    T --> G["LangGraph 单 Agent\n事实 → 建议 → Guardrail"]
-    G --> X["SSE PetAction"]
-    X --> L["小灵\n动作 + 气泡 + 聊天"]
+flowchart TB
+    subgraph Edge[本地感知与采集]
+        Polar[Polar Verity Sense<br/>HRS / PMD PPG / PPI]
+        Env[BLE 温湿度<br/>ESS 0x181A · 待实机接入]
+        Camera[笔记本摄像头]
+        Collector[Local Data Collector<br/>Bleak + PySide6]
+        Posture[本地坐姿评估<br/>MediaPipe + OpenCV]
+        Polar --> Collector
+        Env -.标准 BLE.-> Collector
+        Camera --> Posture
+    end
+
+    Collector -->|心率、RR、质量、环境特征| API[FastAPI Feature Ingestion]
+    Posture -->|评分、角度、置信度<br/>不上传画面| API
+    API --> State[(SQLite<br/>最新状态、历史、Trace)]
+
+    subgraph Agent[HealthDesk Agent]
+        Context[load_context]
+        Tools[execute_tools<br/>PPG / 环境 / 坐姿 / 设备状态]
+        Reason[reason<br/>确定性判断 + 可选 LLM]
+        Guard[guardrail]
+        Trace[persist_trace]
+        Context --> Tools --> Reason --> Guard --> Trace
+    end
+
+    State --> Context
+    KB[(本地健康知识库<br/>FTS5 + FastEmbed + RRF)] --> Tools
+    DeepSeek[DeepSeek API<br/>可选] -.仅提炼结构化事实与 Top-5 证据.-> Reason
+    Trace --> SSE[SSE PetAction]
+    SSE --> Pet[桌宠小灵<br/>动作、气泡、聊天、面板]
 ```
 
-## MVP 边界
+### Agent 工作流
 
-| 能力 | 本版状态 | 说明 |
-|---|---|---|
-| Polar PPG/心率 | 已实现 | Verity Sense HRS、PMD PPG/PPI；原始 PPG 只在 Collector 本地保存/展示 |
-| 环境温湿度 | 已实现 | 标准 BLE ESS；阈值可在小灵设置中修改 |
-| 坐姿评估 | 已实现 | 本地 Pose Landmarker；画面不保存、不上传，Agent 只接收评分/角度 |
-| Agent 编排 | 已实现 | 一个 LangGraph 顺序图，不使用多 Agent |
-| 桌宠交互 | 已实现 | 小灵形象、动画、气泡、聊天、主动提醒、可选模型话术润色 |
-| 久坐/饮水监测 | 不在本版 | 避免没有真实传感器却做能力宣称 |
-| VLM/情绪识别 | 不在本版 | 摄像头仅做姿态关键点与坐姿评分 |
-| 健康知识 RAG | 已实现 | PDF/HTML/MD 本地构建、OCR、图表资产、父子切块、混合召回和页码来源；不能替代实时传感器事实 |
+```text
+load_context → execute_tools → reason → guardrail → persist_trace
+```
 
-## 为什么这样选型
+- `load_context`：识别任务意图，选择最小必要 Tool 集合；
+- `execute_tools`：读取结构化心率、坐姿、环境、设备状态或知识库证据；
+- `reason`：规则负责阈值、质量和状态判断，LLM 只负责有证据约束的表达提炼；
+- `guardrail`：限制诊断性语言，保留非医疗边界和结构化输出；
+- `persist_trace`：保存输入、工具序列、证据来源、运行模式和最终动作，便于复盘。
 
-- **PySide6 + Bleak**：继续复用已验证的 Windows BLE Collector，不重写 Polar 链路。
-- **FastAPI + Pydantic + SQLite**：接口、契约、历史和调试成本低，适合现场演示。
-- **LangGraph 单图**：图中只有 `load_context → execute_tools → reason → guardrail → persist_trace`，能展示 Agent 编排与可观测性，又不会为了“多 Agent”增加不必要复杂度。
-- **确定性 Tool + 可选 LLM**：阈值、数据质量和安全提醒由 Python 规则决定；未配置模型时应用仍完整可用。模型只润色小灵话术。
-- **MediaPipe Pose 本地推理**：参考 [PositionDetect](https://github.com/Alan-LJ/PositionDetect) 的个人基线、加权评分、评估窗口和迟滞提醒；没有图片上传隐私成本。
-- **SQLite FTS5 + FastEmbed**：小规模中英文知识库无需单独部署向量服务；精确术语与语义召回用 RRF 融合，结果保留机构、标题和页码。
+选择单 Agent 顺序图，是因为当前 MVP 的数据源和任务边界清晰。相比多 Agent，它延迟更低、状态更容易审计，也便于理解和复盘每一步为什么发生。
 
-Agent 流程参考 [HealthDesk_Agent 最新 main](https://github.com/Alan-LJ/HealthDesk_Agent) 的状态、Tool、结构化输出和 Guardrail 思路，但移除了当前 MVP 不需要的多步 ReAct、设备子 Agent、久坐和饮水模块。RAG 只作为一个证据检索 Tool 接入现有单图。
+## 核心设计
 
-## Windows 11 安装
+### 1. 真实 Polar BLE 数据链路
 
-在 PowerShell 中进入项目根目录：
+Collector 基于 Bleak 接入 Polar Verity Sense：
+
+- 标准 Heart Rate Service `0x180D / 0x2A37`：心率及设备提供的 RR 间期；
+- Polar Measurement Data：PMD 控制点与数据通知；
+- 原始 PPG：解析压缩帧、采样率、通道和环境光数据；
+- PPI：聚合脉搏间期、心率和数据质量；
+- 30/60 秒心率均值、RR 数量与 RMSSD 可用性判断。
+
+原始 PPG 波形不会直接交给通用 LLM。Collector 先完成协议解析和确定性聚合，Agent 只读取适合决策的派生特征。
+
+### 2. 无需髋部入镜的坐姿评分
+
+坐姿模块保留 [PositionDetect](https://github.com/Alan-LJ/PositionDetect) 的个人正坐基线、时间窗口和迟滞思路，并适配普通笔记本摄像头的上半身场景：
+
+- 使用眼睛、鼻子、耳部和双肩关键点，不要求髋部进入画面；
+- 综合颈部倾斜、头部前移、头部倾斜和肩线倾斜得到 0–100 分；
+- 3 秒窗口取中位数，降低单帧抖动；
+- 校准、人体存在、关键点质量和采样连续性共同决定评分是否有效；
+- 摄像头只在本机推理，画面不写入数据库、不发送给 Agent 或 LLM。
+
+### 3. 确定性规则与 LLM 分工
+
+模型不会重新解释或改写传感器数值：
+
+| 确定性 Python 逻辑 | 可选 DeepSeek |
+|---|---|
+| BLE 协议解析、数据质量、新鲜度、阈值、连续时间窗口、提醒状态机 | 基于已验证事实和检索证据，生成更自然、简短的小灵话术 |
+| 无 API Key 也能运行完整健康快照、传感器检查和主动提醒 | API 未配置或调用失败时自动回退，不阻塞主流程 |
+
+### 4. 可观测的本地健康 RAG
+
+知识库用于两个场景：
+
+1. 主动提醒前，根据异常类型检索可靠健康教育依据；
+2. 用户与小灵进行健康知识对话时提供可追溯来源。
+
+当前流水线支持 PDF、HTML、Markdown、中英文文档、OCR 和表格原子切块。检索采用 SQLite FTS5、FastEmbed 多语向量、RRF 融合和本地轻量重排，并保留机构、标题、页码和 Chunk ID。
+
+聊天窗口提供两种可切换模式：
+
+- `原始切块`：不调用 LLM，展示 Top-5 检索分数、Chunk ID、来源和未改写正文，用于观察 RAG 效果；
+- `LLM 提炼`：把 Top-5 证据交给 DeepSeek，禁止复制长原文；调用失败时回退到原始切块。
+
+详细设计见 [RAG 知识库文档](./docs/RAG_KNOWLEDGE_BASE.md)。
+
+### 5. BLE 传感器扩展方式
+
+Collector 与 Agent 之间使用统一特征契约，而不是为每个硬件单独创建 Agent：
+
+```json
+{
+  "schema_version": "1.0",
+  "sensor_id": "device-or-logical-id",
+  "sensor_kind": "ppg_vital | environment | posture | sensor_health",
+  "observed_at": "2026-08-07T08:00:00+00:00",
+  "quality": "high",
+  "confidence": 0.95,
+  "payload": {}
+}
+```
+
+后续接入温湿度或其他 BLE 传感器时，只需完成设备协议适配、Payload Schema、数据质量规则和语义 Tool 注册；Agent 编排、SQLite、SSE 与桌宠 UI 可以继续复用。
+
+## 技术栈
+
+| 层级 | 技术 |
+|---|---|
+| BLE 与桌面采集 | Python、PySide6、Bleak、WinRT、SQLite |
+| 本地视觉 | MediaPipe Pose Landmarker、OpenCV |
+| Agent 服务 | FastAPI、Pydantic v2、LangGraph、Uvicorn |
+| 数据与事件 | SQLite、SSE、结构化 Trace |
+| RAG | PyMuPDF4LLM、RapidOCR、BeautifulSoup、SQLite FTS5、FastEmbed、RRF |
+| LLM | DeepSeek API / OpenAI-compatible API，可选 |
+| 桌宠 | Tkinter、透明窗口、状态动画、上下文菜单、聊天窗口 |
+| 测试 | Pytest、FastAPI TestClient |
+
+## 快速开始
+
+### 环境要求
+
+- Windows 11；
+- Python 3.12，且 `py -3.12` 可用；
+- 支持 BLE 的蓝牙适配器；
+- 本地坐姿评估需要摄像头；
+- Polar Verity Sense 和 BLE 温湿度模块均为可选硬件。
+
+### 1. 克隆与安装
 
 ```powershell
+git clone https://github.com/Alan-LJ/HealthDesk_Agent.git
+cd HealthDesk_Agent
+
 powershell -ExecutionPolicy Bypass -File .\scripts\setup_windows.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\install_posture.ps1
 ```
 
-第二条命令安装 OpenCV/MediaPipe，并下载官方 `pose_landmarker_lite.task`。模型约数 MB，只用于本地 CPU 推理。
-
-首次构建本地知识库：
+启用本地知识库：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\install_rag.ps1
 .\.venv\Scripts\python.exe .\scripts\build_knowledge_base.py
 ```
 
-详细的清洗、OCR、图表、切块、混合检索与评测设计见 [docs/RAG_KNOWLEDGE_BASE.md](docs/RAG_KNOWLEDGE_BASE.md)。
-
-## 启动完整演示
+### 2. 启动完整 Demo
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\run_hda_stack.ps1 -WithCollector
+.\scripts\run_hda_stack.bat -WithCollector
 ```
 
-它会启动：
+启动后包含：
 
-- HealthDesk Agent API：`http://127.0.0.1:8000`
-- 小灵桌宠
-- Local Collector
+- HealthDesk Agent API：`http://127.0.0.1:8000`；
+- Swagger API 文档：`http://127.0.0.1:8000/docs`；
+- HealthDesk Local Data Collector；
+- 桌宠“小灵”。
 
-API 文档：`http://127.0.0.1:8000/docs`
+### 3. 配置 DeepSeek（可选）
 
-### 1. Polar 数据
+只使用 DeepSeek 默认地址和模型时：
 
-1. 在 Collector 中扫描并连接 `Polar Sense ...`。
-2. 选择心率/PPI 模式可获得心率和 RR；选择原始 PPG 模式时不虚构心率或 RR。
-3. 勾选“推送给 HealthDesk Agent”。
+```powershell
+$env:DEEPSEEK_API_KEY = "<your-api-key>"
+.\scripts\run_hda_stack.bat -WithCollector
+```
 
-### 2. 坐姿评估
+也可以使用通用 OpenAI-compatible 配置：
 
-1. 右键小灵 → `HealthDesk 健康` → `启用本地坐姿评估`。
-2. 打开“坐姿评估面板”，让耳朵、肩膀和髋部进入画面。
-3. 自然正坐约 3 秒完成个人基线。
-4. 稍微前倾或歪肩，等待 3 秒评估窗口；持续低于 50 分 5 秒后触发提醒。
+```powershell
+$env:HDA_LLM_BASE_URL = "https://api.deepseek.com"
+$env:HDA_LLM_API_KEY = "<your-api-key>"
+$env:HDA_LLM_MODEL = "deepseek-chat"
+```
 
-评分与 [PositionDetect](https://github.com/Alan-LJ/PositionDetect) 保持同一语义：
+没有 API Key 时，传感器分析、健康快照、坐姿提醒和原始 RAG 检索仍可离线运行。
 
-- 头部 35%、躯干 45%、肩线 20%；
-- 相对个人基线按角度偏差扣分；
-- 3 秒窗口取中位数，过滤单帧抖动；
-- 低于 50 分进入不良状态，达到 60 分才恢复，避免临界值反复提醒。
+## 演示流程
 
-### 3. 环境温湿度
+### Polar 数据
 
-Collector 支持 Bluetooth SIG Environmental Sensing Service：
+1. 打开 Collector，扫描并选择 `Polar Sense ...`；
+2. 连接设备，选择心率、PPI 或原始 PPG 模式；
+3. 启动 Verity 数据流并勾选“推送给 HealthDesk Agent”；
+4. 在实时健康指标面板查看心率、趋势和数据新鲜度。
 
-- Service `0x181A`
-- Temperature `0x2A6E`
-- Humidity `0x2A6F`
+### 坐姿评估
 
-若面试现场没有温湿度硬件，可明确说明使用模拟输入并运行：
+1. 右键小灵，选择 `HealthDesk 健康 → 启用本地坐姿评估`；
+2. 打开坐姿评估面板，让头部和双肩完整进入画面；
+3. 自然正坐完成个人基线校准；
+4. 查看实时分数、角度和关键点质量；连续低分达到配置时间后，小灵主动提醒。
+
+### 温湿度演示
+
+真实 BLE ESS 模块接入前，可使用明确标记的模拟数据验证 Agent 链路：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\demo_environment.ps1 -TemperatureC 30 -HumidityPercent 25
 ```
 
-小灵设置 → “环境阈值”可以修改舒适温度和湿度上下限，保存后同步到 Agent API。
+### Agent 与 RAG
 
-### 4. 展示 Agent
+- 右键小灵选择“立即分析健康状态”或“检查传感器状态”；
+- 双击小灵打开聊天，使用“健康快照 / 传感器 / 坐姿”快捷入口；
+- 健康知识问答时切换“原始切块”和“LLM 提炼”，对比召回结果与最终话术。
 
-右键小灵 → `HealthDesk 健康`：
+完整的功能演示顺序与架构说明见 [项目演示指南](./docs/MVP_DEMO_GUIDE.md)。
 
-- “实时健康指标”：每 2 秒显示当前心率、30/60 秒均值、坐姿和环境状态；
-- “立即分析健康状态”：综合 Polar、环境和坐姿；
-- “检查传感器状态”：只报告三类数据源新鲜度，不会被 RR 样本不足提示替代；
-- “坐姿评估面板”：展示校准进度、关键点质量、本地预览、分数和角度；
-- “静音主动健康提醒”：保留手动分析，关闭 SSE 主动气泡。
+## 主要 API
 
-双击小灵打开聊天，可问：
+| 接口 | 作用 |
+|---|---|
+| `POST /api/v1/ingestion/features` | 接收 PPG、环境和坐姿结构化特征 |
+| `GET /api/v1/state/current` | 获取统一实时健康快照 |
+| `GET /api/v1/sensors/health` | 检查数据源在线状态、质量和新鲜度 |
+| `GET /api/v1/tools` | 查看 Agent 可调用的语义 Tool |
+| `POST /api/v1/agent/run` | 执行 Agent 工作流 |
+| `GET /api/v1/agent/graph` | 获取 LangGraph Mermaid 图 |
+| `GET /api/v1/knowledge/status` | 查看本地知识库状态 |
+| `POST /api/v1/knowledge/search` | 执行带领域过滤的混合检索 |
+| `GET /api/v1/reasoner/status` | 查看 LLM 可用性，不返回密钥 |
+| `GET /api/v1/events/stream` | 订阅传感器更新、提醒和桌宠动作 |
 
-- “当前心率和坐姿怎么样？”
-- “为什么现在没有 RMSSD？”
-- “检查所有传感器状态。”
-- “当前温湿度是否在我设置的舒适区？”
+## 项目结构
 
-## API 与数据契约
-
-- `POST /api/v1/ingestion/features`：接收 `ppg_vital`、`environment`、`posture` 特征；
-- `GET /api/v1/state/current`：统一健康快照；
-- `GET /api/v1/sensors/health`：三个数据源的新鲜度；
-- `GET /api/v1/tools`：当前注册的语义 Tool；
-- `GET /api/v1/knowledge/status`：本地知识库构建状态；
-- `POST /api/v1/knowledge/search`：带领域/受众过滤的混合检索；
-- `POST /api/v1/agent/run`：执行 Agent；
-- `GET /api/v1/agent/graph`：返回可展示的 Mermaid 编排图；
-- `GET/PUT /api/v1/config/thresholds`：本地提醒阈值；
-- `GET /api/v1/events/stream`：小灵主动动作 SSE。
-
-隐私边界：
-
-- 原始 PPG 不发送给 LLM；
-- 摄像头帧不写入 SQLite、不发送给 Agent 或模型；
-- Agent 只读取心率/RR 派生值、温湿度、坐姿分数/角度及质量信息。
-
-## 可选模型润色
-
-不配置模型时，应用使用 `local_deterministic` 完成全部健康判断。若希望小灵话术更自然，可配置 OpenAI 兼容接口：
-
-```powershell
-$env:HDA_LLM_BASE_URL = "https://api.deepseek.com"
-$env:HDA_LLM_API_KEY = "<your-key>"
-$env:HDA_LLM_MODEL = "deepseek-chat"
+```text
+HealthDesk_Agent/
+├─ local_collector/          # BLE、Polar PMD、桌面采集 UI、SQLite 与 Agent 推送
+├─ healthdesk_agent/         # API、LangGraph、Tools、Guardrail、桌宠与坐姿模块
+│  ├─ rag/                   # 文档处理、切块、索引、检索与评测
+│  ├─ assets/                # 小灵动画和桌宠配置
+│  └─ tests/
+├─ knowledge_base_sources/   # 本地知识库原始资料与来源清单
+├─ scripts/                  # Windows 安装、启动、RAG 构建和演示脚本
+├─ docs/                     # 架构、RAG、项目演示指南与 Demo 截图
+└─ pyproject.toml
 ```
-
-模型不能新增传感器事实、诊断或因果结论；输出仍需通过 Pydantic 结构和 Guardrail。
 
 ## 测试
 
@@ -175,6 +373,33 @@ $env:HDA_LLM_MODEL = "deepseek-chat"
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-测试覆盖 BLE/Polar 解析、环境 ESS、SQLite、统一契约、坐姿评分窗口与迟滞、语义 Tool、LangGraph 运行轨迹、Guardrail、SSE 和桌宠动作映射。
+当前本地回归结果：`93 passed`。覆盖 Polar/BLE 解析、SQLite、数据契约、坐姿评分与摄像头恢复、连续低分状态机、RAG Top-5、LLM 回退、LangGraph Trace、Guardrail、SSE 和桌宠状态映射。
 
-更完整的面试讲述脚本见 [docs/MVP_INTERVIEW_DEMO.md](docs/MVP_INTERVIEW_DEMO.md)。
+## 隐私与安全边界
+
+- 摄像头帧只用于本地姿态推理，不写入 SQLite，不上传到 Agent 或 LLM；
+- 原始 PPG 只在 Collector 本地解析和展示，不直接发送给 LLM；
+- DeepSeek 只接收经过校验的结构化摘要和 Top-5 知识证据；
+- 单次心率、RMSSD、坐姿或温湿度读数不会被解释为疾病、压力或情绪结论；
+- 输出统一保留“仅用于办公健康趋势参考，不用于医疗诊断”的安全声明。
+
+## Roadmap
+
+- 接入并实机验证标准 BLE ESS 温湿度模块；
+- 基于统一特征契约扩展其他 BLE 生理与环境传感器；
+- 建立坐姿提醒准确率、打断频率和用户接受率评测；
+- 扩充中文办公工效学、心率健康教育与环境标准语料及检索回归集；
+- 增加可安装的 Windows 打包与一键启动体验；
+- 在有可靠标签和评测数据后，再研究疲劳或情绪状态特征，不使用未经验证的模型结论。
+
+## 参考与素材说明
+
+- 桌宠形象、动画和基础交互沿用并扩展自 [Alan-LJ/DeskPet-CompaniomAgent](https://github.com/Alan-LJ/DeskPet-CompaniomAgent)；
+- 坐姿评分思路参考 [Alan-LJ/PositionDetect](https://github.com/Alan-LJ/PositionDetect)；
+- MediaPipe 姿态角度实现参考 [LearnOpenCV Posture Analysis](https://github.com/spmallick/learnopencv/tree/master/Posture-analysis-system-using-MediaPipe-Pose)；
+- Pose Landmarker 模型来自 Google MediaPipe 官方模型存储；
+- 详细素材来源与使用边界见 [ATTRIBUTION.md](./healthdesk_agent/assets/ATTRIBUTION.md)。
+
+---
+
+如果这个项目对你有帮助，欢迎通过 Issue 交流 BLE 设备接入、RAG 评测或办公健康 Agent 的工程实现。

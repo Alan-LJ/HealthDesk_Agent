@@ -29,48 +29,115 @@ os.environ.setdefault(
     "MPLCONFIGDIR",
     str(PROJECT_ROOT / "data" / "desktop_pet" / ".runtime-cache" / "matplotlib"),
 )
+# HP 5MP/IR combinations can negotiate an unusable DXVA transform while still
+# reporting that the Media Foundation capture opened. OpenCV documents this
+# switch as the compatibility path for MSMF initialization.
+os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
 
-POSTURE_LANDMARK_INDEXES = (7, 8, 11, 12, 23, 24)
-SCORE_WEIGHTS = {"head": 0.35, "spine": 0.45, "shoulder": 0.20}
-PENALTY_COEFFICIENTS = {"head": 12.0, "spine": 18.0, "shoulder": 30.0}
+SCORING_MODE = "upper_body_v2"
+FACE_LANDMARK_INDEXES = (0, 2, 5)
+SHOULDER_LANDMARK_INDEXES = (11, 12)
+POSTURE_LANDMARK_INDEXES = (
+    *FACE_LANDMARK_INDEXES,
+    7,
+    8,
+    *SHOULDER_LANDMARK_INDEXES,
+)
+SCORE_WEIGHTS = {
+    "neck_inclination": 0.42,
+    "head_tilt": 0.18,
+    "head_scale": 0.25,
+    "shoulder_tilt": 0.15,
+}
+PENALTY_COEFFICIENTS = {
+    "neck_inclination": 9.0,
+    "head_tilt": 8.0,
+    "head_scale": 250.0,
+    "shoulder_tilt": 12.0,
+}
 
 
 @dataclass(frozen=True, slots=True)
 class PostureAngles:
-    head_angle: float
-    spine_angle: float
-    shoulder_angle: float
+    """Upper-body features that remain observable in a laptop-camera crop."""
 
-    def to_payload(self) -> dict[str, float]:
+    neck_inclination: float
+    head_tilt: float
+    shoulder_tilt: float
+    head_scale_ratio: float = 0.0
+
+    # Compatibility aliases for callers created before upper_body_v2. They no
+    # longer imply that a spine/hip segment was measured.
+    @property
+    def head_angle(self) -> float:
+        return self.neck_inclination
+
+    @property
+    def spine_angle(self) -> float:
+        return self.head_tilt
+
+    @property
+    def shoulder_angle(self) -> float:
+        return self.shoulder_tilt
+
+    def to_payload(self) -> dict[str, Any]:
         return {
-            "head_angle_deg": round(self.head_angle, 3),
-            "spine_angle_deg": round(self.spine_angle, 3),
-            "shoulder_angle_deg": round(self.shoulder_angle, 3),
+            "scoring_mode": SCORING_MODE,
+            "hip_landmarks_required": False,
+            "neck_inclination_deg": round(self.neck_inclination, 3),
+            "head_tilt_deg": round(self.head_tilt, 3),
+            "shoulder_tilt_deg": round(self.shoulder_tilt, 3),
+            "head_scale_ratio": round(self.head_scale_ratio, 4),
+            # Retain safe legacy fields for older Agent databases/clients.
+            "head_angle_deg": round(self.neck_inclination, 3),
+            "spine_angle_deg": None,
+            "shoulder_angle_deg": round(self.shoulder_tilt, 3),
         }
 
 
 @dataclass(frozen=True, slots=True)
 class CalibrationData:
-    head_angle: float
-    spine_angle: float
-    shoulder_angle: float
+    neck_inclination: float
+    head_tilt: float
+    shoulder_tilt: float
     recorded_at: float
+    head_scale_ratio: float = 0.0
+    mode: str = SCORING_MODE
+
+    @property
+    def head_angle(self) -> float:
+        return self.neck_inclination
+
+    @property
+    def spine_angle(self) -> float:
+        return self.head_tilt
+
+    @property
+    def shoulder_angle(self) -> float:
+        return self.shoulder_tilt
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any] | None) -> "CalibrationData | None":
         if not value:
             return None
+        # Old baselines measured shoulder-to-hip torso inclination and cannot
+        # be mixed with the new upper-body feature meanings. Force one clean
+        # recalibration after upgrading.
+        if value.get("mode") != SCORING_MODE:
+            return None
         try:
             return cls(
-                head_angle=float(value["head_angle"]),
-                spine_angle=float(value["spine_angle"]),
-                shoulder_angle=float(value["shoulder_angle"]),
+                neck_inclination=float(value["neck_inclination"]),
+                head_tilt=float(value["head_tilt"]),
+                shoulder_tilt=float(value["shoulder_tilt"]),
                 recorded_at=float(value.get("recorded_at", time.time())),
+                head_scale_ratio=float(value["head_scale_ratio"]),
+                mode=SCORING_MODE,
             )
         except (KeyError, TypeError, ValueError):
             return None
 
-    def to_mapping(self) -> dict[str, float]:
+    def to_mapping(self) -> dict[str, Any]:
         return asdict(self)
 
 
@@ -80,9 +147,9 @@ class LandmarkQuality:
 
     MediaPipe can assign one partially occluded landmark a low visibility even
     when the corresponding body region remains stable. Treating the minimum of
-    all six points as the whole-frame confidence made valid seated poses look as
-    if no person was present. The grouped score is tolerant of one-sided
-    occlusion while still requiring ears, shoulders and hips to be usable.
+    every body point as the whole-frame confidence made laptop-camera crops look
+    as if no person was present. The upper-body gate requires only a stable face
+    and shoulder region; hip visibility is deliberately irrelevant.
     """
 
     confidence: float
@@ -94,7 +161,7 @@ def evaluate_landmark_quality(landmarks: Sequence[Any] | None) -> LandmarkQualit
     if landmarks is None or len(landmarks) <= max(POSTURE_LANDMARK_INDEXES):
         return LandmarkQuality(0.0, False, "未检测到人体，请保持上半身在画面中央。")
 
-    def group(indexes: tuple[int, int]) -> float:
+    def group(indexes: tuple[int, ...]) -> float:
         values = [
             max(
                 0.0,
@@ -102,27 +169,24 @@ def evaluate_landmark_quality(landmarks: Sequence[Any] | None) -> LandmarkQualit
             )
             for index in indexes
         ]
-        # A seated front view often hides one ear, shoulder or hip behind hair,
-        # clothing or the desk edge. MediaPipe still estimates both coordinates,
+        # A seated front view often hides one ear or shoulder behind hair or
+        # clothing. MediaPipe still estimates both coordinates,
         # so use the better observed side for the capture gate instead of letting
         # one low-visibility landmark reject the complete frame.
         return max(values)
 
-    ears = group((7, 8))
-    shoulders = group((11, 12))
-    hips = group((23, 24))
-    confidence = max(0.0, min(1.0, ears * 0.25 + shoulders * 0.40 + hips * 0.35))
-    usable = ears >= 0.35 and shoulders >= 0.45 and hips >= 0.20 and confidence >= 0.38
-    if ears < 0.35:
-        hint = "头部关键点不稳定，请正对摄像头并避免遮挡耳侧。"
-    elif shoulders < 0.45:
+    face = group(FACE_LANDMARK_INDEXES)
+    shoulders = group(SHOULDER_LANDMARK_INDEXES)
+    confidence = max(0.0, min(1.0, face * 0.45 + shoulders * 0.55))
+    usable = face >= 0.35 and shoulders >= 0.42 and confidence >= 0.40
+    if face < 0.35:
+        hint = "头部关键点不稳定，请正对摄像头并让眼睛、鼻子保持入镜。"
+    elif shoulders < 0.42:
         hint = "肩膀关键点不稳定，请让双肩完整进入画面。"
-    elif hips < 0.20:
-        hint = "髋部关键点不稳定，请将摄像头稍向下调整或坐远一些。"
-    elif confidence < 0.38:
+    elif confidence < 0.40:
         hint = "关键点仍在稳定，请保持自然正坐。"
     else:
-        hint = "耳部、肩部和髋部关键点稳定。"
+        hint = "头部和双肩关键点稳定，无需髋部入镜。"
     return LandmarkQuality(confidence, usable, hint)
 
 
@@ -139,6 +203,19 @@ def _midpoint(a: _Point, b: _Point) -> _Point:
     if a.world is not None and b.world is not None:
         world = tuple((left + right) / 2 for left, right in zip(a.world, b.world))
     return _Point((a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2, world)
+
+
+def _centroid(points: Sequence[_Point]) -> _Point:
+    count = max(1, len(points))
+    return _Point(
+        sum(point.x for point in points) / count,
+        sum(point.y for point in points) / count,
+        sum(point.z for point in points) / count,
+    )
+
+
+def _distance_2d(a: _Point, b: _Point, aspect_ratio: float) -> float:
+    return math.hypot((a.x - b.x) * aspect_ratio, a.y - b.y)
 
 
 def _vertical_angle_2d(a: _Point, b: _Point, aspect_ratio: float) -> float:
@@ -180,7 +257,7 @@ def _horizontal_angle_3d(a: _Point, b: _Point) -> float | None:
 
 
 class PostureScorer:
-    """Weighted baseline-relative scoring ported from PositionDetect."""
+    """Personal-baseline upper-body scoring for a normal laptop camera crop."""
 
     def __init__(self, baseline: CalibrationData | None = None) -> None:
         self.baseline = baseline
@@ -216,42 +293,62 @@ class PostureScorer:
             )
             points[index] = self._point(normalized, world)
 
-        mid_ear = _midpoint(points[7], points[8])
+        eye_center = _midpoint(points[2], points[5])
+        face_anchor = _centroid((points[0], eye_center))
         mid_shoulder = _midpoint(points[11], points[12])
-        mid_hip = _midpoint(points[23], points[24])
+        shoulder_width = _distance_2d(points[11], points[12], image_aspect_ratio)
+        if shoulder_width < 1e-5:
+            raise ValueError("Shoulder landmarks are too close for posture scoring")
+        eye_width = _distance_2d(points[2], points[5], image_aspect_ratio)
         return PostureAngles(
-            head_angle=_vertical_angle_3d(mid_ear, mid_shoulder)
-            if mid_ear.world is not None and mid_shoulder.world is not None
-            else _vertical_angle_2d(mid_ear, mid_shoulder, image_aspect_ratio),
-            spine_angle=_vertical_angle_3d(mid_shoulder, mid_hip)
-            if mid_shoulder.world is not None and mid_hip.world is not None
-            else _vertical_angle_2d(mid_shoulder, mid_hip, image_aspect_ratio),
-            shoulder_angle=_horizontal_angle_3d(points[11], points[12])
-            if points[11].world is not None and points[12].world is not None
-            else _horizontal_angle_2d(points[11], points[12], image_aspect_ratio),
+            neck_inclination=_vertical_angle_2d(
+                face_anchor, mid_shoulder, image_aspect_ratio
+            ),
+            head_tilt=_horizontal_angle_2d(
+                points[2], points[5], image_aspect_ratio
+            ),
+            shoulder_tilt=_horizontal_angle_2d(
+                points[11], points[12], image_aspect_ratio
+            ),
+            head_scale_ratio=eye_width / shoulder_width,
         )
 
     def score(self, angles: PostureAngles) -> int:
-        baseline = self.baseline or CalibrationData(1.5, 1.0, 0.5, 0.0)
+        baseline = self.baseline or CalibrationData(1.5, 1.0, 0.5, 0.0, 0.25)
 
         def dimension(current: float, reference: float, penalty: float) -> float:
             return max(0.0, 100.0 - abs(current - reference) * penalty)
 
+        # A larger face/shoulder ratio than the user's upright baseline is a
+        # useful monocular cue for the head moving toward the laptop camera.
+        # A small dead zone prevents normal landmark jitter from being penalized.
+        forward_head_difference = max(
+            0.0, angles.head_scale_ratio - baseline.head_scale_ratio - 0.03
+        )
+        forward_head_score = max(
+            0.0,
+            100.0 - forward_head_difference * PENALTY_COEFFICIENTS["head_scale"],
+        )
         value = (
-            dimension(angles.head_angle, baseline.head_angle, PENALTY_COEFFICIENTS["head"])
-            * SCORE_WEIGHTS["head"]
-            + dimension(
-                angles.spine_angle,
-                baseline.spine_angle,
-                PENALTY_COEFFICIENTS["spine"],
+            dimension(
+                angles.neck_inclination,
+                baseline.neck_inclination,
+                PENALTY_COEFFICIENTS["neck_inclination"],
             )
-            * SCORE_WEIGHTS["spine"]
+            * SCORE_WEIGHTS["neck_inclination"]
             + dimension(
-                angles.shoulder_angle,
-                baseline.shoulder_angle,
-                PENALTY_COEFFICIENTS["shoulder"],
+                angles.head_tilt,
+                baseline.head_tilt,
+                PENALTY_COEFFICIENTS["head_tilt"],
             )
-            * SCORE_WEIGHTS["shoulder"]
+            * SCORE_WEIGHTS["head_tilt"]
+            + forward_head_score * SCORE_WEIGHTS["head_scale"]
+            + dimension(
+                angles.shoulder_tilt,
+                baseline.shoulder_tilt,
+                PENALTY_COEFFICIENTS["shoulder_tilt"],
+            )
+            * SCORE_WEIGHTS["shoulder_tilt"]
         )
         return max(0, min(100, round(value)))
 
@@ -294,9 +391,10 @@ class PostureEvaluationWindow:
         result = None
         if len(self.samples) >= self.minimum_samples:
             result = PostureAngles(
-                statistics.median(sample.head_angle for sample in self.samples),
-                statistics.median(sample.spine_angle for sample in self.samples),
-                statistics.median(sample.shoulder_angle for sample in self.samples),
+                statistics.median(sample.neck_inclination for sample in self.samples),
+                statistics.median(sample.head_tilt for sample in self.samples),
+                statistics.median(sample.shoulder_tilt for sample in self.samples),
+                statistics.median(sample.head_scale_ratio for sample in self.samples),
             )
         self.reset()
         return result
@@ -347,6 +445,8 @@ class PostureAlertGate:
 @dataclass(frozen=True, slots=True)
 class PostureMonitorConfig:
     camera_index: int = 0
+    camera_backend: str = "auto"
+    camera_auto_fallback: bool = True
     sample_fps: float = 5.0
     frame_width: int = 640
     frame_height: int = 480
@@ -360,8 +460,13 @@ class PostureMonitorConfig:
     def from_mapping(cls, value: Mapping[str, Any]) -> "PostureMonitorConfig":
         configured_model = str(value.get("posture_model_path", "")).strip()
         model_path = Path(configured_model).expanduser() if configured_model else DEFAULT_POSE_MODEL_PATH
+        camera_backend = str(value.get("posture_camera_backend", "auto")).strip().lower()
+        if camera_backend not in {"auto", "msmf", "dshow", "any"}:
+            camera_backend = "auto"
         return cls(
             camera_index=max(0, int(value.get("posture_camera_index", 0))),
+            camera_backend=camera_backend,
+            camera_auto_fallback=bool(value.get("posture_camera_auto_fallback", True)),
             sample_fps=max(2.0, min(10.0, float(value.get("posture_sample_fps", 5.0)))),
             frame_width=max(320, int(value.get("posture_frame_width", 640))),
             frame_height=max(240, int(value.get("posture_frame_height", 480))),
@@ -416,13 +521,155 @@ class PostureSnapshot:
             payload.update(self.angles.to_payload())
         else:
             payload.update(
-                {"head_angle_deg": None, "spine_angle_deg": None, "shoulder_angle_deg": None}
+                {
+                    "scoring_mode": SCORING_MODE,
+                    "hip_landmarks_required": False,
+                    "neck_inclination_deg": None,
+                    "head_tilt_deg": None,
+                    "shoulder_tilt_deg": None,
+                    "head_scale_ratio": None,
+                    "head_angle_deg": None,
+                    "spine_angle_deg": None,
+                    "shoulder_angle_deg": None,
+                }
             )
         return payload
 
 
-def _camera_backend(cv2: Any) -> int:
-    return cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
+@dataclass(frozen=True, slots=True)
+class CameraFrameQuality:
+    """Cheap validation that prevents an opened-but-black camera from running."""
+
+    usable: bool
+    mean_luma: float
+    contrast: float
+    hint: str
+
+
+@dataclass(frozen=True, slots=True)
+class CameraSelection:
+    index: int
+    backend_id: int
+    backend_name: str
+    frame_width: int
+    frame_height: int
+
+
+def analyze_camera_frame(cv2: Any, frame: Any) -> CameraFrameQuality:
+    if frame is None or not getattr(frame, "size", 0):
+        return CameraFrameQuality(False, 0.0, 0.0, "摄像头没有返回图像帧")
+    try:
+        if len(frame.shape) == 2:
+            gray = frame
+        elif frame.shape[2] == 4:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGRA2GRAY)
+        else:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        mean, stddev = cv2.meanStdDev(gray)
+        mean_luma = float(mean[0][0])
+        contrast = float(stddev[0][0])
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return CameraFrameQuality(False, 0.0, 0.0, "摄像头返回了无法解析的帧格式")
+    if mean_luma < 3.0:
+        hint = "摄像头只返回黑帧"
+        usable = False
+    elif contrast < 1.0:
+        hint = "摄像头画面为近似纯色帧"
+        usable = False
+    else:
+        hint = "摄像头画面有效"
+        usable = True
+    return CameraFrameQuality(usable, mean_luma, contrast, hint)
+
+
+def _camera_backend_candidates(cv2: Any, configured: str) -> list[tuple[int, str]]:
+    if os.name != "nt":
+        return [(cv2.CAP_ANY, "AUTO")]
+    choices = {
+        "msmf": (cv2.CAP_MSMF, "MSMF"),
+        "dshow": (cv2.CAP_DSHOW, "DirectShow"),
+        "any": (cv2.CAP_ANY, "AUTO"),
+    }
+    if configured in choices:
+        return [choices[configured]]
+    # Media Foundation is the native Windows 11 path. DirectShow remains a
+    # compatibility fallback for older/USB webcams.
+    return [choices["msmf"], choices["dshow"]]
+
+
+def _camera_index_candidates(preferred: int, auto_fallback: bool, max_devices: int = 4) -> list[int]:
+    indexes = [max(0, int(preferred))]
+    if auto_fallback:
+        indexes.extend(index for index in range(max(1, max_devices)) if index != preferred)
+    return indexes
+
+
+def _configure_capture(cv2: Any, capture: Any, width: int, height: int) -> None:
+    capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+    capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+    capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+
+def _open_usable_camera(
+    cv2: Any,
+    preferred_index: int,
+    configured_backend: str,
+    auto_fallback: bool,
+    width: int,
+    height: int,
+) -> tuple[Any, Any, CameraSelection]:
+    """Open a camera only after it has produced a visually usable frame.
+
+    Windows Hello laptops may enumerate an infrared camera before the RGB
+    camera, and a backend may report success while returning black frames. We
+    therefore validate warm-up frames and try the alternate backend/index.
+    """
+
+    attempts: list[str] = []
+    for index in _camera_index_candidates(preferred_index, auto_fallback):
+        for backend_id, backend_name in _camera_backend_candidates(cv2, configured_backend):
+            capture = cv2.VideoCapture(index, backend_id)
+            if not capture.isOpened():
+                attempts.append(f"{index}/{backend_name}: 无法打开")
+                capture.release()
+                continue
+            _configure_capture(cv2, capture, width, height)
+            best_quality = CameraFrameQuality(False, 0.0, 0.0, "未返回帧")
+            selected_frame = None
+            usable_streak = 0
+            # Several Windows drivers initially return black frames while the
+            # LED is already on. Give exposure/format negotiation time to settle.
+            for _ in range(24):
+                ok, frame = capture.read()
+                if ok:
+                    quality = analyze_camera_frame(cv2, frame)
+                    if quality.mean_luma + quality.contrast > best_quality.mean_luma + best_quality.contrast:
+                        best_quality = quality
+                    if quality.usable:
+                        usable_streak += 1
+                        selected_frame = frame
+                        if usable_streak >= 3:
+                            break
+                    else:
+                        usable_streak = 0
+                        selected_frame = None
+                time.sleep(0.03)
+            if selected_frame is not None:
+                actual_width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH) or selected_frame.shape[1])
+                actual_height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT) or selected_frame.shape[0])
+                return capture, selected_frame, CameraSelection(
+                    index, backend_id, backend_name, actual_width, actual_height
+                )
+            attempts.append(
+                f"{index}/{backend_name}: {best_quality.hint} "
+                f"(亮度 {best_quality.mean_luma:.1f}, 对比度 {best_quality.contrast:.1f})"
+            )
+            capture.release()
+    detail = "；".join(attempts[-8:]) or "没有可用候选设备"
+    raise RuntimeError(
+        "摄像头已响应，但没有获得有效彩色画面。程序已尝试 Windows MSMF/DirectShow "
+        f"及备用摄像头索引。详情：{detail}。请关闭会议软件并检查 Windows 摄像头隐私权限。"
+    )
 
 
 def discover_cameras(max_devices: int = 6) -> list[int]:
@@ -432,15 +679,17 @@ def discover_cameras(max_devices: int = 6) -> list[int]:
         raise RuntimeError("坐姿依赖尚未安装，请先运行 scripts/install_posture.ps1。") from exc
     found: list[int] = []
     for index in range(max(1, int(max_devices))):
-        capture = cv2.VideoCapture(index, _camera_backend(cv2))
+        capture = None
         try:
-            if not capture.isOpened():
-                continue
-            ok, frame = capture.read()
-            if ok and frame is not None and frame.size:
-                found.append(index)
+            capture, _, _ = _open_usable_camera(
+                cv2, index, "auto", False, 640, 480
+            )
+            found.append(index)
+        except RuntimeError:
+            continue
         finally:
-            capture.release()
+            if capture is not None:
+                capture.release()
     return found
 
 
@@ -459,6 +708,7 @@ class CameraPostureWorker:
         self._preview_enabled = threading.Event()
         self._thread: threading.Thread | None = None
         self._capture: Any = None
+        self._camera_description = ""
         self._preview_png: bytes | None = None
         self._preview_lock = threading.Lock()
 
@@ -501,16 +751,21 @@ class CameraPostureWorker:
         with self._preview_lock:
             return self._preview_png
 
+    @property
+    def camera_description(self) -> str:
+        return self._camera_description
+
     def _emit(self, kind: str, payload: Any = None) -> None:
         self.event_queue.put((kind, payload))
 
     @staticmethod
     def _median_calibration(samples: Sequence[PostureAngles]) -> CalibrationData:
         return CalibrationData(
-            statistics.median(sample.head_angle for sample in samples),
-            statistics.median(sample.spine_angle for sample in samples),
-            statistics.median(sample.shoulder_angle for sample in samples),
+            statistics.median(sample.neck_inclination for sample in samples),
+            statistics.median(sample.head_tilt for sample in samples),
+            statistics.median(sample.shoulder_tilt for sample in samples),
             time.time(),
+            statistics.median(sample.head_scale_ratio for sample in samples),
         )
 
     @staticmethod
@@ -518,7 +773,16 @@ class CameraPostureWorker:
         preview = frame.copy()
         if landmarks:
             height, width = preview.shape[:2]
-            connections = ((7, 11), (8, 12), (11, 12), (11, 23), (12, 24), (23, 24))
+            connections = (
+                (2, 5),
+                (0, 2),
+                (0, 5),
+                (7, 11),
+                (8, 12),
+                (11, 12),
+                (0, 11),
+                (0, 12),
+            )
             for left, right in connections:
                 a, b = landmarks[left], landmarks[right]
                 cv2.line(
@@ -553,13 +817,20 @@ class CameraPostureWorker:
                 raise RuntimeError(
                     "缺少 pose_landmarker_lite.task，请先运行 scripts/install_posture.ps1。"
                 )
-            capture = cv2.VideoCapture(self.config.camera_index, _camera_backend(cv2))
+            capture, first_frame, camera_selection = _open_usable_camera(
+                cv2,
+                self.config.camera_index,
+                self.config.camera_backend,
+                self.config.camera_auto_fallback,
+                self.config.frame_width,
+                self.config.frame_height,
+            )
             self._capture = capture
-            if not capture.isOpened():
-                raise RuntimeError(f"无法打开摄像头 {self.config.camera_index}。")
-            capture.set(cv2.CAP_PROP_FRAME_WIDTH, self.config.frame_width)
-            capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self.config.frame_height)
-            capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            active_camera_index = camera_selection.index
+            self._camera_description = (
+                f"设备 {active_camera_index} · {camera_selection.backend_name} · "
+                f"{camera_selection.frame_width}×{camera_selection.frame_height}"
+            )
 
             options = mp.tasks.vision.PoseLandmarkerOptions(
                 base_options=mp.tasks.BaseOptions(model_asset_path=str(self.config.model_path)),
@@ -582,7 +853,7 @@ class CameraPostureWorker:
             last_no_pose_emit = 0.0
             last_usable_pose_at: float | None = None
             latest_snapshot = PostureSnapshot(
-                self.config.camera_index,
+                active_camera_index,
                 False,
                 scorer.baseline is not None,
                 "unknown",
@@ -594,18 +865,71 @@ class CameraPostureWorker:
             )
             self._emit(
                 "started",
-                "摄像头已启动。请自然正坐完成个人基线校准。"
+                (
+                    f"摄像头 {active_camera_index} 已启动（{camera_selection.backend_name}，"
+                    f"{camera_selection.frame_width}×{camera_selection.frame_height}）。"
+                    "请自然正坐完成个人基线校准。"
+                )
                 if scorer.baseline is None
-                else "摄像头已启动，已加载个人正坐姿基线。",
+                else (
+                    f"摄像头 {active_camera_index} 已启动（{camera_selection.backend_name}，"
+                    f"{camera_selection.frame_width}×{camera_selection.frame_height}），"
+                    "已加载个人正坐姿基线。"
+                ),
             )
 
+            pending_frame = first_frame
+            invalid_frame_count = 0
             while not self._stop_event.is_set():
                 loop_started = time.monotonic()
-                ok, frame = capture.read()
-                if not ok or frame is None or not frame.size:
+                if pending_frame is not None:
+                    ok, frame = True, pending_frame
+                    pending_frame = None
+                else:
+                    ok, frame = capture.read()
+                frame_quality = analyze_camera_frame(cv2, frame if ok else None)
+                if not ok or not frame_quality.usable:
                     if self._stop_event.is_set():
                         break
-                    raise RuntimeError("摄像头读取失败或已断开。")
+                    invalid_frame_count += 1
+                    if invalid_frame_count == 1:
+                        with self._preview_lock:
+                            self._preview_png = None
+                        self._emit(
+                            "camera_status",
+                            f"摄像头画面暂时无效：{frame_quality.hint}，正在自动恢复…",
+                        )
+                    if invalid_frame_count >= max(5, round(self.config.sample_fps * 2)):
+                        capture.release()
+                        self._capture = None
+                        self._emit(
+                            "camera_status",
+                            "连续收到空帧/黑帧，正在切换 Windows 摄像头后端或备用摄像头…",
+                        )
+                        capture, pending_frame, camera_selection = _open_usable_camera(
+                            cv2,
+                            self.config.camera_index,
+                            self.config.camera_backend,
+                            self.config.camera_auto_fallback,
+                            self.config.frame_width,
+                            self.config.frame_height,
+                        )
+                        self._capture = capture
+                        active_camera_index = camera_selection.index
+                        self._camera_description = (
+                            f"设备 {active_camera_index} · {camera_selection.backend_name} · "
+                            f"{camera_selection.frame_width}×{camera_selection.frame_height}"
+                        )
+                        invalid_frame_count = 0
+                        self._emit(
+                            "camera_status",
+                            f"摄像头画面已恢复：设备 {active_camera_index} · "
+                            f"{camera_selection.backend_name} · "
+                            f"{camera_selection.frame_width}×{camera_selection.frame_height}",
+                        )
+                    self._stop_event.wait(0.08)
+                    continue
+                invalid_frame_count = 0
                 if self._recalibrate_event.is_set():
                     self._recalibrate_event.clear()
                     scorer.baseline = None
@@ -637,7 +961,7 @@ class CameraPostureWorker:
                         alert_gate.reset()
                     if loop_started - last_no_pose_emit >= 1.0:
                         latest_snapshot = PostureSnapshot(
-                            self.config.camera_index,
+                            active_camera_index,
                             landmarks is not None,
                             scorer.baseline is not None,
                             "no_pose" if scorer.baseline is not None else "calibrating",
@@ -662,7 +986,7 @@ class CameraPostureWorker:
                     if scorer.baseline is None:
                         calibration_samples.append(angles)
                         latest_snapshot = PostureSnapshot(
-                            self.config.camera_index,
+                            active_camera_index,
                             True,
                             False,
                             "calibrating",
@@ -681,12 +1005,13 @@ class CameraPostureWorker:
                             calibration_samples.clear()
                             self._emit("calibrated", baseline)
                             baseline_angles = PostureAngles(
-                                baseline.head_angle,
-                                baseline.spine_angle,
-                                baseline.shoulder_angle,
+                                baseline.neck_inclination,
+                                baseline.head_tilt,
+                                baseline.shoulder_tilt,
+                                baseline.head_scale_ratio,
                             )
                             latest_snapshot = PostureSnapshot(
-                                self.config.camera_index,
+                                active_camera_index,
                                 True,
                                 True,
                                 "good",
@@ -711,7 +1036,7 @@ class CameraPostureWorker:
                             else:
                                 state = "good"
                             latest_snapshot = PostureSnapshot(
-                                self.config.camera_index,
+                                active_camera_index,
                                 True,
                                 True,
                                 state,

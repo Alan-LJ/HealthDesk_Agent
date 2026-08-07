@@ -17,7 +17,9 @@ HDA 将角色命名为“小灵”，并保留 192×208 透明帧、拖拽、双
 
 对应适配代码位于 `companion.py`、`desktop_pet.py` 和 `pet_environment.py`。MVP 没有接入 VLM、手机识别或情绪视觉推断。
 
-本地坐姿评分算法参考项目所有者的 `Alan-LJ/PositionDetect`，移植了个人基线、头部/躯干/肩线加权评分、3 秒中位数窗口与迟滞提醒逻辑；对应实现位于 `posture.py`。
+本地坐姿评分算法保留项目所有者 `Alan-LJ/PositionDetect` 的个人基线、3 秒中位数窗口与迟滞提醒逻辑，并参考约 2.3 万 Star 的 `spmallick/learnopencv` MediaPipe 坐姿示例所采用的肩部—头部倾角思路，重新实现为无需髋部入镜的正面上半身评分；对应实现位于 `posture.py`。
+
+- https://github.com/spmallick/learnopencv/tree/master/Posture-analysis-system-using-MediaPipe-Pose
 
 `models/pose_landmarker_lite.task` 来自 Google MediaPipe 官方模型存储，用于本地 Pose Landmarker 推理：
 

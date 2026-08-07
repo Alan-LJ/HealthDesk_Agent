@@ -26,4 +26,5 @@ def test_api_factory_exposes_versioned_routes(tmp_path):
     assert "/api/v1/events/stream" in paths
     assert "/api/v1/config/thresholds" in paths
     assert "/api/v1/agent/graph" in paths
+    assert "/api/v1/reasoner/status" in paths
     app.state.healthdesk.repository.close()

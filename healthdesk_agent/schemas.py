@@ -64,6 +64,12 @@ class PosturePayload(StrictModel):
         "calibrating", "good", "attention", "bad", "no_pose", "unknown"
     ] = "unknown"
     score: int | None = Field(default=None, ge=0, le=100)
+    scoring_mode: Literal["upper_body_v2", "legacy_full_body"] = "legacy_full_body"
+    hip_landmarks_required: bool = True
+    neck_inclination_deg: float | None = Field(default=None, ge=0, le=180)
+    head_tilt_deg: float | None = Field(default=None, ge=0, le=180)
+    shoulder_tilt_deg: float | None = Field(default=None, ge=0, le=180)
+    head_scale_ratio: float | None = Field(default=None, ge=0, le=10)
     head_angle_deg: float | None = Field(default=None, ge=0, le=180)
     spine_angle_deg: float | None = Field(default=None, ge=0, le=180)
     shoulder_angle_deg: float | None = Field(default=None, ge=0, le=180)
@@ -129,6 +135,9 @@ class AgentThresholds(StrictModel):
     humidity_high_percent: float = Field(default=60.0, ge=0, le=100)
     posture_attention_score: int = Field(default=50, ge=0, le=100)
     posture_recovery_score: int = Field(default=60, ge=0, le=100)
+    posture_reminder_score: int = Field(default=80, ge=0, le=100)
+    posture_reminder_duration_sec: int = Field(default=60, ge=5, le=3600)
+    posture_reminder_max_gap_sec: int = Field(default=10, ge=2, le=120)
     ppg_stale_after_sec: int = Field(default=20, ge=5, le=3600)
     environment_stale_after_sec: int = Field(default=300, ge=30, le=86400)
     posture_stale_after_sec: int = Field(default=12, ge=3, le=3600)
@@ -184,6 +193,7 @@ class AgentFinalOutput(StrictModel):
 class AgentRunRequest(StrictModel):
     task: str = Field(default="请分析我当前的办公健康状态", min_length=1, max_length=1000)
     user_id: str = Field(default="local-user", min_length=1, max_length=100)
+    knowledge_response_mode: Literal["raw_chunks", "llm_refine"] = "llm_refine"
 
 
 class AgentRunResponse(StrictModel):

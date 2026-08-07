@@ -18,6 +18,7 @@ from .events import EventBroker
 from .repository import AgentRepository
 from .rag.models import KnowledgeSearchRequest, KnowledgeSearchResponse
 from .rag.service import HealthKnowledgeService
+from .reminders import PostureReminderMonitor, compact_posture_message
 from .runtime import HealthDeskRuntime
 from .schemas import (
     AgentRunRequest,
@@ -38,6 +39,7 @@ class HealthDeskService:
         self.tools = HealthDeskTools(self.repository, self.knowledge)
         self.runtime = HealthDeskRuntime(self.repository, self.tools)
         self.events = EventBroker()
+        self.posture_reminders = PostureReminderMonitor()
         self._last_proactive: dict[str, float] = {}
         self._cooldown_lock = threading.RLock()
 
@@ -109,14 +111,58 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
             },
         )
         proactive_action = None
-        reason = service.runtime.proactive_reason(feature)
-        if reason and service.should_emit_proactive(reason):
+        thresholds = service.repository.get_thresholds()
+        posture_trigger = service.posture_reminders.observe(feature, thresholds)
+        reason = posture_trigger.reason if posture_trigger else service.runtime.proactive_reason(feature)
+        should_emit = bool(
+            posture_trigger or (reason and service.should_emit_proactive(reason))
+        )
+        if reason and should_emit:
+            task = (
+                posture_trigger.task()
+                if posture_trigger
+                else f"传感器触发主动办公健康提醒：{reason}"
+            )
             response = await asyncio.to_thread(
                 service.runtime.run,
-                f"传感器触发主动办公健康提醒：{reason}",
+                task,
                 "local-user",
             )
             proactive_action = response.output.pet_action
+            if posture_trigger:
+                proactive_action.message = compact_posture_message(
+                    proactive_action.message,
+                    posture_trigger,
+                )
+                proactive_action.emotion = "encouraging"
+                proactive_action.animation = "stretch"
+                proactive_action.priority = max(3, proactive_action.priority)
+                proactive_action.reason = posture_trigger.reason
+                sensor_prefixes = ("ppg_vital:", "environment:", "posture:")
+                evidence = [
+                    source
+                    for source in response.output.sources
+                    if not source.startswith(sensor_prefixes)
+                ]
+                service.events.publish(
+                    "health_reminder",
+                    {
+                        "reason": posture_trigger.reason,
+                        "sensor_kind": posture_trigger.sensor_kind,
+                        "sensor_id": posture_trigger.sensor_id,
+                        "observed_at": posture_trigger.observed_at.isoformat(),
+                        "value": posture_trigger.value,
+                        "threshold": posture_trigger.threshold,
+                        "duration_sec": round(posture_trigger.duration_sec, 1),
+                        "required_duration_sec": posture_trigger.required_duration_sec,
+                        "knowledge_query": posture_trigger.knowledge_query,
+                        "knowledge_domains": list(posture_trigger.knowledge_domains),
+                        "knowledge_grounded": bool(evidence),
+                        "evidence_sources": evidence[:5],
+                        "message": proactive_action.message,
+                        "trace_id": response.output.trace_id,
+                    },
+                )
             service.events.publish("pet_action", proactive_action.model_dump(mode="json"))
         return IngestionResponse(event_id=event_id, proactive_action=proactive_action)
 
@@ -179,10 +225,19 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
     async def agent_graph() -> dict[str, str]:
         return {"format": "mermaid", "diagram": service.runtime.graph_mermaid()}
 
+    @app.get("/api/v1/reasoner/status")
+    async def reasoner_status() -> dict[str, Any]:
+        return service.runtime.reasoner.status()
+
     @app.post("/api/v1/agent/run", response_model=AgentRunResponse)
     @app.post("/agent/run", response_model=AgentRunResponse, include_in_schema=False)
     async def run_agent(request: AgentRunRequest) -> AgentRunResponse:
-        response = await asyncio.to_thread(service.runtime.run, request.task, request.user_id)
+        response = await asyncio.to_thread(
+            service.runtime.run,
+            request.task,
+            request.user_id,
+            request.knowledge_response_mode,
+        )
         service.events.publish("agent_result", response.output.model_dump(mode="json"))
         service.events.publish("pet_action", response.output.pet_action.model_dump(mode="json"))
         return response

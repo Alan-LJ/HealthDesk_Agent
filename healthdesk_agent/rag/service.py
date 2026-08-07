@@ -51,7 +51,9 @@ class HealthKnowledgeService:
         return {
             "query": query,
             "retrieval_mode": mode,
-            "hits": [hit.to_dict() for hit in hits],
+            # Child chunks are capped during ingestion; 4096 chars preserves the
+            # complete searchable unit for raw-mode inspection in normal builds.
+            "hits": [hit.to_dict(max_chars=4096) for hit in hits],
             "safety_notice": "资料用于健康教育和办公健康趋势解释，不用于医疗诊断。",
         }
 

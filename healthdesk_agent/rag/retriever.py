@@ -230,7 +230,8 @@ class HybridRetriever:
             ranked.append((final_score, chunk_id))
         ranked.sort(reverse=True)
 
-        hits: list[SearchHit] = []
+        selected: list[tuple[float, str]] = []
+        selected_ids: set[str] = set()
         per_source: defaultdict[str, int] = defaultdict(int)
         for score, chunk_id in ranked:
             row = rows[chunk_id]
@@ -238,10 +239,30 @@ class HybridRetriever:
             if per_source[source_id] >= 2:
                 continue
             per_source[source_id] += 1
+            selected.append((score, chunk_id))
+            selected_ids.add(chunk_id)
+            if len(selected) >= top_k:
+                break
+
+        # Diversity is preferred, but a small domain may have only one strong
+        # source. Fill the remaining context by score so Top-k callers still
+        # receive enough evidence for inspection and grounded refinement.
+        if len(selected) < top_k:
+            for score, chunk_id in ranked:
+                if chunk_id in selected_ids:
+                    continue
+                selected.append((score, chunk_id))
+                selected_ids.add(chunk_id)
+                if len(selected) >= top_k:
+                    break
+
+        hits: list[SearchHit] = []
+        for score, chunk_id in selected:
+            row = rows[chunk_id]
             hits.append(
                 SearchHit(
                     chunk_id=chunk_id,
-                    source_id=source_id,
+                    source_id=str(row["source_id"]),
                     title=str(row["title"]),
                     authority=str(row["authority"]),
                     domain=str(row["domain"]),
@@ -259,7 +280,5 @@ class HybridRetriever:
                     citation=self._citation(row),
                 )
             )
-            if len(hits) >= top_k:
-                break
         mode = "hybrid_rrf" if lexical and dense else "dense" if dense else "fts5"
         return hits, mode

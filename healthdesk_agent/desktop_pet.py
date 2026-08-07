@@ -13,6 +13,7 @@ import threading
 import time
 import tkinter as tk
 import base64
+import ctypes
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -34,6 +35,50 @@ from .posture import (
     PostureSnapshot,
     discover_cameras,
 )
+
+
+_INSTANCE_MUTEX: int | None = None
+
+KNOWLEDGE_RESPONSE_MODE_LABELS = {
+    "raw_chunks": "原始切块",
+    "llm_refine": "LLM 提炼",
+}
+
+
+def normalize_knowledge_response_mode(value: str | None) -> str:
+    """Map persisted values or UI labels to the Agent API contract."""
+
+    candidate = str(value or "").strip()
+    if candidate in KNOWLEDGE_RESPONSE_MODE_LABELS:
+        return candidate
+    for mode, label in KNOWLEDGE_RESPONSE_MODE_LABELS.items():
+        if candidate == label:
+            return mode
+    return "llm_refine"
+
+
+def knowledge_response_mode_label(value: str | None) -> str:
+    return KNOWLEDGE_RESPONSE_MODE_LABELS[normalize_knowledge_response_mode(value)]
+
+
+def _acquire_desktop_pet_instance() -> bool:
+    """Prevent two Xiao Ling processes from competing for the webcam."""
+
+    global _INSTANCE_MUTEX
+    if os.name != "nt":
+        return True
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    handle = kernel32.CreateMutexW(
+        None, False, "Local\\HealthDeskAgent-XiaoLing-DesktopPet"
+    )
+    if not handle:
+        return True
+    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+        return False
+    _INSTANCE_MUTEX = int(handle)
+    return True
 
 
 @dataclass(slots=True)
@@ -140,7 +185,7 @@ def build_health_dashboard_view(snapshot: dict[str, Any]) -> dict[str, str]:
             posture_detail = f"最近有效评分 · 当前关键点不足 · {age_text}"
         elif payload.get("posture_state") == "calibrating":
             posture_value = "校准中"
-            posture_detail = "请保持耳部、肩部和髋部稳定入镜"
+            posture_detail = "请保持眼睛、鼻子和双肩稳定入镜"
         else:
             posture_value = "—"
             posture_detail = str(
@@ -189,11 +234,23 @@ class LocalAgentClient:
     def __init__(self, base_url: str) -> None:
         self.base_url = base_url.rstrip("/")
 
-    def run_agent(self, task: str, user_id: str = "desktop-pet") -> dict[str, Any]:
+    def run_agent(
+        self,
+        task: str,
+        user_id: str = "desktop-pet",
+        knowledge_response_mode: str = "llm_refine",
+    ) -> dict[str, Any]:
         request = urllib.request.Request(
             f"{self.base_url}/api/v1/agent/run",
             data=json.dumps(
-                {"task": task, "user_id": user_id}, ensure_ascii=False
+                {
+                    "task": task,
+                    "user_id": user_id,
+                    "knowledge_response_mode": normalize_knowledge_response_mode(
+                        knowledge_response_mode
+                    ),
+                },
+                ensure_ascii=False,
             ).encode("utf-8"),
             method="POST",
             headers={
@@ -297,6 +354,7 @@ class HealthDeskPet(CompanionPetBase):
         self.posture_event_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.posture_worker: CameraPostureWorker | None = None
         self.posture_snapshot: PostureSnapshot | None = None
+        self.posture_last_error: str | None = None
         self.posture_panel: tk.Toplevel | None = None
         self.posture_preview_label: tk.Label | None = None
         self.posture_preview_image: tk.PhotoImage | None = None
@@ -308,6 +366,7 @@ class HealthDeskPet(CompanionPetBase):
         self.health_metric_vars: dict[str, tk.StringVar] = {}
         self.health_status_var: tk.StringVar | None = None
         self.health_refresh_button: tk.Button | None = None
+        self.knowledge_mode_var: tk.StringVar | None = None
         self._health_refresh_inflight = False
         self._health_refresh_after_id: str | None = None
         self._last_posture_push_at = 0.0
@@ -401,12 +460,17 @@ class HealthDeskPet(CompanionPetBase):
         *,
         show_action: bool = True,
         user_id: str = "desktop-pet",
+        knowledge_response_mode: str = "llm_refine",
     ) -> None:
         self.play_state("waiting", 20)
 
         def work() -> None:
             try:
-                response = self.agent_client.run_agent(task, user_id=user_id)
+                response = self.agent_client.run_agent(
+                    task,
+                    user_id=user_id,
+                    knowledge_response_mode=knowledge_response_mode,
+                )
                 output = response["output"]
                 if show_action:
                     self.agent_actions.put(
@@ -721,6 +785,7 @@ class HealthDeskPet(CompanionPetBase):
             self.show_bubble(f"坐姿设置无效：{exc}", 5200)
             return
         self.config["posture_enabled"] = True
+        self.posture_last_error = None
         save_config(self.config)
         worker = CameraPostureWorker(config, self.posture_event_queue)
         self.posture_worker = worker
@@ -780,6 +845,16 @@ class HealthDeskPet(CompanionPetBase):
                 if kind == "started":
                     if self.posture_status_var is not None:
                         self.posture_status_var.set(str(payload))
+                elif kind == "camera_status":
+                    if self.posture_status_var is not None:
+                        self.posture_status_var.set(str(payload))
+                    if self.posture_preview_label is not None and (
+                        "无效" in str(payload) or "切换" in str(payload)
+                    ):
+                        self.posture_preview_image = None
+                        self.posture_preview_label.configure(
+                            image="", text="正在重新连接可用的 RGB 摄像头…"
+                        )
                 elif kind == "calibrating":
                     if self.posture_status_var is not None:
                         self.posture_status_var.set(str(payload))
@@ -795,16 +870,27 @@ class HealthDeskPet(CompanionPetBase):
                         self._push_posture_snapshot(payload)
                     self._refresh_posture_panel()
                 elif kind == "error":
+                    self.posture_last_error = str(payload)
                     self.posture_enabled_var.set(False)
                     self.config["posture_enabled"] = False
                     save_config(self.config)
                     if self.posture_status_var is not None:
                         self.posture_status_var.set(f"坐姿评估停止：{payload}")
+                    if self.posture_preview_label is not None:
+                        self.posture_preview_image = None
+                        self.posture_preview_label.configure(
+                            image="", text="没有取得有效摄像头画面，请查看上方错误信息。"
+                        )
                     self.show_bubble(f"坐姿评估暂时不可用：{payload}", 6500)
                 elif kind == "push_error" and self.posture_status_var is not None:
                     self.posture_status_var.set(f"坐姿评分暂未推送到 Agent：{payload}")
                 elif kind == "stopped" and self.posture_status_var is not None:
-                    self.posture_status_var.set("坐姿评估已停止。")
+                    if self.posture_last_error:
+                        self.posture_status_var.set(
+                            f"坐姿评估停止：{self.posture_last_error}"
+                        )
+                    else:
+                        self.posture_status_var.set("坐姿评估已停止。")
         except queue.Empty:
             pass
 
@@ -899,8 +985,8 @@ class HealthDeskPet(CompanionPetBase):
         ttk.Label(
             body,
             text=(
-                "评分沿用 PositionDetect：头部 35%、躯干 45%、肩线 20%；"
-                "3 秒中位数窗口，低于 50 分进入提醒状态，60 分以上恢复。"
+                "上半身评分：颈部倾斜 42%、头部前移 25%、头部倾斜 18%、"
+                "肩线倾斜 15%；无需髋部入镜。3 秒中位数窗口，低于 50 分提醒。"
             ),
             wraplength=660,
             foreground="#475569",
@@ -936,7 +1022,7 @@ class HealthDeskPet(CompanionPetBase):
                     )
                 else:
                     text = snapshot.quality_hint or (
-                        "请自然正坐并让耳朵、肩膀和髋部进入画面。"
+                        "请自然正坐并让眼睛、鼻子和双肩进入画面，无需拍到髋部。"
                     )
             elif snapshot.posture_state == "no_pose":
                 text = snapshot.quality_hint or (
@@ -945,12 +1031,15 @@ class HealthDeskPet(CompanionPetBase):
             else:
                 angles = snapshot.angles
                 angle_text = (
-                    f"头部 {angles.head_angle:.1f}° · 躯干 {angles.spine_angle:.1f}° · "
-                    f"肩线 {angles.shoulder_angle:.1f}°"
+                    f"颈倾 {angles.neck_inclination:.1f}° · 头倾 {angles.head_tilt:.1f}° · "
+                    f"肩倾 {angles.shoulder_tilt:.1f}° · 头距比 {angles.head_scale_ratio:.2f}"
                     if angles is not None
                     else "等待角度"
                 )
                 text = f"坐姿 {snapshot.score if snapshot.score is not None else '--'} 分 · {angle_text}"
+            worker = self.posture_worker
+            if worker is not None and worker.camera_description:
+                text = f"{text}\n图像源：{worker.camera_description}"
             self.posture_status_var.set(text)
         if snapshot is not None:
             if self.posture_score_var is not None:
@@ -1021,6 +1110,33 @@ class HealthDeskPet(CompanionPetBase):
 
         quick = tk.Frame(window, bg="#f8fbfd", padx=10, pady=8)
         quick.grid(row=1, column=0, sticky="ew")
+
+        mode_group = tk.Frame(quick, bg="#f8fbfd")
+        mode_group.pack(side="right")
+        tk.Label(
+            mode_group,
+            text="回答模式",
+            bg="#f8fbfd",
+            fg="#475569",
+            font=("Microsoft YaHei UI", 9),
+        ).pack(side="left", padx=(0, 5))
+        self.knowledge_mode_var = tk.StringVar(
+            value=knowledge_response_mode_label(
+                str(self.config.get("knowledge_response_mode", "llm_refine"))
+            )
+        )
+        mode_selector = ttk.Combobox(
+            mode_group,
+            textvariable=self.knowledge_mode_var,
+            values=tuple(KNOWLEDGE_RESPONSE_MODE_LABELS.values()),
+            state="readonly",
+            width=9,
+            font=("Microsoft YaHei UI", 9),
+        )
+        mode_selector.pack(side="left")
+        mode_selector.bind(
+            "<<ComboboxSelected>>", self._knowledge_mode_selected
+        )
         for label, task in (
             ("健康快照", "请分析我当前的办公健康状态。"),
             ("传感器", "请检查当前传感器状态。"),
@@ -1113,9 +1229,17 @@ class HealthDeskPet(CompanionPetBase):
         self._append_chat(
             "assistant",
             "我在呀。可以问我实时心率、PPG 数据质量、传感器状态，"
-            "也可以问温湿度和当前坐姿。医疗健康知识库会在下一阶段接入。",
+            "也可以问温湿度、当前坐姿和日常健康知识。"
+            "右上角可选“原始切块”观察召回，或用“LLM 提炼”获得简洁回答。",
         )
         self.chat_entry.focus_set()
+
+    def _knowledge_mode_selected(self, _event: tk.Event | None = None) -> None:
+        if self.knowledge_mode_var is None:
+            return
+        mode = normalize_knowledge_response_mode(self.knowledge_mode_var.get())
+        self.config["knowledge_response_mode"] = mode
+        save_config(self.config)
 
     def _send_chat_text(self, text: str) -> None:
         if not self.chat_entry or not self.chat_entry.winfo_exists():
@@ -1143,6 +1267,11 @@ class HealthDeskPet(CompanionPetBase):
             return
 
         task = text
+        knowledge_response_mode = normalize_knowledge_response_mode(
+            self.knowledge_mode_var.get()
+            if self.knowledge_mode_var is not None
+            else str(self.config.get("knowledge_response_mode", "llm_refine"))
+        )
 
         def completed(value: Any, error: Exception | None) -> None:
             if error is not None or not isinstance(value, dict):
@@ -1154,6 +1283,28 @@ class HealthDeskPet(CompanionPetBase):
             lines = [str(output.get("summary", "状态已更新。"))]
             recommendations = output.get("recommendations") or []
             lines.extend(f"· {item}" for item in recommendations)
+            if output.get("task_type") == "knowledge_qa":
+                runtime = str(output.get("runtime", ""))
+                sensor_prefixes = ("ppg_vital:", "environment:", "posture:")
+                citations = [
+                    str(source)
+                    for source in (output.get("sources") or [])
+                    if not str(source).startswith(sensor_prefixes)
+                ]
+                if citations and not runtime.startswith("rag_raw_chunks"):
+                    lines.append("参考来源：")
+                    lines.extend(f"· {source}" for source in citations[:3])
+                if runtime == "rag_raw_chunks":
+                    mode_note = "原始 Top-5 检索切块（手动选择，未调用 LLM）"
+                elif runtime == "rag_raw_chunks_no_llm":
+                    mode_note = "原始 Top-5 检索切块（LLM 未配置，自动回退）"
+                elif runtime == "rag_raw_chunks_after_llm_error":
+                    mode_note = "原始 Top-5 检索切块（LLM 调用失败，自动回退）"
+                elif runtime.startswith("openai_compatible:"):
+                    mode_note = "DeepSeek 基于 Top-5 检索证据提炼"
+                else:
+                    mode_note = "本地知识检索"
+                lines.append(f"回答模式：{mode_note}")
             notice = str(output.get("guardrail_notice", "")).strip()
             if notice:
                 lines.append(notice)
@@ -1165,6 +1316,7 @@ class HealthDeskPet(CompanionPetBase):
             completed,
             show_action=False,
             user_id="desktop-pet-chat",
+            knowledge_response_mode=knowledge_response_mode,
         )
 
     def _send_external_chat(self) -> None:
@@ -1211,7 +1363,7 @@ class HealthDeskPet(CompanionPetBase):
         ).pack(anchor="w")
         ttk.Label(
             shell,
-            text="按场景分组，医疗知识库与久坐/饮水监测暂不在本版中。",
+            text="按场景分组；本地健康知识库已接入，久坐/饮水传感器暂不在本版中。",
             foreground="#475569",
         ).pack(anchor="w", pady=(2, 12))
         settings_status_var = tk.StringVar(value="正在读取 Agent 阈值…")
@@ -1288,14 +1440,34 @@ class HealthDeskPet(CompanionPetBase):
         ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(18, 0))
 
         posture_auto_var = tk.BooleanVar(value=bool(self.config.get("posture_enabled", False)))
+        posture_fallback_var = tk.BooleanVar(
+            value=bool(self.config.get("posture_camera_auto_fallback", True))
+        )
+        posture_backend_var = tk.StringVar(
+            value=str(self.config.get("posture_camera_backend", "auto"))
+        )
         add_entry(posture_tab, 0, "摄像头编号", "posture_camera_index", 0)
-        add_entry(posture_tab, 1, "不良坐姿持续时间（秒）", "posture_slouch_threshold_sec", 5)
-        add_entry(posture_tab, 2, "提醒冷却时间（分钟）", "posture_cooldown_min", 5)
+        ttk.Label(posture_tab, text="Windows 摄像头后端").grid(
+            row=1, column=0, sticky="w", pady=8
+        )
+        ttk.Combobox(
+            posture_tab,
+            textvariable=posture_backend_var,
+            values=("auto", "msmf", "dshow"),
+            state="readonly",
+        ).grid(row=1, column=1, sticky="ew", padx=(16, 0), pady=8)
+        add_entry(posture_tab, 2, "主动提醒评分阈值", "posture_reminder_score", 80)
+        add_entry(posture_tab, 3, "连续低分时长（秒）", "posture_reminder_duration_sec", 60)
+        ttk.Checkbutton(
+            posture_tab,
+            text="黑帧时自动尝试备用摄像头",
+            variable=posture_fallback_var,
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(12, 4))
         ttk.Checkbutton(
             posture_tab,
             text="启动小灵时自动开启坐姿评估",
             variable=posture_auto_var,
-        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(14, 6))
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=4)
         ttk.Label(
             posture_tab,
             text=(
@@ -1304,7 +1476,7 @@ class HealthDeskPet(CompanionPetBase):
             ),
             foreground="#475569",
             wraplength=500,
-        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(12, 0))
+        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(12, 0))
 
         provider_var = tk.StringVar(value=str(self.config.get("chat_provider", "healthdesk_agent")))
         ttk.Label(model_tab, text="对话服务").grid(row=0, column=0, sticky="w", pady=8)
@@ -1320,8 +1492,9 @@ class HealthDeskPet(CompanionPetBase):
         ttk.Label(
             model_tab,
             text=(
-                "默认本地 Agent 无需模型也可完成状态判断；模型只负责润色小灵话术。"
-                "密钥只从 Windows 环境变量读取。"
+                "推荐保留 healthdesk_agent，以继续使用传感器 Tool 和本地 RAG。若需 LLM 润色，"
+                "请在启动 Agent 前设置 HDA_LLM_* 或 DEEPSEEK_API_KEY；密钥不会写入配置文件。"
+                "openai_compatible 是绕过本地 RAG 的直连调试模式。"
             ),
             foreground="#475569",
             wraplength=500,
@@ -1338,6 +1511,8 @@ class HealthDeskPet(CompanionPetBase):
                 "temperature_high_c": "environment_temperature_high_c",
                 "humidity_low_percent": "environment_humidity_low_percent",
                 "humidity_high_percent": "environment_humidity_high_percent",
+                "posture_reminder_score": "posture_reminder_score",
+                "posture_reminder_duration_sec": "posture_reminder_duration_sec",
             }
             for api_key, config_key in mapping.items():
                 if api_key in value:
@@ -1364,10 +1539,16 @@ class HealthDeskPet(CompanionPetBase):
                 updated["reminder_interval_minutes"] = max(1, int(entries["reminder_interval_minutes"].get()))
                 updated["reminder_grace_seconds"] = max(1, int(entries["reminder_grace_seconds"].get()))
                 updated["posture_camera_index"] = max(0, int(entries["posture_camera_index"].get()))
-                updated["posture_slouch_threshold_sec"] = max(
-                    2.0, float(entries["posture_slouch_threshold_sec"].get())
+                updated["posture_camera_backend"] = posture_backend_var.get()
+                updated["posture_camera_auto_fallback"] = posture_fallback_var.get()
+                updated["posture_reminder_score"] = int(entries["posture_reminder_score"].get())
+                updated["posture_reminder_duration_sec"] = int(
+                    entries["posture_reminder_duration_sec"].get()
                 )
-                updated["posture_cooldown_min"] = max(0.5, float(entries["posture_cooldown_min"].get()))
+                if not 0 <= updated["posture_reminder_score"] <= 100:
+                    raise ValueError("坐姿提醒分数必须在 0 到 100 之间")
+                if not 5 <= updated["posture_reminder_duration_sec"] <= 3600:
+                    raise ValueError("连续低分时长必须在 5 到 3600 秒之间")
                 for key in environment_defaults:
                     updated[key] = float(entries[key].get())
                 if updated["environment_temperature_high_c"] <= updated["environment_temperature_low_c"]:
@@ -1407,13 +1588,15 @@ class HealthDeskPet(CompanionPetBase):
                 "temperature_high_c": updated["environment_temperature_high_c"],
                 "humidity_low_percent": updated["environment_humidity_low_percent"],
                 "humidity_high_percent": updated["environment_humidity_high_percent"],
+                "posture_reminder_score": updated["posture_reminder_score"],
+                "posture_reminder_duration_sec": updated["posture_reminder_duration_sec"],
             }
 
             def threshold_saved(_value: Any, error: Exception | None) -> None:
                 if error is None:
-                    self.show_bubble("设置已保存，环境阈值已同步到 HealthDesk Agent。", 4200)
+                    self.show_bubble("设置已保存，环境与坐姿提醒阈值已同步到 HealthDesk Agent。", 4200)
                 else:
-                    self.show_bubble("本地设置已保存；Agent 暂时离线，环境阈值尚未同步。", 5200)
+                    self.show_bubble("本地设置已保存；Agent 暂时离线，提醒阈值尚未同步。", 5200)
 
             def push_thresholds() -> None:
                 try:
@@ -1448,6 +1631,15 @@ class HealthDeskPet(CompanionPetBase):
 
 
 def main() -> None:
+    if not _acquire_desktop_pet_instance():
+        if os.name == "nt":
+            ctypes.windll.user32.MessageBoxW(
+                None,
+                "小灵已经在运行。请使用当前桌宠窗口，避免重复进程占用摄像头。",
+                "HealthDesk Agent",
+                0x40,
+            )
+        return
     api_url = os.getenv("HEALTHDESK_AGENT_API")
     try:
         HealthDeskPet(api_url).run()

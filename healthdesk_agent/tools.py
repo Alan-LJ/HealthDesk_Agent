@@ -213,6 +213,8 @@ class HealthDeskTools:
             "thresholds": {
                 "attention_score": thresholds.posture_attention_score,
                 "recovery_score": thresholds.posture_recovery_score,
+                "reminder_score": thresholds.posture_reminder_score,
+                "reminder_duration_sec": thresholds.posture_reminder_duration_sec,
             },
             "privacy": {
                 "frame_retained": False,
@@ -266,7 +268,12 @@ class HealthDeskTools:
     ) -> list[dict[str, Any]]:
         return self.repository.metric_history(metric, hours, limit)
 
-    def search_health_knowledge(self, query: str, top_k: int = 5) -> dict[str, Any]:
+    def search_health_knowledge(
+        self,
+        query: str,
+        top_k: int = 5,
+        domains: list[str] | None = None,
+    ) -> dict[str, Any]:
         if not self.knowledge or not self.knowledge.ready:
             return {
                 "query": query,
@@ -277,11 +284,22 @@ class HealthDeskTools:
         lowered = query.lower()
         device_query = any(
             token in lowered
-            for token in ("polar", "verity", "ppi", "ble", "gatt", "0x2a37", "协议")
+            for token in (
+                "ppi",
+                "ble",
+                "gatt",
+                "0x2a37",
+                "协议",
+                "字段",
+                "编码",
+                "characteristic",
+                "sdk mode",
+            )
         )
         return self.knowledge.search(
             query,
             top_k=top_k,
+            domains=domains,
             audience="developer" if device_query else "health",
         )
 
@@ -494,6 +512,14 @@ class HealthDeskTools:
                     risk_tags.append("posture_attention")
                     summary_parts.append(f"坐姿评分 {score} 分，建议留意头颈与躯干位置")
                     recommendations.append("把屏幕抬到舒适视线高度，并让背部自然靠稳。")
+                    priority, emotion, animation = max(priority, 2), "encouraging", "stretch"
+                elif score is not None and score < thresholds.posture_reminder_score:
+                    risk_tags.append("posture_attention")
+                    summary_parts.append(
+                        f"坐姿评分 {score} 分，低于主动提醒关注线 "
+                        f"{thresholds.posture_reminder_score} 分"
+                    )
+                    recommendations.append("先暂停片刻、活动一下，再重新坐到舒适姿势。")
                     priority, emotion, animation = max(priority, 2), "encouraging", "stretch"
                 elif score is not None:
                     summary_parts.append(f"坐姿评分 {score} 分，当前状态良好")
