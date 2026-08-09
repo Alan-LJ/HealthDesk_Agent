@@ -85,6 +85,7 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
                 "polar_ppg",
                 "ble_environment",
                 "local_posture_assessment",
+                "local_screen_distance",
                 "langgraph_single_agent",
                 "desktop_pet_sse",
                 "local_health_rag",

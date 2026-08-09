@@ -7,8 +7,10 @@ import os
 import random
 import time
 import tkinter as tk
+import ctypes
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,53 @@ CONFIG_PATH = PET_DATA_DIR / "config.json"
 CONFIG_EXAMPLE_PATH = APP_DIR / "assets" / "pet_config.example.json"
 TRANSPARENT_KEY = "#010203"
 CHAT_ROLE_LABELS = {"user": "你", "assistant": "小灵", "error": "连接失败"}
+
+
+@dataclass(frozen=True, slots=True)
+class PetDockGeometry:
+    """Visible and tucked positions for QQ-style edge auto-hide."""
+
+    edge: str
+    visible_x: int
+    visible_y: int
+    hidden_x: int
+    hidden_y: int
+
+
+def calculate_pet_dock_geometry(
+    pet_x: int,
+    pet_y: int,
+    pet_width: int,
+    pet_height: int,
+    work_left: int,
+    work_top: int,
+    work_right: int,
+    work_bottom: int,
+    reveal_pixels: int = 12,
+) -> PetDockGeometry:
+    """Return the nearest horizontal edge positions within a monitor work area."""
+
+    width = max(1, int(pet_width))
+    height = max(1, int(pet_height))
+    reveal = max(8, min(int(reveal_pixels), width))
+    visible_y = max(work_top, min(int(pet_y), work_bottom - height))
+    distance_left = abs(int(pet_x) - work_left)
+    distance_right = abs(work_right - (int(pet_x) + width))
+    if distance_left <= distance_right:
+        return PetDockGeometry(
+            edge="left",
+            visible_x=work_left,
+            visible_y=visible_y,
+            hidden_x=work_left - width + reveal,
+            hidden_y=visible_y,
+        )
+    return PetDockGeometry(
+        edge="right",
+        visible_x=work_right - width,
+        visible_y=visible_y,
+        hidden_x=work_right - reveal,
+        hidden_y=visible_y,
+    )
 
 
 def calculate_bubble_placement(
@@ -139,6 +188,16 @@ class CompanionPetBase:
         )
         self.canvas.pack()
         self.canvas_image = self.canvas.create_image(96, 104)
+        self.auto_hide_handle = self.canvas.create_rectangle(
+            1,
+            68,
+            11,
+            140,
+            fill="#0ea5a8",
+            outline="#ecfeff",
+            width=1,
+            state="hidden",
+        )
         self.frames = self._load_frames()
         self.state = "idle"
         self.frame_index = 0
@@ -155,6 +214,12 @@ class CompanionPetBase:
         self.activity_mode = "study"
         self.reminder_window: tk.Toplevel | None = None
         self.reminder_after_id: str | None = None
+        self._pointer_inside_pet = False
+        self._auto_hide_after_id: str | None = None
+        self._geometry_animation_after_id: str | None = None
+        self._visibility_state = "visible"
+        self._dock_geometry: PetDockGeometry | None = None
+        self._visibility_hold_until = 0.0
 
         self._build_menu()
         self._bind_events()
@@ -162,6 +227,7 @@ class CompanionPetBase:
         self._place_bottom_right()
         self._animate()
         self._schedule_next_reminder()
+        self._schedule_auto_hide()
 
     def _load_frames(self) -> dict[str, list[tk.PhotoImage]]:
         if not ASSET_DIR.exists():
@@ -180,13 +246,17 @@ class CompanionPetBase:
         self.menu.add_command(label="和小灵聊天", command=self.open_chat)
         self.menu.add_command(label="现在关心我一下", command=self.study_reminder)
         self.menu.add_separator()
+        self.menu.add_command(label="暂时隐身", command=self.hide_pet_now)
         self.menu.add_command(label="设置", command=self.open_settings)
         self.menu.add_separator()
         self.menu.add_command(label="退出", command=self.exit_app)
 
     def _bind_events(self) -> None:
+        self.canvas.bind("<Enter>", self._pet_pointer_enter)
+        self.canvas.bind("<Leave>", self._pet_pointer_leave)
         self.canvas.bind("<ButtonPress-1>", self._drag_start)
         self.canvas.bind("<B1-Motion>", self._drag_move)
+        self.canvas.bind("<ButtonRelease-1>", self._drag_end)
         self.canvas.bind("<Double-Button-1>", lambda _event: self.open_chat())
         self.canvas.bind("<Button-3>", self._show_menu)
 
@@ -197,15 +267,262 @@ class CompanionPetBase:
         self.root.geometry(f"192x208+{x}+{y}")
 
     def _drag_start(self, event: tk.Event) -> None:
+        self.wake_pet(hold_ms=2500, immediate=True)
         self.drag_origin = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
 
     def _drag_move(self, event: tk.Event) -> None:
         x = event.x_root - self.drag_origin[0]
         y = event.y_root - self.drag_origin[1]
-        self.root.geometry(f"+{x}+{y}")
+        self.root.geometry(f"192x208{x:+d}{y:+d}")
+
+    def _drag_end(self, _event: tk.Event) -> None:
+        self._dock_geometry = None
+        self._schedule_auto_hide()
 
     def _show_menu(self, event: tk.Event) -> None:
-        self.menu.tk_popup(event.x_root, event.y_root)
+        self.wake_pet(hold_ms=2500, immediate=True)
+        try:
+            self.menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.menu.grab_release()
+            self._schedule_auto_hide()
+
+    def _pet_pointer_enter(self, _event: tk.Event) -> None:
+        self._pointer_inside_pet = True
+        self._cancel_auto_hide()
+        if self._visibility_state != "visible":
+            self.wake_pet(hold_ms=1200)
+
+    def _pet_pointer_leave(self, _event: tk.Event) -> None:
+        self._pointer_inside_pet = False
+        self._schedule_auto_hide()
+
+    def _auto_hide_enabled(self) -> bool:
+        return bool(self.config.get("auto_hide_enabled", True))
+
+    def _auto_hide_delay_ms(self) -> int:
+        try:
+            seconds = float(self.config.get("auto_hide_delay_seconds", 5))
+        except (TypeError, ValueError):
+            seconds = 5.0
+        return int(max(2.0, min(seconds, 300.0)) * 1000)
+
+    def _auto_hide_reveal_pixels(self) -> int:
+        try:
+            value = int(self.config.get("auto_hide_reveal_pixels", 12))
+        except (TypeError, ValueError):
+            value = 12
+        return max(8, min(value, 24))
+
+    def _cancel_auto_hide(self) -> None:
+        if self._auto_hide_after_id is not None:
+            try:
+                self.root.after_cancel(self._auto_hide_after_id)
+            except tk.TclError:
+                pass
+            self._auto_hide_after_id = None
+
+    def _schedule_auto_hide(self, delay_ms: int | None = None) -> None:
+        self._cancel_auto_hide()
+        if (
+            self._exiting
+            or not self._auto_hide_enabled()
+            or self._visibility_state != "visible"
+            or self._pointer_inside_pet
+        ):
+            return
+        remaining_hold_ms = max(
+            0, int((self._visibility_hold_until - time.monotonic()) * 1000)
+        )
+        wait_ms = max(
+            self._auto_hide_delay_ms() if delay_ms is None else max(0, delay_ms),
+            remaining_hold_ms,
+        )
+        self._auto_hide_after_id = self.root.after(wait_ms, self._begin_auto_hide)
+
+    def _monitor_work_area(self) -> tuple[int, int, int, int]:
+        """Get the work area for the monitor containing the pet on Windows."""
+
+        if os.name == "nt":
+            try:
+                class Rect(ctypes.Structure):
+                    _fields_ = [
+                        ("left", ctypes.c_long),
+                        ("top", ctypes.c_long),
+                        ("right", ctypes.c_long),
+                        ("bottom", ctypes.c_long),
+                    ]
+
+                class MonitorInfo(ctypes.Structure):
+                    _fields_ = [
+                        ("cbSize", ctypes.c_ulong),
+                        ("rcMonitor", Rect),
+                        ("rcWork", Rect),
+                        ("dwFlags", ctypes.c_ulong),
+                    ]
+
+                user32 = ctypes.windll.user32
+                user32.MonitorFromWindow.restype = ctypes.c_void_p
+                user32.MonitorFromWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+                user32.GetMonitorInfoW.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(MonitorInfo),
+                ]
+                monitor = user32.MonitorFromWindow(
+                    ctypes.c_void_p(self.root.winfo_id()), 2
+                )
+                info = MonitorInfo()
+                info.cbSize = ctypes.sizeof(MonitorInfo)
+                if monitor and user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                    work = info.rcWork
+                    return work.left, work.top, work.right, work.bottom
+            except (AttributeError, OSError, tk.TclError):
+                pass
+        return 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+
+    def _show_auto_hide_handle(self, edge: str) -> None:
+        reveal = self._auto_hide_reveal_pixels()
+        if edge == "left":
+            self.canvas.coords(
+                self.auto_hide_handle, 192 - reveal + 1, 68, 191, 140
+            )
+        else:
+            self.canvas.coords(self.auto_hide_handle, 1, 68, reveal - 1, 140)
+        self.canvas.itemconfigure(self.auto_hide_handle, state="normal")
+        self.canvas.tag_raise(self.auto_hide_handle)
+        self.canvas.configure(cursor="hand2")
+
+    def _hide_auto_hide_handle(self) -> None:
+        self.canvas.itemconfigure(self.auto_hide_handle, state="hidden")
+        self.canvas.configure(cursor="")
+
+    def _cancel_geometry_animation(self) -> None:
+        if self._geometry_animation_after_id is not None:
+            try:
+                self.root.after_cancel(self._geometry_animation_after_id)
+            except tk.TclError:
+                pass
+            self._geometry_animation_after_id = None
+
+    def _move_pet_window(
+        self,
+        target_x: int,
+        target_y: int,
+        *,
+        entering: bool,
+        immediate: bool = False,
+        completed: Callable[[], None] | None = None,
+    ) -> None:
+        self._cancel_geometry_animation()
+        start_x, start_y = self.root.winfo_x(), self.root.winfo_y()
+        reduced_motion = bool(self.config.get("reduced_motion", False))
+        if immediate or reduced_motion or (start_x, start_y) == (target_x, target_y):
+            self.root.geometry(f"192x208{target_x:+d}{target_y:+d}")
+            if completed is not None:
+                completed()
+            return
+
+        duration_ms = 180
+        steps = 12
+
+        def step(index: int) -> None:
+            progress = min(1.0, index / steps)
+            eased = 1 - (1 - progress) ** 3 if entering else progress**3
+            x = round(start_x + (target_x - start_x) * eased)
+            y = round(start_y + (target_y - start_y) * eased)
+            self.root.geometry(f"192x208{x:+d}{y:+d}")
+            if index >= steps:
+                self._geometry_animation_after_id = None
+                if completed is not None:
+                    completed()
+                return
+            self._geometry_animation_after_id = self.root.after(
+                max(10, duration_ms // steps), lambda: step(index + 1)
+            )
+
+        step(1)
+
+    def _begin_auto_hide(self) -> None:
+        self._auto_hide_after_id = None
+        if (
+            self._exiting
+            or not self._auto_hide_enabled()
+            or self._pointer_inside_pet
+            or time.monotonic() < self._visibility_hold_until
+        ):
+            self._schedule_auto_hide()
+            return
+        work_area = self._monitor_work_area()
+        self._dock_geometry = calculate_pet_dock_geometry(
+            self.root.winfo_x(),
+            self.root.winfo_y(),
+            192,
+            208,
+            *work_area,
+            reveal_pixels=self._auto_hide_reveal_pixels(),
+        )
+        self._visibility_state = "hiding"
+        self._show_auto_hide_handle(self._dock_geometry.edge)
+
+        def completed() -> None:
+            self._visibility_state = "hidden"
+
+        self._move_pet_window(
+            self._dock_geometry.hidden_x,
+            self._dock_geometry.hidden_y,
+            entering=False,
+            completed=completed,
+        )
+
+    def hide_pet_now(self) -> None:
+        self._visibility_hold_until = 0.0
+        self._pointer_inside_pet = False
+        self._cancel_auto_hide()
+        self._begin_auto_hide()
+
+    def wake_pet(self, hold_ms: int = 0, *, immediate: bool = False) -> None:
+        self._cancel_auto_hide()
+        if hold_ms > 0:
+            self._visibility_hold_until = max(
+                self._visibility_hold_until,
+                time.monotonic() + hold_ms / 1000,
+            )
+        if self._visibility_state == "visible":
+            self._schedule_auto_hide()
+            return
+        if self._dock_geometry is None:
+            work_area = self._monitor_work_area()
+            self._dock_geometry = calculate_pet_dock_geometry(
+                self.root.winfo_x(),
+                self.root.winfo_y(),
+                192,
+                208,
+                *work_area,
+                reveal_pixels=self._auto_hide_reveal_pixels(),
+            )
+        self._visibility_state = "revealing"
+        self._hide_auto_hide_handle()
+
+        def completed() -> None:
+            self._visibility_state = "visible"
+            self._schedule_auto_hide()
+
+        self._move_pet_window(
+            self._dock_geometry.visible_x,
+            self._dock_geometry.visible_y,
+            entering=True,
+            immediate=immediate,
+            completed=completed,
+        )
+
+    def apply_auto_hide_preferences(self) -> None:
+        """Apply settings immediately without requiring a pet restart."""
+
+        if self._auto_hide_enabled():
+            self._schedule_auto_hide()
+        else:
+            self.wake_pet(immediate=True)
+            self._cancel_auto_hide()
 
     def _animate(self) -> None:
         if self._exiting:
@@ -243,6 +560,7 @@ class CompanionPetBase:
         frame.pack(fill="both", expand=True)
 
     def show_bubble(self, text: str, duration_ms: int = 8000) -> None:
+        self.wake_pet(hold_ms=duration_ms + 800, immediate=True)
         bubble = tk.Toplevel(self.root)
         bubble.attributes("-topmost", True)
         frame = tk.Frame(
@@ -315,6 +633,8 @@ class CompanionPetBase:
         if self._exiting:
             return
         self._exiting = True
+        self._cancel_auto_hide()
+        self._cancel_geometry_animation()
         if self.reminder_after_id is not None:
             try:
                 self.root.after_cancel(self.reminder_after_id)

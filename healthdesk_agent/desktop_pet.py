@@ -175,14 +175,23 @@ def build_health_dashboard_view(snapshot: dict[str, Any]) -> dict[str, str]:
     if isinstance(posture, dict):
         payload = posture.get("payload") if isinstance(posture.get("payload"), dict) else {}
         score = payload.get("score")
+        screen_distance = payload.get("screen_distance_cm")
+        distance_detail = (
+            f" · 离屏 {float(screen_distance):.1f} cm"
+            + ("（过近）" if payload.get("screen_distance_too_close") else "")
+            if isinstance(screen_distance, (int, float))
+            else ""
+        )
         if score is not None:
             posture_value = str(int(score))
-            posture_detail = "当前评分 · 3 秒中位数评估"
+            posture_detail = "当前评分 · 3 秒中位数评估" + distance_detail
         elif posture.get("last_valid_score") is not None:
             posture_value = str(int(posture["last_valid_score"]))
             age = posture.get("last_valid_score_age_seconds")
             age_text = f"{float(age):.0f} 秒前" if isinstance(age, (int, float)) else "刚刚"
-            posture_detail = f"最近有效评分 · 当前关键点不足 · {age_text}"
+            posture_detail = (
+                f"最近有效评分 · 当前关键点不足 · {age_text}" + distance_detail
+            )
         elif payload.get("posture_state") == "calibrating":
             posture_value = "校准中"
             posture_detail = "请保持眼睛、鼻子和双肩稳定入镜"
@@ -362,6 +371,7 @@ class HealthDeskPet(CompanionPetBase):
         self.posture_score_var: tk.StringVar | None = None
         self.posture_stage_var: tk.StringVar | None = None
         self.posture_quality_var: tk.StringVar | None = None
+        self.posture_distance_var: tk.StringVar | None = None
         self.health_panel: tk.Toplevel | None = None
         self.health_metric_vars: dict[str, tk.StringVar] = {}
         self.health_status_var: tk.StringVar | None = None
@@ -812,7 +822,12 @@ class HealthDeskPet(CompanionPetBase):
             self._start_posture()
             return
         worker.request_recalibration()
-        self.show_bubble("请自然正坐约 3 秒，小灵正在重新记录你的个人基线。", 5000)
+        reference = float(self.config.get("screen_distance_reference_cm", 60.0))
+        self.show_bubble(
+            f"请正对屏幕自然正坐，并保持约 {reference:g} cm。"
+            "小灵会同时校准坐姿和双眼虹膜距离。",
+            6500,
+        )
 
     def _push_posture_snapshot(self, snapshot: PostureSnapshot) -> None:
         payload = snapshot.to_payload()
@@ -861,7 +876,17 @@ class HealthDeskPet(CompanionPetBase):
                 elif kind == "calibrated" and isinstance(payload, CalibrationData):
                     self.config["posture_baseline"] = payload.to_mapping()
                     save_config(self.config)
-                    self.show_bubble("正坐姿基线已记录。之后只上传评分和角度，不上传画面。", 5200)
+                    if payload.screen_distance is not None:
+                        message = (
+                            "正坐姿和离屏距离基线已记录。之后只上传评分、距离与质量，"
+                            "不上传画面。"
+                        )
+                    else:
+                        message = (
+                            "正坐姿基线已记录，但双眼虹膜样本不足，离屏距离暂不输出。"
+                            "请正对屏幕后重新校准。"
+                        )
+                    self.show_bubble(message, 6500)
                 elif kind == "snapshot" and isinstance(payload, PostureSnapshot):
                     self.posture_snapshot = payload
                     now = time.monotonic()
@@ -935,15 +960,18 @@ class HealthDeskPet(CompanionPetBase):
         summary.columnconfigure(0, weight=1, uniform="posture-summary")
         summary.columnconfigure(1, weight=1, uniform="posture-summary")
         summary.columnconfigure(2, weight=1, uniform="posture-summary")
+        summary.columnconfigure(3, weight=1, uniform="posture-summary")
         self.posture_score_var = tk.StringVar(value="— 分")
         self.posture_stage_var = tk.StringVar(value="等待启动")
         self.posture_quality_var = tk.StringVar(value="关键点 —")
+        self.posture_distance_var = tk.StringVar(value="— cm")
 
         for column, (title, variable) in enumerate(
             (
                 ("当前评分", self.posture_score_var),
                 ("评估阶段", self.posture_stage_var),
                 ("识别质量", self.posture_quality_var),
+                ("离屏距离", self.posture_distance_var),
             )
         ):
             card = tk.Frame(
@@ -958,7 +986,7 @@ class HealthDeskPet(CompanionPetBase):
                 row=0,
                 column=column,
                 sticky="ew",
-                padx=(0, 5) if column == 0 else ((5, 5) if column == 1 else (5, 0)),
+                padx=(0, 4) if column == 0 else ((4, 0) if column == 3 else (4, 4)),
             )
             tk.Label(
                 card,
@@ -985,8 +1013,8 @@ class HealthDeskPet(CompanionPetBase):
         ttk.Label(
             body,
             text=(
-                "上半身评分：颈部倾斜 42%、头部前移 25%、头部倾斜 18%、"
-                "肩线倾斜 15%；无需髋部入镜。3 秒中位数窗口，低于 50 分提醒。"
+                "同一摄像头帧完成上半身评分与双眼虹膜测距；距离经过头部姿态、"
+                "双眼一致性和时间窗口门控。画面只在本机内存预览，不保存、不上传。"
             ),
             wraplength=660,
             foreground="#475569",
@@ -1001,6 +1029,7 @@ class HealthDeskPet(CompanionPetBase):
             self.posture_score_var = None
             self.posture_stage_var = None
             self.posture_quality_var = None
+            self.posture_distance_var = None
             self.posture_panel = None
             window.destroy()
 
@@ -1037,6 +1066,8 @@ class HealthDeskPet(CompanionPetBase):
                     else "等待角度"
                 )
                 text = f"坐姿 {snapshot.score if snapshot.score is not None else '--'} 分 · {angle_text}"
+                if snapshot.screen_distance is not None:
+                    text += f" · 离屏 {snapshot.screen_distance.distance_cm:.1f} cm"
             worker = self.posture_worker
             if worker is not None and worker.camera_description:
                 text = f"{text}\n图像源：{worker.camera_description}"
@@ -1062,6 +1093,16 @@ class HealthDeskPet(CompanionPetBase):
                 self.posture_stage_var.set(stage)
             if self.posture_quality_var is not None:
                 self.posture_quality_var.set(f"关键点 {snapshot.confidence * 100:.0f}%")
+            if self.posture_distance_var is not None:
+                if snapshot.screen_distance is not None:
+                    suffix = " · 过近" if snapshot.screen_distance.too_close else ""
+                    self.posture_distance_var.set(
+                        f"{snapshot.screen_distance.distance_cm:.1f} cm{suffix}"
+                    )
+                elif snapshot.screen_distance_calibrated:
+                    self.posture_distance_var.set("稳定中…")
+                else:
+                    self.posture_distance_var.set("待校准")
         worker = self.posture_worker
         if worker is None or self.posture_preview_label is None:
             return
@@ -1413,14 +1454,29 @@ class HealthDeskPet(CompanionPetBase):
         add_entry(base_tab, 0, "HealthDesk Agent 地址", "agent_api_url", "http://127.0.0.1:8000")
         add_entry(base_tab, 1, "活动提醒间隔（分钟）", "reminder_interval_minutes", 45)
         add_entry(base_tab, 2, "提醒确认宽限（秒）", "reminder_grace_seconds", 60)
+        add_entry(base_tab, 3, "桌宠自动隐身延迟（秒）", "auto_hide_delay_seconds", 5)
         mute_var = tk.BooleanVar(value=bool(self.config.get("mute_proactive", False)))
         reduced_var = tk.BooleanVar(value=bool(self.config.get("reduced_motion", False)))
+        auto_hide_var = tk.BooleanVar(value=bool(self.config.get("auto_hide_enabled", True)))
         ttk.Checkbutton(base_tab, text="静音主动健康提醒", variable=mute_var).grid(
-            row=3, column=0, columnspan=2, sticky="w", pady=(14, 5)
+            row=4, column=0, columnspan=2, sticky="w", pady=(14, 5)
         )
         ttk.Checkbutton(base_tab, text="减少桌宠动画", variable=reduced_var).grid(
-            row=4, column=0, columnspan=2, sticky="w", pady=5
+            row=5, column=0, columnspan=2, sticky="w", pady=5
         )
+        ttk.Checkbutton(
+            base_tab,
+            text="闲置后贴边隐身，鼠标移入唤醒",
+            variable=auto_hide_var,
+        ).grid(
+            row=6, column=0, columnspan=2, sticky="w", pady=5
+        )
+        ttk.Label(
+            base_tab,
+            text="隐身后仅保留屏幕边缘的细条热区；提醒出现时会自动唤醒小灵。",
+            foreground="#475569",
+            wraplength=500,
+        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         environment_defaults = {
             "environment_temperature_low_c": 22.0,
@@ -1458,25 +1514,39 @@ class HealthDeskPet(CompanionPetBase):
         ).grid(row=1, column=1, sticky="ew", padx=(16, 0), pady=8)
         add_entry(posture_tab, 2, "主动提醒评分阈值", "posture_reminder_score", 80)
         add_entry(posture_tab, 3, "连续低分时长（秒）", "posture_reminder_duration_sec", 60)
+        add_entry(
+            posture_tab,
+            4,
+            "校准时实际离屏距离（cm）",
+            "screen_distance_reference_cm",
+            60,
+        )
+        add_entry(
+            posture_tab,
+            5,
+            "离屏过近关注线（cm）",
+            "screen_distance_attention_cm",
+            50,
+        )
         ttk.Checkbutton(
             posture_tab,
             text="黑帧时自动尝试备用摄像头",
             variable=posture_fallback_var,
-        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(12, 4))
+        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(12, 4))
         ttk.Checkbutton(
             posture_tab,
             text="启动小灵时自动开启坐姿评估",
             variable=posture_auto_var,
-        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=4)
+        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=4)
         ttk.Label(
             posture_tab,
             text=(
-                "首次启动会记录个人正坐姿基线。程序只向 Agent 推送评分、角度和质量，"
-                "摄像头画面不落盘、不上传。"
+                "校准时请用尺子确认眼睛到屏幕平面的距离，并正对屏幕自然正坐。"
+                "程序只向 Agent 推送评分、距离、角度和质量；画面不落盘、不上传。"
             ),
             foreground="#475569",
             wraplength=500,
-        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(12, 0))
+        ).grid(row=8, column=0, columnspan=2, sticky="w", pady=(12, 0))
 
         provider_var = tk.StringVar(value=str(self.config.get("chat_provider", "healthdesk_agent")))
         ttk.Label(model_tab, text="对话服务").grid(row=0, column=0, sticky="w", pady=8)
@@ -1513,6 +1583,7 @@ class HealthDeskPet(CompanionPetBase):
                 "humidity_high_percent": "environment_humidity_high_percent",
                 "posture_reminder_score": "posture_reminder_score",
                 "posture_reminder_duration_sec": "posture_reminder_duration_sec",
+                "screen_distance_attention_cm": "screen_distance_attention_cm",
             }
             for api_key, config_key in mapping.items():
                 if api_key in value:
@@ -1538,6 +1609,11 @@ class HealthDeskPet(CompanionPetBase):
                     updated[key] = entries[key].get().strip()
                 updated["reminder_interval_minutes"] = max(1, int(entries["reminder_interval_minutes"].get()))
                 updated["reminder_grace_seconds"] = max(1, int(entries["reminder_grace_seconds"].get()))
+                updated["auto_hide_delay_seconds"] = float(
+                    entries["auto_hide_delay_seconds"].get()
+                )
+                if not 2 <= updated["auto_hide_delay_seconds"] <= 300:
+                    raise ValueError("桌宠自动隐身延迟必须在 2 到 300 秒之间")
                 updated["posture_camera_index"] = max(0, int(entries["posture_camera_index"].get()))
                 updated["posture_camera_backend"] = posture_backend_var.get()
                 updated["posture_camera_auto_fallback"] = posture_fallback_var.get()
@@ -1545,10 +1621,20 @@ class HealthDeskPet(CompanionPetBase):
                 updated["posture_reminder_duration_sec"] = int(
                     entries["posture_reminder_duration_sec"].get()
                 )
+                updated["screen_distance_reference_cm"] = float(
+                    entries["screen_distance_reference_cm"].get()
+                )
+                updated["screen_distance_attention_cm"] = float(
+                    entries["screen_distance_attention_cm"].get()
+                )
                 if not 0 <= updated["posture_reminder_score"] <= 100:
                     raise ValueError("坐姿提醒分数必须在 0 到 100 之间")
                 if not 5 <= updated["posture_reminder_duration_sec"] <= 3600:
                     raise ValueError("连续低分时长必须在 5 到 3600 秒之间")
+                if not 30 <= updated["screen_distance_reference_cm"] <= 120:
+                    raise ValueError("校准离屏距离必须在 30 到 120 cm 之间")
+                if not 25 <= updated["screen_distance_attention_cm"] <= 100:
+                    raise ValueError("离屏过近关注线必须在 25 到 100 cm 之间")
                 for key in environment_defaults:
                     updated[key] = float(entries[key].get())
                 if updated["environment_temperature_high_c"] <= updated["environment_temperature_low_c"]:
@@ -1567,6 +1653,7 @@ class HealthDeskPet(CompanionPetBase):
             updated["chat_provider"] = provider_var.get()
             updated["mute_proactive"] = mute_var.get()
             updated["reduced_motion"] = reduced_var.get()
+            updated["auto_hide_enabled"] = auto_hide_var.get()
             updated["posture_enabled"] = posture_auto_var.get()
             posture_was_running = bool(self.posture_worker and self.posture_worker.running)
             save_config(updated)
@@ -1577,6 +1664,7 @@ class HealthDeskPet(CompanionPetBase):
             self.agent_muted = bool(mute_var.get())
             self.agent_muted_var.set(mute_var.get())
             self.posture_enabled_var.set(posture_auto_var.get())
+            self.apply_auto_hide_preferences()
             if posture_was_running:
                 self._stop_posture(persist=False)
                 self._start_posture()
@@ -1590,6 +1678,7 @@ class HealthDeskPet(CompanionPetBase):
                 "humidity_high_percent": updated["environment_humidity_high_percent"],
                 "posture_reminder_score": updated["posture_reminder_score"],
                 "posture_reminder_duration_sec": updated["posture_reminder_duration_sec"],
+                "screen_distance_attention_cm": updated["screen_distance_attention_cm"],
             }
 
             def threshold_saved(_value: Any, error: Exception | None) -> None:

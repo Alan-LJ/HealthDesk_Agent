@@ -5,6 +5,7 @@ from healthdesk_agent.desktop_pet import (
     knowledge_response_mode_label,
     normalize_knowledge_response_mode,
 )
+from healthdesk_agent.companion import calculate_pet_dock_geometry
 
 
 def test_pet_action_maps_health_state_to_xiao_ling_animation():
@@ -20,6 +21,30 @@ def test_bubble_placement_remains_visible():
     assert side in {"left", "above"}
     assert 12 <= x <= 1920 - 260 - 12
     assert 12 <= y <= 1080 - 100 - 12
+
+
+def test_pet_auto_hide_docks_to_nearest_monitor_edge():
+    right = calculate_pet_dock_geometry(
+        1700, 780, 192, 208, 0, 0, 1920, 1040, reveal_pixels=12
+    )
+    assert right.edge == "right"
+    assert (right.visible_x, right.hidden_x) == (1728, 1908)
+    assert right.visible_y == 780
+
+    left = calculate_pet_dock_geometry(
+        -1910, 120, 192, 208, -1920, 0, 0, 1040, reveal_pixels=12
+    )
+    assert left.edge == "left"
+    assert (left.visible_x, left.hidden_x) == (-1920, -2100)
+    assert left.visible_y == 120
+
+
+def test_pet_auto_hide_clamps_to_monitor_work_area():
+    dock = calculate_pet_dock_geometry(
+        1800, 990, 192, 208, 0, 0, 1920, 1040, reveal_pixels=4
+    )
+    assert dock.hidden_x == 1912  # reveal width is kept usable at a minimum of 8 px
+    assert dock.visible_y == 832
 
 
 def test_knowledge_response_mode_maps_ui_labels_and_safe_default():
@@ -47,13 +72,19 @@ def test_health_dashboard_shows_current_heart_rate_without_llm():
             },
             "environment": None,
             "posture": {
-                "payload": {"posture_state": "good", "score": 92},
+                "payload": {
+                    "posture_state": "good",
+                    "score": 92,
+                    "screen_distance_cm": 48.2,
+                    "screen_distance_too_close": True,
+                },
             },
         }
     )
     assert view["heart_rate"] == "67"
     assert view["averages"] == "68.7 / 67.5"
     assert view["posture"] == "92"
+    assert "离屏 48.2 cm（过近）" in view["posture_detail"]
     assert view["updated_at"] == "北京时间 12:57:53"
 
 

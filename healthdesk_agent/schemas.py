@@ -78,6 +78,20 @@ class PosturePayload(StrictModel):
     signal_quality: QualityLevel = "unknown"
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     quality_hint: str = Field(default="", max_length=240)
+    screen_distance_cm: float | None = Field(default=None, ge=10, le=300)
+    screen_distance_raw_cm: float | None = Field(default=None, ge=10, le=300)
+    screen_distance_calibrated: bool = False
+    screen_distance_quality: QualityLevel = "unknown"
+    screen_distance_confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    screen_distance_sample_count: int = Field(default=0, ge=0, le=1000)
+    screen_distance_attention_cm: float = Field(default=50.0, ge=25, le=100)
+    screen_distance_too_close: bool | None = None
+    iris_diameter_px: float | None = Field(default=None, ge=0, le=1000)
+    binocular_difference_ratio: float | None = Field(default=None, ge=0, le=10)
+    head_yaw_deg: float | None = Field(default=None, ge=-180, le=180)
+    head_pitch_deg: float | None = Field(default=None, ge=-180, le=180)
+    head_roll_deg: float | None = Field(default=None, ge=-180, le=180)
+    screen_distance_hint: str = Field(default="", max_length=240)
     last_update_time: str | None = None
     frame_retained: bool = False
     diagnostic_allowed: bool = False
@@ -138,6 +152,7 @@ class AgentThresholds(StrictModel):
     posture_reminder_score: int = Field(default=80, ge=0, le=100)
     posture_reminder_duration_sec: int = Field(default=60, ge=5, le=3600)
     posture_reminder_max_gap_sec: int = Field(default=10, ge=2, le=120)
+    screen_distance_attention_cm: float = Field(default=50.0, ge=25, le=100)
     ppg_stale_after_sec: int = Field(default=20, ge=5, le=3600)
     environment_stale_after_sec: int = Field(default=300, ge=30, le=86400)
     posture_stale_after_sec: int = Field(default=12, ge=3, le=3600)

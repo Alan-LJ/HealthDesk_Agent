@@ -73,6 +73,7 @@ class HealthDeskRuntime:
         "humidity_high": "办公环境相对湿度偏高建议",
         "posture_bad": "办公坐姿调整和短时活动建议",
         "posture_attention": "办公坐姿调整建议",
+        "screen_distance_too_close": "办公用眼距离和屏幕工效学调整建议",
     }
     _RISK_KNOWLEDGE_DOMAINS = {
         "ppg_high": "cardiovascular",
@@ -86,6 +87,7 @@ class HealthDeskRuntime:
         "humidity_high": "environment",
         "posture_bad": "office_health",
         "posture_attention": "office_health",
+        "screen_distance_too_close": "office_health",
     }
 
     def __init__(
@@ -136,7 +138,20 @@ class HealthDeskRuntime:
             for word in ("环境", "温度", "湿度", "environment", "temperature", "humidity")
         ):
             selected.append("get_environment_state")
-        if any(word in lowered for word in ("坐姿", "体态", "姿势", "posture", "slouch")):
+        if any(
+            word in lowered
+            for word in (
+                "坐姿",
+                "体态",
+                "姿势",
+                "离屏",
+                "视距",
+                "屏幕距离",
+                "posture",
+                "slouch",
+                "screen distance",
+            )
+        ):
             selected.append("get_posture_state")
         selected.append("analyze_current_health")
         if (
@@ -171,7 +186,17 @@ class HealthDeskRuntime:
         token_domains = {
             "cardiovascular": ("心率", "hrv", "rmssd", "rr", "heart rate"),
             "environment": ("温度", "湿度", "环境", "temperature", "humidity"),
-            "office_health": ("坐姿", "久坐", "活动", "posture", "sedentary"),
+            "office_health": (
+                "坐姿",
+                "久坐",
+                "活动",
+                "离屏",
+                "视距",
+                "屏幕距离",
+                "posture",
+                "sedentary",
+                "screen distance",
+            ),
             "wellbeing": ("情绪", "心理", "压力", "mental", "stress"),
             "device_protocols": ("polar", "verity", "ble", "gatt", "ppi"),
         }

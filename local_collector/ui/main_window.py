@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -51,7 +52,7 @@ from ..transports.ble_transport import BLETransport, HEART_RATE_MEASUREMENT_UUID
 from ..transports.bluetooth_file_watcher import BluetoothFileWatcherTransport
 from ..transports.bluetooth_serial_transport import BluetoothSerialTransport
 from ..transports.http_upload_transport import HttpUploadTransport
-from .widgets import EventBridge, FunctionWorker, StatCard
+from .widgets import EventBridge, FunctionWorker, PpgWaveformWidget, StatCard
 
 
 APP_STYLE = """
@@ -94,6 +95,10 @@ QFrame#metricMeta { background: #f8fcff; border: 1px solid #d7e7ef; border-radiu
 QLabel#statusPill { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; border-radius: 10px; padding: 6px 11px; }
 QLabel#warning { background: #fffbeb; color: #92400e; border: 1px solid #fcd34d; border-radius: 8px; padding: 10px; }
 QTextEdit#dataLog { font-family: "Cascadia Mono", "Consolas"; font-size: 11px; }
+QTabWidget::pane { background: white; border: 1px solid #bae6fd; border-radius: 8px; top: -1px; }
+QTabBar::tab { background: #e8f2f8; color: #475569; border: 1px solid #bae6fd; padding: 7px 14px; min-width: 72px; }
+QTabBar::tab:selected { background: white; color: #0369a1; font-weight: 600; border-bottom-color: white; }
+QTabBar::tab:focus { border: 2px solid #0284c7; }
 QScrollArea#metricScroll { background: transparent; border: 0; }
 QScrollArea#metricScroll > QWidget > QWidget { background: transparent; }
 QSplitter::handle { background: #d7e7ef; }
@@ -488,17 +493,48 @@ class MainWindow(QMainWindow):
 
         packet_group = QGroupBox("实时数据")
         packet_layout = QVBoxLayout(packet_group)
+        self.realtime_tabs = QTabWidget()
+        self.realtime_tabs.setAccessibleName("实时数据视图")
+
+        waveform_page = QWidget()
+        waveform_layout = QVBoxLayout(waveform_page)
+        waveform_layout.setContentsMargins(8, 8, 8, 8)
+        waveform_layout.setSpacing(6)
+        waveform_toolbar = QHBoxLayout()
+        waveform_hint = QLabel("Polar Verity Sense 原始 PPG · CH1/CH2/CH3")
+        waveform_hint.setObjectName("sectionLabel")
+        self.waveform_pause_button = QPushButton("暂停波形")
+        self.waveform_pause_button.setCheckable(True)
+        self.waveform_pause_button.setToolTip("暂停或继续波形预览；不会停止 BLE 采集与 SQLite 保存")
+        self.waveform_pause_button.toggled.connect(self._toggle_ppg_waveform)
+        self.waveform_clear_button = QPushButton("清空")
+        self.waveform_clear_button.setToolTip("清空当前预览窗口；后续 PPG 数据会继续显示")
+        self.waveform_clear_button.clicked.connect(self._clear_ppg_waveform)
+        waveform_toolbar.addWidget(waveform_hint)
+        waveform_toolbar.addStretch()
+        waveform_toolbar.addWidget(self.waveform_pause_button)
+        waveform_toolbar.addWidget(self.waveform_clear_button)
+        waveform_layout.addLayout(waveform_toolbar)
+        self.ppg_waveform = PpgWaveformWidget(window_seconds=8)
+        waveform_layout.addWidget(self.ppg_waveform, 1)
+        self.realtime_tabs.addTab(waveform_page, "PPG 波形")
+
+        log_page = QWidget()
+        log_layout = QVBoxLayout(log_page)
+        log_layout.setContentsMargins(8, 8, 8, 8)
         self.ble_packet_log = QTextEdit()
         self.ble_packet_log.setObjectName("dataLog")
         self.ble_packet_log.setReadOnly(True)
         self.ble_packet_log.setMinimumHeight(100)
         self.ble_packet_log.setPlaceholderText("BLE 二进制包显示为结构化摘要和十六进制预览，不按 UTF-8 文本解码。")
         self.ble_packet_log.document().setMaximumBlockCount(500)
-        packet_layout.addWidget(self.ble_packet_log)
+        log_layout.addWidget(self.ble_packet_log)
+        self.realtime_tabs.addTab(log_page, "解析日志")
+        packet_layout.addWidget(self.realtime_tabs)
         right.addWidget(packet_group)
         right.setStretchFactor(0, 4)
-        right.setStretchFactor(1, 1)
-        right.setSizes([640, 170])
+        right.setStretchFactor(1, 2)
+        right.setSizes([590, 250])
 
         content.addWidget(left_panel)
         content.addWidget(right)
@@ -827,6 +863,7 @@ class MainWindow(QMainWindow):
         self.last_update_label.setText(f"最后更新：{format_beijing_time(trend.last_update_time)}")
 
     def _show_ppg_frame(self, frame: PolarVerityPpgFrame) -> None:
+        self.ppg_waveform.append_samples(frame.channels, frame.sample_rate_hz)
         self.ppg_frame_card.set_value(
             len(frame.channels),
             f"样本/帧 · {'压缩' if frame.compressed else '未压缩'}",
@@ -835,15 +872,26 @@ class MainWindow(QMainWindow):
 
     def _show_polar_stream_status(self, status: dict[str, Any]) -> None:
         if status.get("status") == "streaming":
-            stream = str(status.get("stream_type", "")).upper()
+            stream_type = str(status.get("stream_type", "")).lower()
+            stream = stream_type.upper()
             rate = status.get("selected_sample_rate_hz")
             mode = "SDK Mode" if status.get("sdk_mode") else "普通模式"
             rate_text = f" · {rate} Hz" if rate else ""
             self.polar_stream_status.setText(f"PMD：{stream} 采集中 · {mode}{rate_text}")
+            if stream_type != "ppg":
+                self.ppg_waveform.clear("PPI 模式不包含原始 PPG 波形")
         else:
             self.polar_stream_status.setText("PMD：已停止")
             self.raw_ppg_card.set_value("未启用", "Verity Sense PMD")
+            self.ppg_waveform.clear("PPG 数据流已停止")
         self._log(f"Polar PMD 状态：{json.dumps(status, ensure_ascii=False)}")
+
+    def _toggle_ppg_waveform(self, paused: bool) -> None:
+        self.ppg_waveform.set_paused(paused)
+        self.waveform_pause_button.setText("继续波形" if paused else "暂停波形")
+
+    def _clear_ppg_waveform(self) -> None:
+        self.ppg_waveform.clear("等待下一帧原始 PPG 数据…")
 
     def _show_environment(self, reading: EnvironmentReading) -> None:
         temperature = "—" if reading.temperature_c is None else f"{reading.temperature_c:.1f}"

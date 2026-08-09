@@ -137,6 +137,7 @@ class AgentRepository:
             "temperature_c": ("environment", "temperature_c"),
             "humidity_percent": ("environment", "humidity_percent"),
             "posture_score": ("posture", "score"),
+            "screen_distance_cm": ("posture", "screen_distance_cm"),
         }
         if metric not in metric_map:
             raise ValueError(f"Unsupported metric: {metric}")

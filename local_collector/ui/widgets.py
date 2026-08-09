@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import traceback
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Sequence
 from typing import Any
 
-from PySide6.QtCore import QObject, QRunnable, Signal, Slot
-from PySide6.QtWidgets import QFrame, QLabel, QSizePolicy, QVBoxLayout
+from PySide6.QtCore import QObject, QPointF, QRunnable, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
+from PySide6.QtWidgets import QFrame, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
 
 class WorkerSignals(QObject):
@@ -81,6 +83,154 @@ class StatCard(QFrame):
         if suffix is not None:
             self.suffix_label.setText(suffix)
             self.suffix_label.setToolTip(suffix)
+
+
+class PpgWaveformWidget(QWidget):
+    """Low-overhead rolling preview for Polar's three raw PPG channels.
+
+    Each channel is centered and scaled inside its own lane. The view is meant
+    for signal-shape and connection inspection; it deliberately does not imply
+    that amplitudes are calibrated or comparable between channels.
+    """
+
+    _COLORS = (QColor("#0369a1"), QColor("#b45309"), QColor("#7c3aed"))
+    _LINE_STYLES = (Qt.PenStyle.SolidLine, Qt.PenStyle.DashLine, Qt.PenStyle.DotLine)
+
+    def __init__(self, parent=None, *, window_seconds: int = 8) -> None:
+        super().__init__(parent)
+        self.window_seconds = max(2, int(window_seconds))
+        self._sample_rate_hz = 55
+        self._channels: list[deque[int]] = []
+        self._reset_buffers()
+        self._paused = False
+        self._dirty = True
+        self._empty_message = "启动“原始 PPG”数据流后显示波形；标准心率服务仅提供 BPM。"
+        self.setMinimumHeight(190)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setAccessibleName("PPG 三通道实时波形")
+        self.setAccessibleDescription("显示最近八秒 Polar Verity Sense 原始 PPG；三个通道分别归一化")
+
+        # BLE callbacks may arrive more frequently than the display needs. The
+        # storage path remains independent; cap only preview repaints to 20 FPS
+        # so UI work cannot starve the event loop or delay notifications.
+        self._paint_timer = QTimer(self)
+        self._paint_timer.setInterval(50)
+        self._paint_timer.timeout.connect(self._repaint_if_needed)
+        self._paint_timer.start()
+
+    @property
+    def sample_rate_hz(self) -> int:
+        return self._sample_rate_hz
+
+    @property
+    def sample_count(self) -> int:
+        return len(self._channels[0]) if self._channels else 0
+
+    @property
+    def current_values(self) -> tuple[int, ...]:
+        return tuple(values[-1] for values in self._channels if values)
+
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    def _reset_buffers(self) -> None:
+        limit = max(2, self._sample_rate_hz * self.window_seconds)
+        self._channels = [deque(maxlen=limit) for _ in range(3)]
+
+    def append_samples(self, samples: Sequence[Sequence[int]], sample_rate_hz: int) -> None:
+        """Append sample-major rows such as ``[[ch1, ch2, ch3], ...]``."""
+
+        if self._paused or not samples:
+            return
+        normalized_rate = max(1, int(sample_rate_hz))
+        if normalized_rate != self._sample_rate_hz:
+            self._sample_rate_hz = normalized_rate
+            self._reset_buffers()
+        appended = False
+        for sample in samples:
+            if len(sample) < 3:
+                continue
+            for channel_index in range(3):
+                self._channels[channel_index].append(int(sample[channel_index]))
+            appended = True
+        if appended:
+            self._empty_message = ""
+            self._dirty = True
+
+    def clear(self, message: str = "等待下一帧原始 PPG 数据…") -> None:
+        self._reset_buffers()
+        self._empty_message = message
+        self._dirty = True
+        self.update()
+
+    def set_paused(self, paused: bool) -> None:
+        self._paused = bool(paused)
+        self._dirty = True
+        self.update()
+
+    @Slot()
+    def _repaint_if_needed(self) -> None:
+        if self._dirty:
+            self._dirty = False
+            self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802 - Qt virtual method
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.fillRect(self.rect(), QColor("#f8fcff"))
+
+        width = self.width()
+        height = self.height()
+        left, top, right, bottom = 58, 28, 14, 22
+        plot_width = max(1, width - left - right)
+        plot_height = max(1, height - top - bottom)
+
+        painter.setPen(QPen(QColor("#d7e7ef"), 1))
+        for second in range(self.window_seconds + 1):
+            x = left + plot_width * second / self.window_seconds
+            painter.drawLine(int(x), top, int(x), top + plot_height)
+        for lane in range(4):
+            y = top + plot_height * lane / 3
+            painter.drawLine(left, int(y), left + plot_width, int(y))
+
+        painter.setPen(QColor("#64748b"))
+        painter.drawText(left, height - 5, f"-{self.window_seconds} s")
+        painter.drawText(left + plot_width - 20, height - 5, "0 s")
+        status = "已暂停" if self._paused else f"{self._sample_rate_hz} Hz · {self.window_seconds} 秒窗口"
+        painter.drawText(left, 18, status)
+        painter.drawText(width - 235, 18, "各通道独立归一化 · 仅作波形预览")
+
+        if not self.sample_count:
+            painter.setPen(QColor("#64748b"))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._empty_message)
+            return
+
+        for channel_index, channel_buffer in enumerate(self._channels):
+            values = list(channel_buffer)
+            if not values:
+                continue
+            low, high = min(values), max(values)
+            span = max(1, high - low)
+            lane_top = top + plot_height * channel_index / 3
+            lane_height = plot_height / 3
+            usable_height = max(1.0, lane_height - 18)
+            count = len(values)
+            points = QPolygonF()
+            for sample_index, value in enumerate(values):
+                x = left + (sample_index / max(1, count - 1)) * plot_width
+                normalized = (value - low) / span
+                y = lane_top + 9 + (1.0 - normalized) * usable_height
+                points.append(QPointF(x, y))
+
+            pen = QPen(self._COLORS[channel_index], 1.6, self._LINE_STYLES[channel_index])
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.drawPolyline(points)
+            painter.setPen(self._COLORS[channel_index])
+            painter.drawText(7, int(lane_top + 18), f"CH{channel_index + 1}")
+            painter.setPen(QColor("#64748b"))
+            painter.drawText(7, int(lane_top + 34), str(values[-1]))
 
 
 class EventBridge(QObject):

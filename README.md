@@ -8,7 +8,7 @@
     <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white" />
     <img alt="Windows 11" src="https://img.shields.io/badge/Platform-Windows%2011-0078D4?logo=windows11&logoColor=white" />
     <img alt="HealthDesk Agent MVP 0.5.0" src="https://img.shields.io/badge/Status-MVP%200.5.0-0C4A6E" />
-    <img alt="93 tests passed" src="https://img.shields.io/badge/Tests-93%20passed-059669" />
+    <img alt="103 tests passed" src="https://img.shields.io/badge/Tests-103%20passed-059669" />
     <img alt="Local first" src="https://img.shields.io/badge/Privacy-Local--first-7C3AED" />
   </p>
 </div>
@@ -22,7 +22,7 @@
 当前 MVP 聚焦三个问题：
 
 1. 如何稳定接收并解析真实 Polar Verity Sense 的 BLE 心率、PPI 和原始 PPG 数据；
-2. 如何在不上传摄像头画面的前提下，用普通笔记本摄像头完成实时坐姿评分；
+2. 如何在不上传摄像头画面的前提下，用普通笔记本摄像头完成实时坐姿评分与离屏距离估计；
 3. 如何让 Agent 基于结构化事实和可追溯知识给出简洁、安全、具有陪伴感的反馈。
 
 项目刻意采用一个可审计的 LangGraph 工作流，而不是堆叠多个 Agent。实时状态、工具调用、知识证据、Guardrail 和桌宠动作均可回溯，形成一套可运行、可扩展的 Agent、RAG 与本地多模态应用原型。
@@ -53,7 +53,7 @@
     <td width="68%" align="center">
       <img src="./docs/assets/demo/posture-assessment.png" alt="MediaPipe 本地坐姿评估面板" />
       <br />
-      <sub>MediaPipe Pose Landmarker、本地个人基线、关键点质量与 0–100 分坐姿评分</sub>
+      <sub>MediaPipe Pose + Face Landmarker、个人基线、坐姿评分与双眼虹膜离屏测距</sub>
     </td>
     <td width="32%" align="center">
       <img src="./docs/assets/demo/xiaoling-health-menu.png" alt="小灵 HealthDesk 健康菜单" />
@@ -62,6 +62,43 @@
     </td>
   </tr>
 </table>
+
+#### 四种典型工位场景实测
+
+以下截图来自同一笔记本摄像头和个人校准基线。系统同时输出坐姿评分与办公离屏距离，用于区分“姿态异常”和“距离过近”两类不同风险。
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/assets/demo/posture-normal-office.png" alt="规范办公坐姿实测：坐姿 95 分，离屏 60.7 cm" />
+      <br />
+      <strong>规范办公坐姿</strong><br />
+      <sub>坐姿 95 分 · 离屏 60.7 cm · 坐姿良好</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/assets/demo/posture-too-close-slanted.png" alt="离屏过近且斜坐实测：坐姿 26 分，离屏 36.8 cm" />
+      <br />
+      <strong>离屏过近且斜坐</strong><br />
+      <sub>坐姿 26 分 · 离屏 36.8 cm · 双重风险</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/assets/demo/posture-too-close.png" alt="离屏过近实测：坐姿 88 分，离屏 40.5 cm" />
+      <br />
+      <strong>离屏过近</strong><br />
+      <sub>坐姿 88 分 · 离屏 40.5 cm · 距离过近</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/assets/demo/posture-slanted.png" alt="斜坐实测：坐姿 26 分，离屏 60.7 cm" />
+      <br />
+      <strong>斜坐</strong><br />
+      <sub>坐姿 26 分 · 离屏 60.7 cm · 姿态异常</sub>
+    </td>
+  </tr>
+</table>
+
+> 场景实测用于验证分类逻辑与交互效果；厘米值是固定摄像头和个人校准条件下的办公工效学近似值，不是医疗测量结果。
 
 ### Agent 对话与可观测 RAG
 
@@ -107,9 +144,9 @@
 |---|---|---|
 | Polar Verity Sense | 已完成并实机验证 | Windows BLE 扫描与 GATT 连接；标准 Heart Rate Service；Polar PMD PPG/PPI 控制、订阅与解析 |
 | Local Data Collector | 已完成 | PySide6 桌面端；设备历史、GATT 浏览、实时指标、SQLite、Agent 周期推送 |
-| 本地坐姿评估 | 已完成并实机验证 | MediaPipe Pose Landmarker；上半身评分；个人基线；3 秒中位数窗口；关键点质量与摄像头自动恢复 |
+| 本地坐姿评估 | 四种办公场景已实机验证；绝对误差待量化 | MediaPipe Pose + Face Landmarker；上半身评分；双眼虹膜离屏测距；个人基线；质量门控与摄像头自动恢复 |
 | 健康状态 Agent | 已完成 | FastAPI + Pydantic + LangGraph；语义 Tool 路由；确定性健康规则；Guardrail；Trace 持久化 |
-| 桌宠“小灵” | 已完成 | Windows 透明桌宠、状态动画、拖拽、菜单、聊天、主动气泡、健康面板与设置 |
+| 桌宠“小灵” | 已完成 | Windows 透明桌宠、状态动画、拖拽、菜单、聊天、主动气泡、健康面板；支持闲置贴边隐身与鼠标移入唤醒 |
 | 坐姿主动提醒 | 已完成 | 有效评分连续 60 秒低于 80 分时触发；断流/丢点重置；恢复后重新布防；阈值可配置 |
 | 本地健康 RAG | 已完成 | PDF/HTML/Markdown 预处理、OCR、父子切块、FTS5 + 多语向量混合召回、来源与页码追踪 |
 | 环境温湿度 | 软件链路已完成，硬件待接入 | 支持标准 BLE ESS `0x181A`、温湿度阈值、模拟数据和 Agent Tool；等待真实模块联调 |
@@ -126,14 +163,14 @@ flowchart TB
         Env[BLE 温湿度<br/>ESS 0x181A · 待实机接入]
         Camera[笔记本摄像头]
         Collector[Local Data Collector<br/>Bleak + PySide6]
-        Posture[本地坐姿评估<br/>MediaPipe + OpenCV]
+        Posture[本地坐姿与离屏距离<br/>Pose + Face Landmarker]
         Polar --> Collector
         Env -.标准 BLE.-> Collector
         Camera --> Posture
     end
 
     Collector -->|心率、RR、质量、环境特征| API[FastAPI Feature Ingestion]
-    Posture -->|评分、角度、置信度<br/>不上传画面| API
+    Posture -->|评分、离屏距离、头部姿态、置信度<br/>不上传画面| API
     API --> State[(SQLite<br/>最新状态、历史、Trace)]
 
     subgraph Agent[HealthDesk Agent]
@@ -180,15 +217,19 @@ Collector 基于 Bleak 接入 Polar Verity Sense：
 
 原始 PPG 波形不会直接交给通用 LLM。Collector 先完成协议解析和确定性聚合，Agent 只读取适合决策的派生特征。
 
-### 2. 无需髋部入镜的坐姿评分
+### 2. 无需髋部入镜的坐姿评分与离屏测距
 
 坐姿模块保留 [PositionDetect](https://github.com/Alan-LJ/PositionDetect) 的个人正坐基线、时间窗口和迟滞思路，并适配普通笔记本摄像头的上半身场景：
 
 - 使用眼睛、鼻子、耳部和双肩关键点，不要求髋部进入画面；
 - 综合颈部倾斜、头部前移、头部倾斜和肩线倾斜得到 0–100 分；
 - 3 秒窗口取中位数，降低单帧抖动；
+- 同一摄像头帧同时送入 Face Landmarker，以双眼虹膜直径结合一次个人距离校准估算办公离屏距离；
+- 距离结果经过双眼测量一致性、头部 yaw/pitch/roll、异常跳变和 1.6 秒时间窗口门控；低质量帧不进入 Agent；
 - 校准、人体存在、关键点质量和采样连续性共同决定评分是否有效；
 - 摄像头只在本机推理，画面不写入数据库、不发送给 Agent 或 LLM。
+
+离屏距离是固定笔记本摄像头和单次个人校准下的办公工效学近似值，不作为眼科或医疗测量结果。更换摄像头、分辨率或典型使用位置后应重新校准。
 
 ### 3. 确定性规则与 LLM 分工
 
@@ -318,8 +359,9 @@ $env:HDA_LLM_MODEL = "deepseek-chat"
 
 1. 右键小灵，选择 `HealthDesk 健康 → 启用本地坐姿评估`；
 2. 打开坐姿评估面板，让头部和双肩完整进入画面；
-3. 自然正坐完成个人基线校准；
-4. 查看实时分数、角度和关键点质量；连续低分达到配置时间后，小灵主动提醒。
+3. 在 `设置 → 坐姿评估` 填写校准时实际的眼睛到屏幕平面距离，默认 60 cm；
+4. 用尺子确认该距离，正对屏幕自然正坐并执行“重新校准”；
+5. 查看实时分数、离屏距离、角度和质量；连续低分达到配置时间后，小灵主动提醒。
 
 ### 温湿度演示
 
@@ -334,6 +376,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\demo_environment.ps1 -Tempera
 - 右键小灵选择“立即分析健康状态”或“检查传感器状态”；
 - 双击小灵打开聊天，使用“健康快照 / 传感器 / 坐姿”快捷入口；
 - 健康知识问答时切换“原始切块”和“LLM 提炼”，对比召回结果与最终话术。
+
+### 桌宠低打扰模式
+
+- 小灵默认闲置 5 秒后滑入最近的屏幕左右边缘，仅保留细条唤醒热区；
+- 鼠标移入热区会展开桌宠，右键菜单也可选择“暂时隐身”；
+- 健康提醒出现时会自动唤醒，气泡结束后再次进入低打扰状态；
+- 可在 `设置 → 基础` 中关闭自动隐身，或将延迟调整为 2–300 秒；“减少桌宠动画”开启时改为无过渡切换。
 
 完整的功能演示顺序与架构说明见 [项目演示指南](./docs/MVP_DEMO_GUIDE.md)。
 
@@ -373,11 +422,11 @@ HealthDesk_Agent/
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-当前本地回归结果：`93 passed`。覆盖 Polar/BLE 解析、SQLite、数据契约、坐姿评分与摄像头恢复、连续低分状态机、RAG Top-5、LLM 回退、LangGraph Trace、Guardrail、SSE 和桌宠状态映射。
+当前本地回归结果：`103 passed`。覆盖 Polar/BLE 解析、SQLite、数据契约、坐姿评分、双眼虹膜几何、头部姿态门控、距离时间窗口、摄像头恢复、连续低分状态机、RAG Top-5、LLM 回退、LangGraph Trace、Guardrail、SSE、桌宠状态映射与贴边隐身几何。
 
 ## 隐私与安全边界
 
-- 摄像头帧只用于本地姿态推理，不写入 SQLite，不上传到 Agent 或 LLM；
+- 摄像头帧只用于本地姿态与虹膜几何推理，不写入 SQLite，不上传到 Agent 或 LLM；Agent 只接收评分、距离、姿态和质量等结构化特征；
 - 原始 PPG 只在 Collector 本地解析和展示，不直接发送给 LLM；
 - DeepSeek 只接收经过校验的结构化摘要和 Top-5 知识证据；
 - 单次心率、RMSSD、坐姿或温湿度读数不会被解释为疾病、压力或情绪结论；
@@ -388,6 +437,7 @@ HealthDesk_Agent/
 - 接入并实机验证标准 BLE ESS 温湿度模块；
 - 基于统一特征契约扩展其他 BLE 生理与环境传感器；
 - 建立坐姿提醒准确率、打断频率和用户接受率评测；
+- 建立不同光照、眼镜、头部角度和距离区间下的离屏测距误差评测；
 - 扩充中文办公工效学、心率健康教育与环境标准语料及检索回归集；
 - 增加可安装的 Windows 打包与一键启动体验；
 - 在有可靠标签和评测数据后，再研究疲劳或情绪状态特征，不使用未经验证的模型结论。

@@ -36,7 +36,7 @@ class HealthDeskTools:
         self._registry = {
             "get_health_snapshot": ToolDefinition(
                 "get_health_snapshot",
-                "获取最新的 Polar 派生生命体征、环境温湿度和本地坐姿评分。",
+                "获取最新的 Polar 派生生命体征、环境温湿度、本地坐姿评分和离屏距离。",
                 self.get_health_snapshot,
             ),
             "get_ppg_state": ToolDefinition(
@@ -51,7 +51,7 @@ class HealthDeskTools:
             ),
             "get_posture_state": ToolDefinition(
                 "get_posture_state",
-                "获取本地摄像头产生的坐姿评分、角度和校准状态；不返回图像。",
+                "获取本地摄像头产生的坐姿评分、离屏距离、头部姿态和校准状态；不返回图像。",
                 self.get_posture_state,
             ),
             "get_sensor_health": ToolDefinition(
@@ -61,7 +61,7 @@ class HealthDeskTools:
             ),
             "query_metric_history": ToolDefinition(
                 "query_metric_history",
-                "查询心率、RMSSD、温度、湿度或坐姿评分的短期结构化历史。",
+                "查询心率、RMSSD、温度、湿度、坐姿评分或离屏距离的短期结构化历史。",
                 self.query_metric_history,
             ),
             "analyze_current_health": ToolDefinition(
@@ -215,6 +215,7 @@ class HealthDeskTools:
                 "recovery_score": thresholds.posture_recovery_score,
                 "reminder_score": thresholds.posture_reminder_score,
                 "reminder_duration_sec": thresholds.posture_reminder_duration_sec,
+                "screen_distance_attention_cm": thresholds.screen_distance_attention_cm,
             },
             "privacy": {
                 "frame_retained": False,
@@ -319,7 +320,18 @@ class HealthDeskTools:
             for word in ("温度", "湿度", "环境", "temperature", "humidity", "environment")
         )
         wants_posture = any(
-            word in lowered for word in ("坐姿", "体态", "姿势", "posture", "slouch")
+            word in lowered
+            for word in (
+                "坐姿",
+                "体态",
+                "姿势",
+                "离屏",
+                "视距",
+                "屏幕距离",
+                "posture",
+                "slouch",
+                "screen distance",
+            )
         )
         count = sum((wants_ppg, wants_environment, wants_posture))
         if count != 1:
@@ -522,9 +534,53 @@ class HealthDeskTools:
                     recommendations.append("先暂停片刻、活动一下，再重新坐到舒适姿势。")
                     priority, emotion, animation = max(priority, 2), "encouraging", "stretch"
                 elif score is not None:
-                    summary_parts.append(f"坐姿评分 {score} 分，当前状态良好")
+                    summary_parts.append(f"坐姿评分 {score} 分，当前评分状态良好")
                 else:
                     summary_parts.append("坐姿评估在线，等待下一评估窗口")
+
+                distance = payload.get("screen_distance_cm")
+                distance_quality = payload.get("screen_distance_quality")
+                distance_confidence = float(
+                    payload.get("screen_distance_confidence") or 0.0
+                )
+                distance_usable = (
+                    isinstance(distance, (int, float))
+                    and payload.get("screen_distance_calibrated")
+                    and distance_quality in {"medium", "high"}
+                    and distance_confidence >= 0.45
+                )
+                if distance_usable:
+                    distance_threshold = thresholds.screen_distance_attention_cm
+                    if float(distance) < distance_threshold:
+                        risk_tags.append("screen_distance_too_close")
+                        summary_parts.append(
+                            f"办公离屏距离约 {float(distance):.1f} cm，低于关注线 "
+                            f"{distance_threshold:g} cm"
+                        )
+                        recommendations.append(
+                            "把身体和屏幕轻轻拉开一点，同时保持下巴微收、肩膀放松。"
+                        )
+                        priority, emotion, animation = (
+                            max(priority, 3),
+                            "encouraging",
+                            "stretch",
+                        )
+                    else:
+                        summary_parts.append(
+                            f"办公离屏距离约 {float(distance):.1f} cm，未触发过近关注线"
+                        )
+                elif any(
+                    token in task.lower()
+                    for token in ("离屏", "视距", "屏幕距离", "screen distance")
+                ):
+                    if not payload.get("screen_distance_calibrated"):
+                        summary_parts.append("离屏距离尚未完成一次个人虹膜基线校准")
+                        recommendations.append(
+                            "请在坐姿设置中填写实际校准距离，再正对屏幕执行重新校准。"
+                        )
+                    else:
+                        summary_parts.append("当前虹膜或头部姿态质量不足，暂不输出离屏距离")
+                        recommendations.append("请正对屏幕片刻，等待双眼测距窗口稳定。")
 
         if not summary_parts:
             summary_parts.append("当前没有足够的数据可供分析")
