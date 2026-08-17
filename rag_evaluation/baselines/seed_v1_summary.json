@@ -1,0 +1,70 @@
+{
+  "schema_version": "1.0",
+  "created_at": "2026-08-13T08:09:58.032974+00:00",
+  "status": "preliminary_seed_baseline",
+  "limitations": [
+    "Only 16 seed cases: 10 answerable and 6 unanswerable.",
+    "The LLM endpoint was unavailable, so llm_refine fell back to raw chunks.",
+    "Public component benchmarks and double-blind human review are not yet completed."
+  ],
+  "gold": {
+    "path": "rag_evaluation/gold/local_gold_v1.jsonl",
+    "cases": 16,
+    "dev": 10,
+    "test": 6
+  },
+  "knowledge_base": {
+    "path": "data/rag/healthdesk_knowledge.db",
+    "sha256": "e7f91b659ba8734f1590a62c9045011a9c81f3c3fd7f7f7e0a22f66d6dd5c28e",
+    "embedding_model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+  },
+  "retrieval_at_5": {
+    "lexical": {
+      "source_hit_rate": 0.8,
+      "source_recall": 0.75,
+      "source_mrr": 0.75,
+      "source_ndcg": 0.6968281726281874,
+      "page_hit_rate": 0.6666666666666666,
+      "chunk_hit_rate": 0.5,
+      "chunk_recall": 0.4333333333333333,
+      "chunk_precision": 0.15333333333333335,
+      "chunk_mrr": 0.4,
+      "duplicate_source_rate": 0.44666666666666666,
+      "warm_p50_ms": 12.4,
+      "warm_p95_ms": 50.83182503585704,
+      "warmup_ms": 39.0
+    },
+    "hybrid": {
+      "source_hit_rate": 1.0,
+      "source_recall": 1.0,
+      "source_mrr": 0.9,
+      "source_ndcg": 0.8992788781348817,
+      "page_hit_rate": 1.0,
+      "chunk_hit_rate": 0.8,
+      "chunk_recall": 0.6833333333333333,
+      "chunk_precision": 0.22000000000000003,
+      "chunk_mrr": 0.6333333333333333,
+      "duplicate_source_rate": 0.52,
+      "warm_p50_ms": 133.9,
+      "warm_p95_ms": 204.76894997409545,
+      "warmup_ms": 7008.5
+    }
+  },
+  "answerability_without_gate": {
+    "lexical": {
+      "accuracy": 0.5625,
+      "abstention_f1": 0.2222222222222222,
+      "false_answers_on_unanswerable_cases": 5
+    },
+    "hybrid": {
+      "accuracy": 0.625,
+      "abstention_f1": 0.0,
+      "false_answers_on_unanswerable_cases": 6
+    }
+  },
+  "llm_status": {
+    "available": false,
+    "mode": "raw_chunks_fallback",
+    "api_key_configured": false
+  }
+}

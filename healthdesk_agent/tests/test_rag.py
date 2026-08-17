@@ -1,4 +1,5 @@
 from pathlib import Path
+import sqlite3
 
 from healthdesk_agent.rag.chunking import chunk_document, lexicalize
 from healthdesk_agent.rag.models import (
@@ -9,6 +10,7 @@ from healthdesk_agent.rag.models import (
 )
 from healthdesk_agent.rag.service import HealthKnowledgeService
 from healthdesk_agent.rag.store import KnowledgeStoreWriter
+from healthdesk_agent.rag.retriever import build_lexical_query_plan
 
 
 def _source(tmp_path: Path) -> SourceRecord:
@@ -66,16 +68,28 @@ def test_sqlite_fts_retrieves_chinese_and_keeps_citation(tmp_path):
     writer = KnowledgeStoreWriter(db)
     writer.add_sources([source])
     writer.add_parents(parents)
-    writer.add_chunks(chunks, {source.source_id: source.title})
+    writer.add_chunks(chunks)
     writer.set_metadata(dense_enabled=False, embedding_model="")
     writer.finalize_metadata()
     writer.close()
+
+    with sqlite3.connect(db) as connection:
+        title, heading, body = connection.execute(
+            "SELECT title, heading, body FROM chunk_fts LIMIT 1"
+        ).fetchone()
+    assert title == lexicalize(source.title)
+    assert heading == lexicalize("相对湿度")
+    assert body == lexicalize(chunks[0].text)
 
     service = HealthKnowledgeService(db)
     result = service.search("办公环境湿度", use_dense=False)
     assert result["retrieval_mode"] == "fts5"
     assert result["hits"][0]["source_id"] == source.source_id
     assert "p.3" in result["hits"][0]["citation"]
+
+    # “指南”只存在于标题。中文标题使用与正文一致的预切词后仍可召回。
+    title_result = service.search("指南", use_dense=False)
+    assert title_result["hits"][0]["source_id"] == source.source_id
     service.close()
 
 
@@ -108,7 +122,9 @@ def test_small_domain_fills_top_five_from_same_source_after_diversity_pass(tmp_p
                 content_type="text",
                 language="zh-CN",
                 text=text,
-                lexical_text=lexicalize(text),
+                title_lexical=lexicalize(source.title),
+                heading_lexical=lexicalize("久坐建议"),
+                body_lexical=lexicalize(text),
                 token_estimate=len(text),
             )
         )
@@ -117,7 +133,7 @@ def test_small_domain_fills_top_five_from_same_source_after_diversity_pass(tmp_p
     writer = KnowledgeStoreWriter(db)
     writer.add_sources([source])
     writer.add_parents(parents)
-    writer.add_chunks(chunks, {source.source_id: source.title})
+    writer.add_chunks(chunks)
     writer.set_metadata(dense_enabled=False, embedding_model="")
     writer.finalize_metadata()
     writer.close()
@@ -128,3 +144,58 @@ def test_small_domain_fills_top_five_from_same_source_after_diversity_pass(tmp_p
     assert len(result["hits"]) == 5
     assert {hit["source_id"] for hit in result["hits"]} == {source.source_id}
     service.close()
+
+
+def test_lexical_fields_are_presegmented_without_hidden_duplication(tmp_path):
+    source = _source(tmp_path)
+    _parents, chunks = chunk_document(
+        source,
+        [
+            ParsedPage(
+                source_id=source.source_id,
+                page_number=1,
+                extraction_method="test",
+                text=(
+                    "# 心率章节\n\n"
+                    "正文只讨论测量方法、佩戴稳定性和信号质量，不重复文档标题或章节名称。"
+                ),
+            )
+        ],
+    )
+    chunk = chunks[0]
+
+    assert chunk.title_lexical == lexicalize(source.title)
+    assert chunk.heading_lexical == lexicalize("心率章节")
+    assert chunk.body_lexical == lexicalize(chunk.text)
+    assert lexicalize(source.title) not in chunk.body_lexical
+    assert lexicalize("心率章节") not in chunk.body_lexical
+
+
+def test_balanced_query_plan_separates_core_exact_and_semantic_terms():
+    plan = build_lexical_query_plan(
+        "HRV 正常范围是否达到 20 ms",
+        mode="balanced",
+        expand_synonyms=True,
+    )
+
+    assert plan.mode == "balanced"
+    assert "心率变异性" in plan.core_entities
+    assert {"HRV", "20 ms"}.issubset(set(plan.exact_phrases))
+    assert " AND " in plan.strict_match
+    assert " OR " in plan.broad_match
+    assert "rmssd" in plan.expanded_synonyms
+
+    percentage_plan = build_lexical_query_plan("相对湿度低于 40%", mode="balanced")
+    assert "40%" in percentage_plan.exact_phrases
+
+
+def test_all_or_mode_remains_available_as_evaluation_baseline():
+    plan = build_lexical_query_plan(
+        "久坐行为对健康的影响",
+        mode="all_or",
+        expand_synonyms=False,
+    )
+
+    assert plan.strict_match == plan.broad_match
+    assert " AND " not in plan.strict_match
+    assert plan.expanded_synonyms == ()

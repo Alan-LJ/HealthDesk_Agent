@@ -6,7 +6,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from .retriever import HybridRetriever
+from .retriever import DEFAULT_LEXICAL_QUERY_MODE, HybridRetriever
 
 
 class HealthKnowledgeService:
@@ -40,6 +40,8 @@ class HealthKnowledgeService:
         domains: list[str] | None = None,
         audience: str = "health",
         use_dense: bool = True,
+        lexical_mode: str = DEFAULT_LEXICAL_QUERY_MODE,
+        expand_synonyms: bool = True,
     ) -> dict[str, Any]:
         hits, mode = self._get().search(
             query,
@@ -47,10 +49,14 @@ class HealthKnowledgeService:
             domains=domains,
             audience=audience,
             use_dense=use_dense,
+            lexical_mode=lexical_mode,
+            expand_synonyms=expand_synonyms,
         )
         return {
             "query": query,
             "retrieval_mode": mode,
+            "lexical_mode": lexical_mode,
+            "synonym_expansion": expand_synonyms,
             # Child chunks are capped during ingestion; 4096 chars preserves the
             # complete searchable unit for raw-mode inspection in normal builds.
             "hits": [hit.to_dict(max_chars=4096) for hit in hits],

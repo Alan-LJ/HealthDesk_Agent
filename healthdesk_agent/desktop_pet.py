@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import os
 import queue
+import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -25,6 +27,7 @@ from tkinter import messagebox, ttk
 from .companion import (
     CHAT_ROLE_LABELS,
     CompanionPetBase,
+    PROJECT_ROOT,
     calculate_bubble_placement,
     save_config,
 )
@@ -379,6 +382,7 @@ class HealthDeskPet(CompanionPetBase):
         self.knowledge_mode_var: tk.StringVar | None = None
         self._health_refresh_inflight = False
         self._health_refresh_after_id: str | None = None
+        self.collector_process: subprocess.Popen[bytes] | None = None
         self._last_posture_push_at = 0.0
         self._posture_push_error_at = 0.0
         super().__init__()
@@ -411,6 +415,9 @@ class HealthDeskPet(CompanionPetBase):
         health_menu.add_command(
             label="实时健康指标…", command=self.open_health_dashboard
         )
+        health_menu.add_command(
+            label="打开数据采集面板…", command=self.open_data_collector_panel
+        )
         health_menu.add_separator()
         health_menu.add_command(
             label="立即分析健康状态", command=self.request_health_snapshot
@@ -433,6 +440,67 @@ class HealthDeskPet(CompanionPetBase):
             command=self._toggle_agent_mute,
         )
         self.menu.insert_cascade(2, label="HealthDesk 健康", menu=health_menu)
+
+    def open_data_collector_panel(self) -> None:
+        """Launch Collector without blocking the Tk event loop.
+
+        The Collector owns its single-instance activation channel. Starting the
+        launcher again therefore either opens a new Collector or raises the
+        existing window instead of creating a second BLE connection process.
+        """
+
+        launcher = PROJECT_ROOT / "scripts" / "run_local_collector.py"
+        if not launcher.is_file():
+            self.play_state("failed", 4)
+            self.show_bubble(
+                "没有找到数据采集模块启动入口，请确认项目文件完整。",
+                5200,
+            )
+            return
+
+        self.play_state("waiting", 10)
+        self.show_bubble("正在打开数据采集面板…", 1200)
+        creation_flags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        )
+        try:
+            process = subprocess.Popen(
+                [sys.executable, str(launcher)],
+                cwd=str(PROJECT_ROOT),
+                creationflags=creation_flags,
+                close_fds=True,
+            )
+        except OSError as exc:
+            self.play_state("failed", 5)
+            self.show_bubble(
+                f"数据采集面板启动失败：{exc}。可在项目目录运行 scripts\\run_local_collector.bat 重试。",
+                7200,
+            )
+            return
+
+        self.collector_process = process
+        self.root.after(
+            1500,
+            lambda launched=process: self._finish_data_collector_launch(launched),
+        )
+
+    def _finish_data_collector_launch(
+        self, process: subprocess.Popen[bytes]
+    ) -> None:
+        return_code = process.poll()
+        if return_code is None:
+            self.play_state("waving", 3)
+            self.show_bubble("数据采集面板已打开，可以开始连接 BLE 设备啦。", 4200)
+            return
+        if return_code == 0:
+            self.play_state("waving", 3)
+            self.show_bubble("已切换到正在运行的数据采集面板。", 3800)
+            return
+        self.play_state("failed", 5)
+        self.show_bubble(
+            "数据采集面板没有成功启动。请运行 scripts\\run_local_collector.bat 查看详细错误。",
+            6800,
+        )
 
     def _start_agent_listener(self) -> None:
         self.agent_stop_event.clear()
@@ -1668,7 +1736,7 @@ class HealthDeskPet(CompanionPetBase):
             if posture_was_running:
                 self._stop_posture(persist=False)
                 self._start_posture()
-            if self.activity_mode == "study" and self.reminder_window is None:
+            if self.activity_mode == "work" and self.reminder_window is None:
                 self._schedule_next_reminder()
 
             threshold_updates = {

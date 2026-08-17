@@ -8,7 +8,7 @@
     <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white" />
     <img alt="Windows 11" src="https://img.shields.io/badge/Platform-Windows%2011-0078D4?logo=windows11&logoColor=white" />
     <img alt="HealthDesk Agent MVP 0.5.0" src="https://img.shields.io/badge/Status-MVP%200.5.0-0C4A6E" />
-    <img alt="103 tests passed" src="https://img.shields.io/badge/Tests-103%20passed-059669" />
+    <img alt="118 tests passed" src="https://img.shields.io/badge/Tests-118%20passed-059669" />
     <img alt="Local first" src="https://img.shields.io/badge/Privacy-Local--first-7C3AED" />
   </p>
 </div>
@@ -143,10 +143,11 @@
 | 模块 | 状态 | 当前实现 |
 |---|---|---|
 | Polar Verity Sense | 已完成并实机验证 | Windows BLE 扫描与 GATT 连接；标准 Heart Rate Service；Polar PMD PPG/PPI 控制、订阅与解析 |
-| Local Data Collector | 已完成 | PySide6 桌面端；设备历史、GATT 浏览、实时指标、SQLite、Agent 周期推送 |
+| Local Data Collector | 已完成 | PySide6 桌面端；设备历史、GATT 浏览、实时指标、SQLite、Agent 周期推送；支持从小灵菜单启动或唤醒 |
 | 本地坐姿评估 | 四种办公场景已实机验证；绝对误差待量化 | MediaPipe Pose + Face Landmarker；上半身评分；双眼虹膜离屏测距；个人基线；质量门控与摄像头自动恢复 |
 | 健康状态 Agent | 已完成 | FastAPI + Pydantic + LangGraph；语义 Tool 路由；确定性健康规则；Guardrail；Trace 持久化 |
 | 桌宠“小灵” | 已完成 | Windows 透明桌宠、状态动画、拖拽、菜单、聊天、主动气泡、健康面板；支持闲置贴边隐身与鼠标移入唤醒 |
+| 用户活动状态 | 已完成 | “工作 / 休息 / 运动 / 吃饭”互斥切换；状态气泡与动画反馈；30 秒检查点；北京时间每日区间和累计时长本地记录 |
 | 坐姿主动提醒 | 已完成 | 有效评分连续 60 秒低于 80 分时触发；断流/丢点重置；恢复后重新布防；阈值可配置 |
 | 本地健康 RAG | 已完成 | PDF/HTML/Markdown 预处理、OCR、父子切块、FTS5 + 多语向量混合召回、来源与页码追踪 |
 | 环境温湿度 | 软件链路已完成，硬件待接入 | 支持标准 BLE ESS `0x181A`、温湿度阈值、模拟数据和 Agent Tool；等待真实模块联调 |
@@ -373,6 +374,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\demo_environment.ps1 -Tempera
 
 ### Agent 与 RAG
 
+- 右键小灵选择“打开数据采集面板”，可直接启动或唤醒已有 Collector；
 - 右键小灵选择“立即分析健康状态”或“检查传感器状态”；
 - 双击小灵打开聊天，使用“健康快照 / 传感器 / 坐姿”快捷入口；
 - 健康知识问答时切换“原始切块”和“LLM 提炼”，对比召回结果与最终话术。
@@ -383,6 +385,14 @@ powershell -ExecutionPolicy Bypass -File .\scripts\demo_environment.ps1 -Tempera
 - 鼠标移入热区会展开桌宠，右键菜单也可选择“暂时隐身”；
 - 健康提醒出现时会自动唤醒，气泡结束后再次进入低打扰状态；
 - 可在 `设置 → 基础` 中关闭自动隐身，或将延迟调整为 2–300 秒；“减少桌宠动画”开启时改为无过渡切换。
+
+### 工作、休息、运动与吃饭状态
+
+- 右键小灵，进入 `活动状态`，从“工作 / 休息 / 运动 / 吃饭”中选择当前状态；四项互斥，当前项会保留到下次启动；
+- 切换后小灵会显示对应气泡，并使用现有 `review / idle / jumping / waiting` 动画表达工作、休息、运动和吃饭；
+- 只有“工作”状态启用桌宠定时办公健康提醒，其他状态暂停该定时器，重新切回工作后自动恢复；
+- `活动状态 → 查看今日状态记录…` 可查看当前状态持续时间和四态当日累计；
+- 原始区间记录位于 `data/desktop_pet/activity_state/daily/YYYY-MM-DD.json`。每 30 秒写入崩溃恢复检查点，异常退出后不会把桌宠离线时间计入活动时长。
 
 完整的功能演示顺序与架构说明见 [项目演示指南](./docs/MVP_DEMO_GUIDE.md)。
 
@@ -422,7 +432,7 @@ HealthDesk_Agent/
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-当前本地回归结果：`103 passed`。覆盖 Polar/BLE 解析、SQLite、数据契约、坐姿评分、双眼虹膜几何、头部姿态门控、距离时间窗口、摄像头恢复、连续低分状态机、RAG Top-5、LLM 回退、LangGraph Trace、Guardrail、SSE、桌宠状态映射与贴边隐身几何。
+当前本地回归结果：`121 passed`。覆盖 Polar/BLE 解析、SQLite、数据契约、坐姿评分、双眼虹膜几何、头部姿态门控、距离时间窗口、摄像头恢复、连续低分状态机、RAG 字段预切词与查询策略、Top-5、LLM 回退、LangGraph Trace、Guardrail、SSE、桌宠状态映射、四态区间记录与崩溃检查点、Collector 菜单启动与贴边隐身几何。
 
 ## 隐私与安全边界
 

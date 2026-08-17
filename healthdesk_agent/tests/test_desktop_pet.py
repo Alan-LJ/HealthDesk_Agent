@@ -1,4 +1,5 @@
 from healthdesk_agent.desktop_pet import (
+    HealthDeskPet,
     PetAction,
     build_health_dashboard_view,
     calculate_bubble_placement,
@@ -14,6 +15,61 @@ def test_pet_action_maps_health_state_to_xiao_ling_animation():
     assert PetAction(animation="stretch").frame_state() == "jumping"
     assert PetAction(emotion="alert", priority=5).frame_state() == "review"
     assert PetAction(reason="api_offline").frame_state() == "failed"
+
+
+def test_pet_launches_collector_in_background(monkeypatch):
+    calls = {}
+    bubbles = []
+    states = []
+
+    class FakeProcess:
+        def poll(self):
+            return None
+
+    class FakeRoot:
+        @staticmethod
+        def after(_delay, callback):
+            callback()
+
+    def fake_popen(command, **kwargs):
+        calls["command"] = command
+        calls["kwargs"] = kwargs
+        return FakeProcess()
+
+    monkeypatch.setattr("healthdesk_agent.desktop_pet.subprocess.Popen", fake_popen)
+    monkeypatch.setattr("healthdesk_agent.desktop_pet.sys.executable", "pythonw.exe")
+
+    pet = HealthDeskPet.__new__(HealthDeskPet)
+    pet.root = FakeRoot()
+    pet.play_state = lambda state, duration: states.append((state, duration))
+    pet.show_bubble = lambda message, duration: bubbles.append((message, duration))
+
+    pet.open_data_collector_panel()
+
+    assert calls["command"][0] == "pythonw.exe"
+    assert calls["command"][1].endswith("scripts\\run_local_collector.py")
+    assert calls["kwargs"]["close_fds"] is True
+    assert pet.collector_process is not None
+    assert states[0][0] == "waiting"
+    assert states[-1][0] == "waving"
+    assert any("数据采集面板已打开" in message for message, _duration in bubbles)
+
+
+def test_pet_reports_existing_collector_activation():
+    bubbles = []
+
+    class ExistingInstanceSignal:
+        @staticmethod
+        def poll():
+            return 0
+
+    pet = HealthDeskPet.__new__(HealthDeskPet)
+    pet.play_state = lambda *_args: None
+    pet.show_bubble = lambda message, duration: bubbles.append((message, duration))
+
+    pet._finish_data_collector_launch(ExistingInstanceSignal())
+
+    assert "正在运行" in bubbles[-1][0]
 
 
 def test_bubble_placement_remains_visible():

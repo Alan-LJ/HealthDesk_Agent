@@ -78,7 +78,9 @@ class ChunkRecord:
     content_type: str
     language: str
     text: str
-    lexical_text: str
+    title_lexical: str
+    heading_lexical: str
+    body_lexical: str
     token_estimate: int
 
 
@@ -135,6 +137,8 @@ class KnowledgeSearchRequest(BaseModel):
     domains: list[str] = Field(default_factory=list, max_length=5)
     audience: Literal["health", "developer", "all"] = "health"
     use_dense: bool = True
+    lexical_mode: Literal["all_or", "balanced", "core_required"] = "balanced"
+    expand_synonyms: bool = True
 
 
 class KnowledgeSearchResponse(BaseModel):
@@ -142,5 +146,7 @@ class KnowledgeSearchResponse(BaseModel):
 
     query: str
     retrieval_mode: str
+    lexical_mode: Literal["all_or", "balanced", "core_required"] = "balanced"
+    synonym_expansion: bool = True
     hits: list[dict[str, Any]]
     safety_notice: str = "资料用于健康教育和办公健康趋势解释，不用于医疗诊断。"

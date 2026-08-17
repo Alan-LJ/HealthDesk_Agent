@@ -3,5 +3,10 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 data/
+rag_evaluation/public_data/
+rag_evaluation/runs/
+rag_evaluation/public_runs/
+!rag_evaluation/baselines/
+health_records/users/*
+!health_records/users/.gitkeep
 *.log
-

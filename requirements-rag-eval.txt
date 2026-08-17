@@ -1,0 +1,4 @@
+# Install in addition to requirements-rag.txt when running public benchmarks.
+datasets>=3.6,<5
+mteb>=1.39,<3
+sentence-transformers>=3.4,<6

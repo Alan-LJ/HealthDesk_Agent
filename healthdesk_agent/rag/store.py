@@ -60,7 +60,9 @@ CREATE TABLE IF NOT EXISTS chunks (
     content_type TEXT NOT NULL,
     language TEXT NOT NULL,
     text TEXT NOT NULL,
-    lexical_text TEXT NOT NULL,
+    title_lexical TEXT NOT NULL,
+    heading_lexical TEXT NOT NULL,
+    body_lexical TEXT NOT NULL,
     token_estimate INTEGER NOT NULL
 );
 
@@ -155,10 +157,16 @@ class KnowledgeStoreWriter:
             ],
         )
 
-    def add_chunks(self, chunks: Iterable[ChunkRecord], source_titles: dict[str, str]) -> None:
+    def add_chunks(self, chunks: Iterable[ChunkRecord]) -> None:
         values = list(chunks)
         self.connection.executemany(
-            "INSERT INTO chunks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            """
+            INSERT INTO chunks(
+                chunk_id, parent_id, source_id, ordinal, page_start, page_end,
+                heading_path, content_type, language, text,
+                title_lexical, heading_lexical, body_lexical, token_estimate
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
             [
                 (
                     item.chunk_id,
@@ -171,7 +179,9 @@ class KnowledgeStoreWriter:
                     item.content_type,
                     item.language,
                     item.text,
-                    item.lexical_text,
+                    item.title_lexical,
+                    item.heading_lexical,
+                    item.body_lexical,
                     item.token_estimate,
                 )
                 for item in values
@@ -182,9 +192,9 @@ class KnowledgeStoreWriter:
             [
                 (
                     item.chunk_id,
-                    item.lexical_text.split(" ", 1)[0] if not source_titles.get(item.source_id) else source_titles[item.source_id],
-                    item.heading_path,
-                    item.lexical_text,
+                    item.title_lexical,
+                    item.heading_lexical,
+                    item.body_lexical,
                 )
                 for item in values
             ],
@@ -229,4 +239,4 @@ class KnowledgeStoreWriter:
         )
 
     def finalize_metadata(self) -> None:
-        self.set_metadata(built_at=datetime.now(timezone.utc).isoformat(), schema_version="1.0")
+        self.set_metadata(built_at=datetime.now(timezone.utc).isoformat(), schema_version="2.0")

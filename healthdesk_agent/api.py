@@ -219,6 +219,8 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
             domains=request.domains,
             audience=request.audience,
             use_dense=request.use_dense,
+            lexical_mode=request.lexical_mode,
+            expand_synonyms=request.expand_synonyms,
         )
         return KnowledgeSearchResponse.model_validate(result)
 

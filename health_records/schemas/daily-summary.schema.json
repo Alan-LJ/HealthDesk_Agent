@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://healthdesk.local/schemas/daily-summary.schema.json",
+  "title": "HealthDesk Daily Health Summary",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "user_id",
+    "period",
+    "generated_at",
+    "data_quality",
+    "ppg",
+    "posture",
+    "screen_distance",
+    "agent_activity",
+    "highlights",
+    "disclaimer"
+  ],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "user_id": {"type": "string", "minLength": 1},
+    "period": {
+      "type": "object",
+      "required": ["type", "key", "timezone", "start_at", "end_at"],
+      "properties": {
+        "type": {"const": "day"},
+        "key": {"type": "string", "format": "date"},
+        "timezone": {"const": "Asia/Shanghai"},
+        "start_at": {"type": "string", "format": "date-time"},
+        "end_at": {"type": "string", "format": "date-time"}
+      }
+    },
+    "generated_at": {"type": "string", "format": "date-time"},
+    "summary_generator": {"type": "string"},
+    "data_quality": {"type": "object"},
+    "ppg": {"type": "object"},
+    "posture": {"type": "object"},
+    "screen_distance": {"type": "object"},
+    "environment": {"type": "object"},
+    "agent_activity": {"type": "object"},
+    "highlights": {"type": "array", "items": {"type": "string"}},
+    "disclaimer": {"type": "string"}
+  },
+  "additionalProperties": false
+}

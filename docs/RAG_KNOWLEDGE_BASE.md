@@ -77,7 +77,7 @@ BeautifulSoup 选择 `main/article` 主体，移除脚本、样式、导航、�
 
 ### 混合召回
 
-1. SQLite FTS5：中文二/三字 gram 加英文词项，适合标准号、单位、UUID、专有名词和精确阈值；
+1. SQLite FTS5：标题、章节、正文分别进行中文二/三字 gram 与英文词项预切分，独立写入 FTS 字段，避免标题/章节在正文中重复加权；
 2. Dense cosine：补充中英文同义表达和自然语言问法；
 3. RRF：词法权重 1.0、向量权重 1.15，避免直接比较不同分值体系；
 4. 本地重排：查询覆盖率、标题/标题路径命中、领域意图和证据等级加权；
@@ -110,6 +110,19 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install_rag.ps1
 ```powershell
 .\.venv\Scripts\python.exe .\scripts\query_knowledge_base.py "室内相对湿度有什么要求？"
 .\.venv\Scripts\python.exe .\scripts\query_knowledge_base.py "PPI 包含哪些字段？" --audience developer --domain device_protocols
+```
+
+词法召回提供三种可复现实验模式：
+
+- `balanced`（默认）：核心实体、缩写、数值和单位先执行严格查询，不足候选再用 OR 查询补召回；
+- `all_or`：保留原始全 OR 基线，便于量化新策略是否真正有效；
+- `core_required`：只返回满足严格条件的候选，用于观察精确率与零召回风险，不作为默认线上模式。
+
+可用 `--no-synonym-expansion` 单独关闭受控领域同义词扩展：
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\query_knowledge_base.py "HRV 的含义是什么？" --lexical-only --lexical-mode balanced
+.\.venv\Scripts\python.exe .\scripts\query_knowledge_base.py "HRV 的含义是什么？" --lexical-only --lexical-mode all_or --no-synonym-expansion
 ```
 
 运行检索回归集：

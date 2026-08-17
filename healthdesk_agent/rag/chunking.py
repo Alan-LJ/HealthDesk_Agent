@@ -214,7 +214,9 @@ def chunk_document(
                 content_type=kind,
                 language=source.language,
                 text=text,
-                lexical_text=lexicalize(f"{source.title} {heading} {text}"),
+                title_lexical=lexicalize(source.title),
+                heading_lexical=lexicalize(heading),
+                body_lexical=lexicalize(text),
                 token_estimate=estimate_tokens(text),
             )
         )

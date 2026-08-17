@@ -166,7 +166,9 @@ def build_knowledge_base(
                     content_type=str(fact.get("content_type") or "reviewed_fact"),
                     language=source.language,
                     text=text,
-                    lexical_text=lexicalize(f"{source.title} {heading} {text}"),
+                    title_lexical=lexicalize(source.title),
+                    heading_lexical=lexicalize(heading),
+                    body_lexical=lexicalize(text),
                     token_estimate=estimate_tokens(text),
                 )
             )
@@ -191,7 +193,7 @@ def build_knowledge_base(
     try:
         writer.add_sources(sources)
         writer.add_parents(all_parents)
-        writer.add_chunks(all_chunks, {item.source_id: item.title for item in sources})
+        writer.add_chunks(all_chunks)
         writer.add_assets(all_assets)
         if vectors:
             writer.add_embeddings(all_chunks, vectors, model_name)
@@ -203,6 +205,10 @@ def build_knowledge_base(
             source_count=len(sources),
             chunk_count=len(all_chunks),
             asset_count=len(all_assets),
+            lexical_backend="sqlite_fts5_unicode61",
+            lexical_query_default="balanced",
+            lexical_synonym_expansion=True,
+            fts_field_weights={"title": 2.0, "heading": 1.5, "body": 1.0},
         )
         writer.finalize_metadata()
     finally:

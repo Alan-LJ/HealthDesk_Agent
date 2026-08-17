@@ -11,9 +11,16 @@ import ctypes
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .activity_state import (
+    ACTIVITY_LABELS,
+    ActivityStateTracker,
+    format_activity_duration,
+    normalize_activity_state,
+)
 from .pet_environment import read_environment_variable
 
 
@@ -25,6 +32,41 @@ CONFIG_PATH = PET_DATA_DIR / "config.json"
 CONFIG_EXAMPLE_PATH = APP_DIR / "assets" / "pet_config.example.json"
 TRANSPARENT_KEY = "#010203"
 CHAT_ROLE_LABELS = {"user": "你", "assistant": "小灵", "error": "连接失败"}
+
+
+@dataclass(frozen=True, slots=True)
+class ActivityFeedback:
+    animation: str
+    seconds: float
+    message: str
+
+
+ACTIVITY_FEEDBACK = {
+    "work": ActivityFeedback(
+        "review",
+        3.5,
+        "工作状态已开始，小灵陪你专注。办公健康提醒已恢复。",
+    ),
+    "rest": ActivityFeedback(
+        "idle",
+        4.0,
+        "休息一会儿吧，放松眼睛和肩颈。工作计时与定时提醒已暂停。",
+    ),
+    "exercise": ActivityFeedback(
+        "jumping",
+        5.0,
+        "运动时间到！先从轻松活动开始，量力而行，小灵给你加油。",
+    ),
+    "meal": ActivityFeedback(
+        "waiting",
+        4.5,
+        "吃饭时间要好好补充能量呀。慢一点吃，工作提醒先暂停。",
+    ),
+}
+
+
+def activity_feedback(state: str) -> ActivityFeedback:
+    return ACTIVITY_FEEDBACK[normalize_activity_state(state)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,7 +253,16 @@ class CompanionPetBase:
         self.messages: list[dict[str, str]] = [
             {"role": "system", "content": str(self.config.get("system_prompt", ""))}
         ]
-        self.activity_mode = "study"
+        self.activity_tracker = ActivityStateTracker(PET_DATA_DIR / "activity_state")
+        self.activity_mode = self.activity_tracker.start(
+            self.config.get("activity_mode")
+        )
+        self.activity_var = tk.StringVar(value=self.activity_mode)
+        self.activity_menu: tk.Menu | None = None
+        self.activity_panel: tk.Toplevel | None = None
+        self.activity_panel_vars: dict[str, tk.StringVar] = {}
+        self._activity_checkpoint_after_id: str | None = None
+        self._activity_panel_after_id: str | None = None
         self.reminder_window: tk.Toplevel | None = None
         self.reminder_after_id: str | None = None
         self._pointer_inside_pet = False
@@ -227,6 +278,7 @@ class CompanionPetBase:
         self._place_bottom_right()
         self._animate()
         self._schedule_next_reminder()
+        self._schedule_activity_checkpoint()
         self._schedule_auto_hide()
 
     def _load_frames(self) -> dict[str, list[tk.PhotoImage]]:
@@ -245,6 +297,26 @@ class CompanionPetBase:
         self.menu = tk.Menu(self.root, tearoff=False)
         self.menu.add_command(label="和小灵聊天", command=self.open_chat)
         self.menu.add_command(label="现在关心我一下", command=self.study_reminder)
+        self.menu.add_separator()
+        self.activity_menu = tk.Menu(self.menu, tearoff=False)
+        self.activity_menu.add_command(
+            label=f"当前状态：{ACTIVITY_LABELS[self.activity_mode]}",
+            state="disabled",
+        )
+        self.activity_menu.add_separator()
+        for value, label in ACTIVITY_LABELS.items():
+            self.activity_menu.add_radiobutton(
+                label=label,
+                value=value,
+                variable=self.activity_var,
+                command=self._on_activity_change,
+            )
+        self.activity_menu.add_separator()
+        self.activity_menu.add_command(
+            label="查看今日状态记录…",
+            command=self.open_activity_summary,
+        )
+        self.menu.add_cascade(label="活动状态", menu=self.activity_menu)
         self.menu.add_separator()
         self.menu.add_command(label="暂时隐身", command=self.hide_pet_now)
         self.menu.add_command(label="设置", command=self.open_settings)
@@ -589,19 +661,185 @@ class CompanionPetBase:
                 self.root.after_cancel(self.reminder_after_id)
             except tk.TclError:
                 pass
+        if self.activity_mode != "work":
+            self.reminder_after_id = None
+            return
         minutes = max(1, int(self.config.get("reminder_interval_minutes", 45)))
         self.reminder_after_id = self.root.after(minutes * 60_000, self._reminder_tick)
 
     def _reminder_tick(self) -> None:
         self.reminder_after_id = None
-        if not self._exiting:
+        if not self._exiting and self.activity_mode == "work":
             self.study_reminder()
             self._schedule_next_reminder()
 
     def study_reminder(self) -> None:
+        if self.activity_mode != "work":
+            feedback = activity_feedback(self.activity_mode)
+            self.play_state(feedback.animation, feedback.seconds)
+            self.show_bubble(feedback.message, 5600)
+            return
         messages = self.config.get("reminder_messages") or ["陪我活动一下肩颈，再继续工作吧。"]
         self.play_state("jumping", 6)
         self.show_bubble(str(random.choice(messages)), 7000)
+
+    def _on_activity_change(self) -> None:
+        new_mode = normalize_activity_state(self.activity_var.get())
+        if new_mode == self.activity_mode:
+            self.activity_var.set(self.activity_mode)
+            return
+
+        if self.reminder_after_id is not None:
+            try:
+                self.root.after_cancel(self.reminder_after_id)
+            except tk.TclError:
+                pass
+            self.reminder_after_id = None
+
+        self.activity_tracker.switch(new_mode)
+        self.activity_mode = new_mode
+        self.config["activity_mode"] = new_mode
+        save_config(self.config)
+        if self.activity_menu is not None:
+            self.activity_menu.entryconfigure(
+                0,
+                label=f"当前状态：{ACTIVITY_LABELS[new_mode]}",
+            )
+
+        feedback = activity_feedback(new_mode)
+        self.play_state(feedback.animation, feedback.seconds)
+        self.show_bubble(feedback.message, 5600)
+        if new_mode == "work":
+            self._schedule_next_reminder()
+        self._refresh_activity_summary()
+
+    def _schedule_activity_checkpoint(self) -> None:
+        if self._exiting:
+            return
+        self.activity_tracker.checkpoint()
+        self._activity_checkpoint_after_id = self.root.after(
+            30_000,
+            self._schedule_activity_checkpoint,
+        )
+
+    def open_activity_summary(self) -> None:
+        if self.activity_panel is not None and self.activity_panel.winfo_exists():
+            self.activity_panel.deiconify()
+            self.activity_panel.lift()
+            self._refresh_activity_summary()
+            return
+
+        window = tk.Toplevel(self.root)
+        self.activity_panel = window
+        window.title("小灵 · 今日活动状态")
+        window.geometry("520x390")
+        window.minsize(480, 350)
+        window.attributes("-topmost", True)
+        window.configure(bg="#f0f9ff")
+
+        header = tk.Frame(window, bg="#0c4a6e", padx=20, pady=16)
+        header.pack(fill="x")
+        tk.Label(
+            header,
+            text="今日活动状态",
+            bg="#0c4a6e",
+            fg="white",
+            font=("Microsoft YaHei UI", 16, "bold"),
+        ).pack(anchor="w")
+        self.activity_panel_vars = {
+            "current": tk.StringVar(),
+            **{state: tk.StringVar() for state in ACTIVITY_LABELS},
+            "path": tk.StringVar(),
+        }
+        tk.Label(
+            header,
+            textvariable=self.activity_panel_vars["current"],
+            bg="#0c4a6e",
+            fg="#bae6fd",
+            font=("Microsoft YaHei UI", 10),
+        ).pack(anchor="w", pady=(5, 0))
+
+        body = tk.Frame(window, bg="#f0f9ff", padx=18, pady=16)
+        body.pack(fill="both", expand=True)
+        cards = tk.Frame(body, bg="#f0f9ff")
+        cards.pack(fill="both", expand=True)
+        for index, (state, label) in enumerate(ACTIVITY_LABELS.items()):
+            card = tk.Frame(
+                cards,
+                bg="white",
+                highlightbackground="#bae6fd",
+                highlightthickness=1,
+                padx=16,
+                pady=14,
+            )
+            card.grid(
+                row=index // 2,
+                column=index % 2,
+                sticky="nsew",
+                padx=5,
+                pady=5,
+            )
+            tk.Label(
+                card,
+                text=label,
+                bg="white",
+                fg="#475569",
+                font=("Microsoft YaHei UI", 10),
+            ).pack(anchor="w")
+            tk.Label(
+                card,
+                textvariable=self.activity_panel_vars[state],
+                bg="white",
+                fg="#0c4a6e",
+                font=("Microsoft YaHei UI", 16, "bold"),
+            ).pack(anchor="w", pady=(7, 0))
+        for index in range(2):
+            cards.grid_columnconfigure(index, weight=1, uniform="activity")
+            cards.grid_rowconfigure(index, weight=1, uniform="activity")
+
+        tk.Label(
+            body,
+            textvariable=self.activity_panel_vars["path"],
+            bg="#f0f9ff",
+            fg="#64748b",
+            wraplength=470,
+            justify="left",
+            font=("Microsoft YaHei UI", 9),
+        ).pack(fill="x", padx=5, pady=(10, 0))
+
+        def close_panel() -> None:
+            if self._activity_panel_after_id is not None:
+                try:
+                    window.after_cancel(self._activity_panel_after_id)
+                except tk.TclError:
+                    pass
+            self._activity_panel_after_id = None
+            self.activity_panel = None
+            window.destroy()
+
+        window.protocol("WM_DELETE_WINDOW", close_panel)
+        self._refresh_activity_summary()
+
+    def _refresh_activity_summary(self) -> None:
+        window = self.activity_panel
+        if window is None or not window.winfo_exists() or not self.activity_panel_vars:
+            return
+        snapshot = self.activity_tracker.snapshot()
+        self.activity_panel_vars["current"].set(
+            f"当前：{snapshot.current_label} · 已持续 {format_activity_duration(snapshot.current_seconds)}"
+        )
+        for state in ACTIVITY_LABELS:
+            self.activity_panel_vars[state].set(
+                format_activity_duration(snapshot.state_seconds[state])
+            )
+        self.activity_panel_vars["path"].set(
+            "状态区间仅保存在本机：data/desktop_pet/activity_state/daily/"
+            f"{snapshot.day.isoformat()}.json"
+        )
+        self._activity_panel_after_id = window.after(
+            1_000,
+            self._refresh_activity_summary,
+        )
 
     def _append_chat(self, tag: str, text: str) -> None:
         if self.chat_log is None:
@@ -640,6 +878,13 @@ class CompanionPetBase:
                 self.root.after_cancel(self.reminder_after_id)
             except tk.TclError:
                 pass
+        if self._activity_checkpoint_after_id is not None:
+            try:
+                self.root.after_cancel(self._activity_checkpoint_after_id)
+            except tk.TclError:
+                pass
+            self._activity_checkpoint_after_id = None
+        self.activity_tracker.close(datetime.now().astimezone())
         self.root.destroy()
 
     def run(self) -> None:

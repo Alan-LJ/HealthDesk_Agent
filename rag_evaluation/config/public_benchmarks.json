@@ -1,0 +1,68 @@
+{
+  "schema_version": "1.0",
+  "purpose": "External component benchmarks only; never merge these corpora into the production HealthDesk knowledge base.",
+  "datasets": [
+    {
+      "id": "cmedqa_retrieval",
+      "repository": "mteb/CmedqaRetrieval",
+      "task": "retrieval",
+      "language": "zh",
+      "domain": "medical",
+      "default_limit": 0,
+      "enabled": true,
+      "notes": "Chinese medical retrieval with corpus, queries and qrels. Noisy online consultation content; model screening only."
+    },
+    {
+      "id": "medical_retrieval",
+      "repository": "mteb/MedicalRetrieval",
+      "task": "retrieval",
+      "language": "zh",
+      "domain": "medical",
+      "default_limit": 0,
+      "enabled": true,
+      "notes": "Chinese medical passage retrieval from C-MTEB/Multi-CPR."
+    },
+    {
+      "id": "cmedqa_v2_reranking",
+      "repository": "mteb/CMedQAv2-reranking",
+      "task": "reranking",
+      "language": "zh",
+      "domain": "medical",
+      "default_limit": 0,
+      "enabled": true,
+      "notes": "1000 query/positive/negative groups for reranker screening."
+    },
+    {
+      "id": "beir_nfcorpus",
+      "repository": "BeIR/nfcorpus",
+      "qrels_repository": "BeIR/nfcorpus-qrels",
+      "task": "retrieval",
+      "language": "en",
+      "domain": "biomedical_nutrition",
+      "default_limit": 0,
+      "enabled": true,
+      "notes": "Small English biomedical/nutrition retrieval benchmark."
+    },
+    {
+      "id": "miracl_zh",
+      "repository": "miracl/miracl",
+      "task": "retrieval",
+      "language": "zh",
+      "domain": "general",
+      "default_limit": 0,
+      "enabled": false,
+      "notes": "Large Chinese general-domain benchmark; enable only for final multilingual stress testing."
+    },
+    {
+      "id": "ragbench_pubmedqa",
+      "repository": "galileo-ai/ragbench",
+      "task": "answer_faithfulness",
+      "config": "pubmedqa",
+      "language": "en",
+      "domain": "biomedical",
+      "default_limit": 1000,
+      "enabled": false,
+      "notes": "Use later to validate answer-evaluator behavior, not local retrieval recall."
+    }
+  ]
+}
