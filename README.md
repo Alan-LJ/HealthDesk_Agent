@@ -7,8 +7,8 @@
   <p>
     <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white" />
     <img alt="Windows 11" src="https://img.shields.io/badge/Platform-Windows%2011-0078D4?logo=windows11&logoColor=white" />
-    <img alt="HealthDesk Agent MVP 0.5.0" src="https://img.shields.io/badge/Status-MVP%200.5.0-0C4A6E" />
-    <img alt="118 tests passed" src="https://img.shields.io/badge/Tests-118%20passed-059669" />
+    <img alt="HealthDesk Agent MVP 0.6.0" src="https://img.shields.io/badge/Status-MVP%200.6.0-0C4A6E" />
+    <img alt="153 tests passed" src="https://img.shields.io/badge/Tests-153%20passed-059669" />
     <img alt="Local first" src="https://img.shields.io/badge/Privacy-Local--first-7C3AED" />
   </p>
 </div>
@@ -45,6 +45,14 @@
     </td>
   </tr>
 </table>
+
+### Polar PPG 与环境温湿度联采
+
+<p align="center">
+  <img src="./docs/assets/demo/collector-polar-ykt-environment.png" alt="HealthDesk Local Data Collector 同时采集 Polar Verity Sense PPG 与 YKT-S05 温湿度数据" />
+  <br />
+  <sub>Windows 实机联调：Polar Verity Sense 55 Hz 三通道原始 PPG 与 YKT-S05 标准 BLE ESS 温湿度数据同时接入、解析并写入本地 SQLite</sub>
+</p>
 
 ### 本地坐姿评估
 
@@ -150,7 +158,7 @@
 | 用户活动状态 | 已完成 | “工作 / 休息 / 运动 / 吃饭”互斥切换；状态气泡与动画反馈；30 秒检查点；北京时间每日区间和累计时长本地记录 |
 | 坐姿主动提醒 | 已完成 | 有效评分连续 60 秒低于 80 分时触发；断流/丢点重置；恢复后重新布防；阈值可配置 |
 | 本地健康 RAG | 已完成 | PDF/HTML/Markdown 预处理、OCR、父子切块、FTS5 + 多语向量混合召回、来源与页码追踪 |
-| 环境温湿度 | 软件链路已完成，硬件待接入 | 支持标准 BLE ESS `0x181A`、温湿度阈值、模拟数据和 Agent Tool；等待真实模块联调 |
+| 环境温湿度 | 标准 ESS 实机验证通过；YKT-S06 私有广播适配完成 | 已使用 YKT-S05 验证标准 BLE ESS `0x181A` 与 Polar PPG 并行采集；支持 YKT-S06 默认私有广播、五种采样通道、持续广播监听、温湿度阈值和 Agent Tool |
 | 其他 BLE 传感器 | 扩展接口已预留 | 通过统一 `FeatureEnvelope`、Payload Schema 和 Tool 注册机制扩展，不把每个设备写成独立 Agent |
 
 暂未实现且不会在 Demo 中伪装为已完成的能力：疲劳识别、情绪视觉识别、饮水监测和基于时长的连续久坐监测。
@@ -161,7 +169,7 @@
 flowchart TB
     subgraph Edge[本地感知与采集]
         Polar[Polar Verity Sense<br/>HRS / PMD PPG / PPI]
-        Env[BLE 温湿度<br/>ESS 0x181A · 待实机接入]
+        Env[YKT-S06 / BLE 温湿度<br/>私有广播 · ESS 0x181A]
         Camera[笔记本摄像头]
         Collector[Local Data Collector<br/>Bleak + PySide6]
         Posture[本地坐姿与离屏距离<br/>Pose + Face Landmarker]
@@ -273,7 +281,23 @@ Collector 与 Agent 之间使用统一特征契约，而不是为每个硬件单
 }
 ```
 
-后续接入温湿度或其他 BLE 传感器时，只需完成设备协议适配、Payload Schema、数据质量规则和语义 Tool 注册；Agent 编排、SQLite、SSE 与桌宠 UI 可以继续复用。
+当前扩展链路已拆成两类可注入能力：
+
+- `BleAdvertisementFrame → DecoderRegistry`：保留厂商数据、Service Data、RSSI、Tx Power 和观测时间；内置 BTHome v2 与 YKT-S06 私有广播解码器；
+- `GattDecodeContext → GattDecoderRegistry`：标准 Heart Rate、Polar PMD 和标准 ESS 解析均作为审核过的内置插件注册；
+- `ToolRegistry`：允许注入或撤销领域语义 Tool，但仍保持 `get_environment_state`、`get_ppg_state` 等设备无关接口；
+- `PluginManifest + CapabilityProfile`：声明版本、能力、权限、依赖和输出特征类型，并提供 `polar-office`、`generic-ble`、`ykt-s06`、`demo` 四种静态组合。
+
+Collector 默认使用 `polar-office`。可在启动前选择其他能力组合：
+
+```powershell
+$env:HDA_CAPABILITY_PROFILE = "ykt-s06"  # 也可使用 polar-office / generic-ble / demo
+.\scripts\run_hda_stack.bat -WithCollector
+```
+
+发现事件和 RSSI 波动保持为瞬时事件；通过可信 `FeatureEnvelope` 校验的广播特征才会写入 SQLite，并复用现有环境聚合、Agent 推送和桌宠链路。当前只加载随项目发布、经过审核的内置插件，不扫描外部目录，也不支持动态安装或热重载。
+
+接口、Manifest、Profile、生命周期和新增设备步骤见 [内置能力插件架构](./docs/PLUGIN_ARCHITECTURE.md)。
 
 ## 技术栈
 
@@ -326,9 +350,28 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install_rag.ps1
 - HealthDesk Agent API：`http://127.0.0.1:8000`；
 - Swagger API 文档：`http://127.0.0.1:8000/docs`；
 - HealthDesk Local Data Collector；
-- 桌宠“小灵”。
+- 用户自定义名称与对话风格的桌宠。
 
-### 3. 配置 DeepSeek（可选）
+### 3. 首次设置桌宠资料
+
+首次启动桌宠时会自动打开本地资料向导，可填写桌宠名字和自然语言风格描述。配置了
+LLM 时，程序会让模型改写风格并生成人格 Prompt；没有 API Key、网络不可用或模型返回
+异常时，会自动使用离线模板，启动过程不会被阻塞。
+
+保存后，桌宠窗口、聊天角色、健康 Agent 和主动提醒会统一使用新名称与风格。之后可在
+桌宠右键菜单选择 `用户资料与桌宠风格…` 重新设置；切换人格时会清空当前聊天上下文，
+但不会删除健康记录。
+
+资料默认仅保存在当前 Windows 用户目录：
+
+```text
+%LOCALAPPDATA%\HealthDeskAgent\profile.json
+```
+
+人格生成只会向已配置的模型发送桌宠名字和风格描述，不发送健康记录、传感器数据或 API Key。
+固定的健康安全规则不会被用户风格覆盖。
+
+### 4. 配置 DeepSeek（可选）
 
 只使用 DeepSeek 默认地址和模型时：
 
@@ -366,11 +409,20 @@ $env:HDA_LLM_MODEL = "deepseek-chat"
 
 ### 温湿度演示
 
-真实 BLE ESS 模块接入前，可使用明确标记的模拟数据验证 Agent 链路：
+YKT-S06 出厂默认私有广播模式已受支持。启动 Collector 后点击一次“扫描设备”，5 秒设备发现结束后会继续在后台监听广播；无需先建立 GATT 连接。若只部署该模块，可在启动前选择：
+
+```powershell
+$env:HDA_CAPABILITY_PROFILE = "ykt-s06"
+.\scripts\run_hda_stack.bat -WithCollector
+```
+
+没有硬件时，可使用明确标记的模拟数据验证 Agent 链路：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\demo_environment.ps1 -TemperatureC 30 -HumidityPercent 25
 ```
+
+协议字段、模式要求和联调检查见 [YKT-S06 适配说明](./docs/YKT_S06_INTEGRATION.md)。
 
 ### Agent 与 RAG
 
@@ -432,7 +484,7 @@ HealthDesk_Agent/
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-当前本地回归结果：`121 passed`。覆盖 Polar/BLE 解析、SQLite、数据契约、坐姿评分、双眼虹膜几何、头部姿态门控、距离时间窗口、摄像头恢复、连续低分状态机、RAG 字段预切词与查询策略、Top-5、LLM 回退、LangGraph Trace、Guardrail、SSE、桌宠状态映射、四态区间记录与崩溃检查点、Collector 菜单启动与贴边隐身几何。
+当前本地回归结果：`153 passed`。覆盖 Polar/BLE 解析、广播帧标准化、持续广播监听、Decoder 异常隔离与撤销、注册失败回滚、BTHome v2、YKT-S06 五种采样通道与异常值、Manifest/Profile 依赖、Tool 注入、广播特征持久化、SQLite、数据契约、坐姿评分、双眼虹膜几何、头部姿态门控、距离时间窗口、摄像头恢复、连续低分状态机、RAG 字段预切词与查询策略、Top-5、LLM 回退、LangGraph Trace、Guardrail、SSE、桌宠状态映射、四态区间记录与崩溃检查点、用户资料持久化、在线/离线人格生成、Agent 人格注入、Collector 菜单启动与贴边隐身几何。
 
 ## 隐私与安全边界
 
@@ -444,7 +496,7 @@ HealthDesk_Agent/
 
 ## Roadmap
 
-- 接入并实机验证标准 BLE ESS 温湿度模块；
+- 使用真实 YKT-S06 完成私有广播与标准 ESS GATT 的交叉联调；
 - 基于统一特征契约扩展其他 BLE 生理与环境传感器；
 - 建立坐姿提醒准确率、打断频率和用户接受率评测；
 - 建立不同光照、眼镜、头部角度和距离区间下的离屏测距误差评测；
