@@ -28,6 +28,7 @@ from .schemas import (
     IngestionResponse,
 )
 from .tools import HealthDeskTools
+from .user_profile import load_active_profile
 
 
 class HealthDeskService:
@@ -65,7 +66,7 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
 
     app = FastAPI(
         title="HealthDesk Agent API",
-        version="0.5.0",
+        version="0.6.0",
         description=(
             "Local-first office health Agent for Polar PPG, BLE environment data, "
             "local posture assessment and Xiao Ling companion actions."
@@ -134,6 +135,7 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
                 proactive_action.message = compact_posture_message(
                     proactive_action.message,
                     posture_trigger,
+                    load_active_profile().pet_name,
                 )
                 proactive_action.emotion = "encouraging"
                 proactive_action.animation = "stretch"

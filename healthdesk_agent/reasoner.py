@@ -9,6 +9,8 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from .user_profile import load_active_profile
+
 
 class OpenAICompatibleReasoner:
     def __init__(self) -> None:
@@ -121,6 +123,7 @@ class OpenAICompatibleReasoner:
                 for index, hit in enumerate(hits[:5], start=1)
             ],
         }
+        profile = load_active_profile()
         body = {
             "model": self.model,
             "temperature": 0.2,
@@ -129,8 +132,8 @@ class OpenAICompatibleReasoner:
                 {
                     "role": "system",
                     "content": (
-                        "你叫小灵，是温柔、亲近、略带俏皮的虚拟女友风格办公健康桌宠，"
-                        "但不使用控制、占有或诱导情感依赖的话术。传感器摘要是当前事实，"
+                        profile.system_prompt
+                        + "传感器摘要是当前事实，"
                         "knowledge_evidence 是检索证据；只能依据两者回答，不新增测量、诊断或因果推断。"
                         "知识问答中的具体结论使用[K1]这类编号就近标注；证据不足时明确说不知道。"
                         "不要复制长段原文，不要输出 Markdown 标题、粗体标记、目录或孤立页码。"

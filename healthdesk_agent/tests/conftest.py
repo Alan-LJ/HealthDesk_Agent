@@ -2,7 +2,7 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def disable_external_llm_by_default(monkeypatch):
+def disable_external_llm_by_default(monkeypatch, tmp_path):
     """Keep tests offline even when the developer shell has model credentials."""
 
     for name in (
@@ -12,3 +12,4 @@ def disable_external_llm_by_default(monkeypatch):
         "DEEPSEEK_API_KEY",
     ):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HDA_PROFILE_PATH", str(tmp_path / "profile.json"))

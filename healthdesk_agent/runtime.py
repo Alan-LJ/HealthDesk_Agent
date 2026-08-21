@@ -14,6 +14,7 @@ from .reasoner import OpenAICompatibleReasoner
 from .repository import AgentRepository
 from .schemas import AgentFinalOutput, AgentRunResponse, FeatureEnvelope
 from .tools import HealthDeskTools
+from .user_profile import load_active_profile, personalize_text
 
 try:  # The fallback keeps core tests and offline setup usable before installation.
     from langgraph.graph import END, START, StateGraph
@@ -313,22 +314,24 @@ class HealthDeskRuntime:
 
     def _guardrail(self, value: dict[str, Any], task: str = "") -> dict[str, Any]:
         result = dict(value)
+        profile = load_active_profile()
         text = str(result["summary"])
         raw_knowledge = result.get("pet_action", {}).get("reason") == "knowledge_raw_chunks"
         if not raw_knowledge:
             for unsafe, replacement in self._UNSAFE_REPLACEMENTS.items():
                 text = text.replace(unsafe, replacement)
-        result["summary"] = text
+        result["summary"] = personalize_text(text, profile.pet_name)
         recommendations = []
         for item in result.get("recommendations", []):
             safe = str(item)
             for unsafe, replacement in self._UNSAFE_REPLACEMENTS.items():
                 safe = safe.replace(unsafe, replacement)
-            recommendations.append(safe)
+            recommendations.append(personalize_text(safe, profile.pet_name))
         result["recommendations"] = recommendations[:8]
         pet = dict(result["pet_action"])
         for unsafe, replacement in self._UNSAFE_REPLACEMENTS.items():
             pet["message"] = str(pet["message"]).replace(unsafe, replacement)
+        pet["message"] = personalize_text(str(pet["message"]), profile.pet_name)
         if "坐姿评分已连续" in task and "检索主题：" in task:
             thresholds = self.repository.get_thresholds()
             duration = thresholds.posture_reminder_duration_sec
@@ -338,7 +341,7 @@ class HealthDeskRuntime:
                     "emotion": "encouraging",
                     "animation": "stretch",
                     "message": (
-                        f"小灵提醒：坐姿评分连续 {duration_text}低于 "
+                        f"{profile.pet_name}提醒：坐姿评分连续 {duration_text}低于 "
                         f"{thresholds.posture_reminder_score} 分啦。"
                         "先暂停片刻、活动一下，再舒服地坐好吧～"
                     )[:72],

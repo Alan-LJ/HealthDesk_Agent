@@ -22,6 +22,13 @@ from .activity_state import (
     normalize_activity_state,
 )
 from .pet_environment import read_environment_variable
+from .profile_ui import show_profile_editor
+from .user_profile import (
+    UserProfile,
+    UserProfileStore,
+    default_profile,
+    personalize_text,
+)
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -31,7 +38,7 @@ PET_DATA_DIR = PROJECT_ROOT / "data" / "desktop_pet"
 CONFIG_PATH = PET_DATA_DIR / "config.json"
 CONFIG_EXAMPLE_PATH = APP_DIR / "assets" / "pet_config.example.json"
 TRANSPARENT_KEY = "#010203"
-CHAT_ROLE_LABELS = {"user": "你", "assistant": "小灵", "error": "连接失败"}
+CHAT_ROLE_LABELS = {"user": "你", "error": "连接失败"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,8 +163,13 @@ def load_config() -> dict[str, Any]:
 
 def save_config(config: dict[str, Any]) -> None:
     PET_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    persisted = dict(config)
+    # Persona data has its own per-Windows-user store and must not be copied
+    # back into the project-local legacy settings file.
+    persisted.pop("pet_name", None)
+    persisted.pop("system_prompt", None)
     CONFIG_PATH.write_text(
-        json.dumps(config, ensure_ascii=False, indent=2) + "\n",
+        json.dumps(persisted, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
 
@@ -175,7 +187,8 @@ class OpenAICompatibleClient:
         key_name = str(self.config.get("api_key_env", "DEEPSEEK_API_KEY")).strip()
         api_key = read_environment_variable(key_name)
         if not base_url or not model:
-            raise RuntimeError("请先在小灵设置中填写兼容模型接口和模型名。")
+            pet_name = str(self.config.get("pet_name") or "桌宠")
+            raise RuntimeError(f"请先在{pet_name}设置中填写兼容模型接口和模型名。")
         if not api_key:
             raise RuntimeError(f"没有找到环境变量 {key_name}。")
         url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
@@ -209,12 +222,20 @@ class CompanionPetBase:
 
     def __init__(self) -> None:
         self.config = load_config()
+        self.profile_store = UserProfileStore()
+        stored_profile = self.profile_store.load()
+        self.profile_needs_onboarding = stored_profile is None
+        self.profile = stored_profile or default_profile(note="等待完成首次设置")
+        self.config["pet_name"] = self.profile.pet_name
+        self.config["system_prompt"] = self.profile.system_prompt
         self.client = OpenAICompatibleClient(self.config)
         self.root = tk.Tk()
-        self.root.title("小灵 HealthDesk 健康桌宠")
+        self.root.title(f"{self.profile.pet_name} HealthDesk 健康桌宠")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.configure(bg=TRANSPARENT_KEY)
+        if self.profile_needs_onboarding:
+            self.root.withdraw()
         try:
             self.root.wm_attributes("-transparentcolor", TRANSPARENT_KEY)
         except tk.TclError:
@@ -281,6 +302,11 @@ class CompanionPetBase:
         self._schedule_activity_checkpoint()
         self._schedule_auto_hide()
 
+    @property
+    def pet_name(self) -> str:
+        profile = getattr(self, "profile", None)
+        return str(getattr(profile, "pet_name", None) or "小灵")
+
     def _load_frames(self) -> dict[str, list[tk.PhotoImage]]:
         if not ASSET_DIR.exists():
             raise RuntimeError(f"缺少桌宠帧目录：{ASSET_DIR}")
@@ -295,7 +321,10 @@ class CompanionPetBase:
 
     def _build_menu(self) -> None:
         self.menu = tk.Menu(self.root, tearoff=False)
-        self.menu.add_command(label="和小灵聊天", command=self.open_chat)
+        self.menu.add_command(
+            label=f"和{self.profile.pet_name}聊天", command=self.open_chat
+        )
+        self.chat_menu_index = int(self.menu.index("end"))
         self.menu.add_command(label="现在关心我一下", command=self.study_reminder)
         self.menu.add_separator()
         self.activity_menu = tk.Menu(self.menu, tearoff=False)
@@ -319,9 +348,54 @@ class CompanionPetBase:
         self.menu.add_cascade(label="活动状态", menu=self.activity_menu)
         self.menu.add_separator()
         self.menu.add_command(label="暂时隐身", command=self.hide_pet_now)
+        self.menu.add_command(
+            label="用户资料与桌宠风格…", command=self.open_profile_editor
+        )
         self.menu.add_command(label="设置", command=self.open_settings)
         self.menu.add_separator()
         self.menu.add_command(label="退出", command=self.exit_app)
+
+    def open_profile_editor(self, *, first_run: bool = False) -> None:
+        show_profile_editor(
+            self.root,
+            self.profile,
+            self.config,
+            self.profile_store,
+            self._apply_profile,
+            first_run=first_run,
+        )
+
+    def _apply_profile(self, profile: UserProfile) -> None:
+        """Apply a reviewed profile and discard chat context from the old persona."""
+
+        old_name = self.profile.pet_name
+        self.profile = profile
+        self.profile_needs_onboarding = False
+        self.config["pet_name"] = profile.pet_name
+        self.config["system_prompt"] = profile.system_prompt
+        self.client.update_config(self.config)
+        self.messages = [{"role": "system", "content": profile.system_prompt}]
+        self.root.title(f"{profile.pet_name} HealthDesk 健康桌宠")
+        self.menu.entryconfigure(
+            self.chat_menu_index,
+            label=f"和{profile.pet_name}聊天",
+        )
+        if self.chat_window is not None and self.chat_window.winfo_exists():
+            self.chat_window.destroy()
+        self.chat_window = None
+        self.chat_log = None
+        self.chat_entry = None
+        self.chat_send = None
+        self.root.deiconify()
+        self.root.after(
+            100,
+            lambda: self.show_bubble(
+                f"设置好了，我是{profile.pet_name}。以后会用你喜欢的方式陪伴你。",
+                5200,
+            ),
+        )
+        if old_name != profile.pet_name:
+            self._dock_geometry = None
 
     def _bind_events(self) -> None:
         self.canvas.bind("<Enter>", self._pet_pointer_enter)
@@ -677,11 +751,17 @@ class CompanionPetBase:
         if self.activity_mode != "work":
             feedback = activity_feedback(self.activity_mode)
             self.play_state(feedback.animation, feedback.seconds)
-            self.show_bubble(feedback.message, 5600)
+            self.show_bubble(
+                personalize_text(feedback.message, self.pet_name),
+                5600,
+            )
             return
         messages = self.config.get("reminder_messages") or ["陪我活动一下肩颈，再继续工作吧。"]
         self.play_state("jumping", 6)
-        self.show_bubble(str(random.choice(messages)), 7000)
+        self.show_bubble(
+            personalize_text(str(random.choice(messages)), self.pet_name),
+            7000,
+        )
 
     def _on_activity_change(self) -> None:
         new_mode = normalize_activity_state(self.activity_var.get())
@@ -708,7 +788,10 @@ class CompanionPetBase:
 
         feedback = activity_feedback(new_mode)
         self.play_state(feedback.animation, feedback.seconds)
-        self.show_bubble(feedback.message, 5600)
+        self.show_bubble(
+            personalize_text(feedback.message, self.pet_name),
+            5600,
+        )
         if new_mode == "work":
             self._schedule_next_reminder()
         self._refresh_activity_summary()
@@ -731,7 +814,7 @@ class CompanionPetBase:
 
         window = tk.Toplevel(self.root)
         self.activity_panel = window
-        window.title("小灵 · 今日活动状态")
+        window.title(f"{self.pet_name} · 今日活动状态")
         window.geometry("520x390")
         window.minsize(480, 350)
         window.attributes("-topmost", True)
@@ -845,7 +928,7 @@ class CompanionPetBase:
         if self.chat_log is None:
             return
         self.chat_log.configure(state="normal")
-        label = CHAT_ROLE_LABELS.get(tag, tag)
+        label = self.pet_name if tag == "assistant" else CHAT_ROLE_LABELS.get(tag, tag)
         self.chat_log.insert("end", f"{label}\n{text}\n\n", tag)
         self.chat_log.see("end")
         self.chat_log.configure(state="disabled")
@@ -888,4 +971,6 @@ class CompanionPetBase:
         self.root.destroy()
 
     def run(self) -> None:
+        if self.profile_needs_onboarding:
+            self.root.after_idle(lambda: self.open_profile_editor(first_run=True))
         self.root.mainloop()

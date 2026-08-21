@@ -6,6 +6,7 @@ their local acquisition processes and are never forwarded to an LLM.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable
@@ -23,6 +24,45 @@ class ToolDefinition:
     handler: Callable[..., dict[str, Any] | list[dict[str, Any]]]
 
 
+class ToolRegistry:
+    """Injectable semantic-tool registry with reversible registrations."""
+
+    def __init__(self) -> None:
+        self._definitions: dict[str, ToolDefinition] = {}
+        self._lock = threading.RLock()
+
+    def register(self, definition: ToolDefinition) -> Callable[[], None]:
+        if not definition.name:
+            raise ValueError("Tool name must not be empty")
+        with self._lock:
+            if definition.name in self._definitions:
+                raise ValueError(f"Tool already registered: {definition.name}")
+            self._definitions[definition.name] = definition
+
+        def dispose() -> None:
+            with self._lock:
+                if self._definitions.get(definition.name) is definition:
+                    self._definitions.pop(definition.name, None)
+
+        return dispose
+
+    def definitions(self) -> list[dict[str, str]]:
+        with self._lock:
+            values = tuple(self._definitions.values())
+        return [{"name": item.name, "description": item.description} for item in values]
+
+    def call(self, name: str, **arguments: Any) -> Any:
+        with self._lock:
+            definition = self._definitions.get(name)
+        if definition is None:
+            raise ValueError(f"Unknown tool: {name}")
+        return definition.handler(**arguments)
+
+    def names(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(self._definitions)
+
+
 class HealthDeskTools:
     """Expose a small set of health-domain tools, not one tool per BLE device."""
 
@@ -30,10 +70,15 @@ class HealthDeskTools:
         self,
         repository: AgentRepository,
         knowledge: "HealthKnowledgeService | None" = None,
+        registry: ToolRegistry | None = None,
+        *,
+        install_defaults: bool = True,
     ) -> None:
         self.repository = repository
         self.knowledge = knowledge
-        self._registry = {
+        self.registry = registry or ToolRegistry()
+        self._registration_disposers: list[Callable[[], None]] = []
+        defaults = {
             "get_health_snapshot": ToolDefinition(
                 "get_health_snapshot",
                 "获取最新的 Polar 派生生命体征、环境温湿度、本地坐姿评分和离屏距离。",
@@ -75,17 +120,26 @@ class HealthDeskTools:
                 self.search_health_knowledge,
             ),
         }
+        if install_defaults:
+            try:
+                for definition in defaults.values():
+                    self._registration_disposers.append(self.registry.register(definition))
+            except Exception:
+                while self._registration_disposers:
+                    self._registration_disposers.pop()()
+                raise
 
     def definitions(self) -> list[dict[str, str]]:
-        return [
-            {"name": item.name, "description": item.description}
-            for item in self._registry.values()
-        ]
+        return self.registry.definitions()
 
     def call(self, name: str, **arguments: Any) -> Any:
-        if name not in self._registry:
-            raise ValueError(f"Unknown tool: {name}")
-        return self._registry[name].handler(**arguments)
+        return self.registry.call(name, **arguments)
+
+    def close(self) -> None:
+        """Undo registrations owned by this tool facade."""
+
+        while self._registration_disposers:
+            self._registration_disposers.pop()()
 
     @staticmethod
     def _age_seconds(feature: dict[str, Any] | None) -> float | None:

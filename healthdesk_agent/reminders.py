@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from .schemas import AgentThresholds, FeatureEnvelope
+from .user_profile import DEFAULT_PET_NAME, normalize_pet_name
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,7 +33,7 @@ class HealthReminderTrigger:
         return (
             f"坐姿评分已连续 {duration} 秒低于 {self.threshold:g} 分，"
             f"当前为 {self.value:g} 分。请先检索办公健康知识库，"
-            "再生成一句简洁、温和、不作医疗诊断的小灵坐姿提醒。"
+            "再生成一句简洁、温和、不作医疗诊断的桌宠坐姿提醒。"
             f"检索主题：{self.knowledge_query}。"
         )
 
@@ -150,11 +151,16 @@ class PostureReminderMonitor:
                 self._windows.pop(sensor_id, None)
 
 
-def compact_posture_message(candidate: str, trigger: HealthReminderTrigger) -> str:
+def compact_posture_message(
+    candidate: str,
+    trigger: HealthReminderTrigger,
+    pet_name: str = DEFAULT_PET_NAME,
+) -> str:
     """Keep proactive copy brief while preserving the required observation."""
 
+    name = normalize_pet_name(pet_name)
     fallback = (
-        "小灵提醒：坐姿评分连续 1 分钟低于 80 分啦。"
+        f"{name}提醒：坐姿评分连续 1 分钟低于 80 分啦。"
         "先暂停片刻、活动一下，再舒服地坐好吧～"
     )
     value = " ".join(str(candidate or "").split()).strip()
@@ -164,7 +170,7 @@ def compact_posture_message(candidate: str, trigger: HealthReminderTrigger) -> s
         return value
     if trigger.threshold != 80 or round(trigger.required_duration_sec) != 60:
         return (
-            f"小灵提醒：坐姿评分已连续 {max(1, round(trigger.required_duration_sec))} 秒"
+            f"{name}提醒：坐姿评分已连续 {max(1, round(trigger.required_duration_sec))} 秒"
             f"低于 {trigger.threshold:g} 分。先暂停片刻、活动一下，再重新坐好吧～"
         )[:72]
     return fallback

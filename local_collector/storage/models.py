@@ -99,7 +99,7 @@ class EnvironmentReading(CollectorModel):
     source: str = "ble_environment"
     device_name: str | None = None
     device_address: str | None = None
-    temperature_c: float | None = Field(default=None, ge=-100.0, le=200.0)
+    temperature_c: float | None = Field(default=None, ge=-100.0, le=500.0)
     humidity_percent: float | None = Field(default=None, ge=0.0, le=100.0)
     signal_quality: Literal["unknown", "low", "medium", "high"] = "unknown"
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)

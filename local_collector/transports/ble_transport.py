@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import threading
+import time
 from concurrent.futures import Future
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -13,10 +16,7 @@ from ..parsers.environmental_sensing_parser import (
     ENVIRONMENTAL_SENSING_SERVICE_UUID,
     HUMIDITY_UUID,
     TEMPERATURE_UUID,
-    parse_humidity,
-    parse_temperature,
 )
-from ..parsers.polar_h10_parser import parse_heart_rate_measurement
 from ..parsers.polar_verity_parser import (
     MEASUREMENT_PPG,
     MEASUREMENT_PPI,
@@ -34,11 +34,16 @@ from ..parsers.polar_verity_parser import (
     build_start_sdk_mode,
     build_stop_measurement,
     build_stop_sdk_mode,
-    parse_control_point_response,
-    parse_pmd_data,
     parse_settings,
     select_stream_settings,
 )
+from ..plugins.builtin_ble import BuiltinBleCapabilities, build_builtin_ble_capabilities
+from ..protocols.advertisements import (
+    BleAdvertisementFrame,
+    DecodedAdvertisementFeature,
+    DecoderRegistry,
+)
+from ..protocols.gatt import GattDecodeContext, GattDecoderRegistry
 from ..services.environment_aggregator import EnvironmentAggregator
 from ..services.vital_aggregator import VitalAggregator
 from ..storage.db import SQLiteStorage
@@ -177,12 +182,34 @@ class BLETransport(BaseTransport):
         event_bus=None,
         environment_aggregator: EnvironmentAggregator | None = None,
         environment_poll_sec: float = 10.0,
+        advertisement_decoders: DecoderRegistry | None = None,
+        gatt_decoders: GattDecoderRegistry | None = None,
+        capability_profile: str | None = None,
+        install_builtin_plugins: bool = True,
     ) -> None:
         super().__init__(event_bus)
         self.storage = storage
         self.aggregator = aggregator
         self.environment_aggregator = environment_aggregator or EnvironmentAggregator()
         self.environment_poll_sec = max(1.0, float(environment_poll_sec))
+        self.capability_profile = (
+            capability_profile or os.getenv("HDA_CAPABILITY_PROFILE") or "polar-office"
+        )
+        self._builtin_capabilities: BuiltinBleCapabilities | None = None
+        if install_builtin_plugins:
+            self._builtin_capabilities = build_builtin_ble_capabilities(
+                self.capability_profile,
+                advertisement_decoders=advertisement_decoders,
+                gatt_decoders=gatt_decoders,
+            )
+            self.advertisement_decoders = self._builtin_capabilities.advertisement_decoders
+            self.gatt_decoders = self._builtin_capabilities.gatt_decoders
+            self.auto_characteristics = self._builtin_capabilities.auto_characteristics
+        else:
+            self.advertisement_decoders = advertisement_decoders or DecoderRegistry()
+            self.gatt_decoders = gatt_decoders or GattDecoderRegistry()
+            self.auto_characteristics = frozenset(AUTO_CHARACTERISTICS)
+        self._advertisement_dedupe: dict[tuple[str, str, str], tuple[str, float]] = {}
         self._loop = asyncio.new_event_loop()
         self._loop_thread = threading.Thread(target=self._run_loop, name="collector-ble-loop", daemon=True)
         self._connections: dict[str, _BleConnection] = {}
@@ -190,6 +217,7 @@ class BLETransport(BaseTransport):
         self._connections_lock = threading.RLock()
         self._scan_devices: dict[str, Any] = {}
         self._scan_info: dict[str, BleDeviceInfo] = {}
+        self._advertisement_scanner: Any | None = None
         self._loop_thread.start()
 
     def _run_loop(self) -> None:
@@ -214,15 +242,76 @@ class BLETransport(BaseTransport):
     def known_devices(self) -> list[dict[str, Any]]:
         return self.storage.known_ble_devices()
 
-    def scan(self, timeout: float = 5.0, stop_on_known: bool = True) -> list[BleDeviceInfo]:
-        safe_timeout = max(1.0, min(float(timeout), 30.0))
-        return self._submit(self._scan(safe_timeout, stop_on_known)).result(timeout=safe_timeout + 5)
+    def _handle_advertisement_feature(
+        self, decoded: DecodedAdvertisementFeature
+    ) -> None:
+        """Persist normalized broadcast facts and feed existing semantic events."""
 
-    async def _scan(self, timeout: float, stop_on_known: bool) -> list[BleDeviceInfo]:
+        feature = decoded.feature
+        stable_payload = dict(feature.payload)
+        stable_payload.pop("last_update_time", None)
+        fingerprint = json.dumps(stable_payload, sort_keys=True, separators=(",", ":"))
+        key = (decoded.decoder_id, feature.sensor_id, feature.sensor_kind)
+        now = time.monotonic()
+        previous = self._advertisement_dedupe.get(key)
+        if previous and previous[0] == fingerprint and now - previous[1] < 30.0:
+            return
+        self._advertisement_dedupe[key] = (fingerprint, now)
+
+        timestamp = feature.observed_at.isoformat()
+        self.storage.insert_sensor_sample(
+            SensorSample(
+                source_type="ble_advertisement",
+                sensor_type=feature.sensor_kind,
+                timestamp=timestamp,
+                value_json={
+                    **feature.payload,
+                    "sensor_id": feature.sensor_id,
+                    "decoder_id": decoded.decoder_id,
+                    "schema_version": feature.schema_version,
+                },
+                confidence=feature.confidence,
+                quality=feature.quality,
+            )
+        )
+        self.events.emit("feature", feature)
+        if feature.sensor_kind == "environment":
+            reading = self.environment_aggregator.update(
+                temperature_c=feature.payload.get("temperature_c"),
+                humidity_percent=feature.payload.get("humidity_percent"),
+                device_name=feature.payload.get("device_name"),
+                device_address=feature.payload.get("device_address"),
+                at=feature.observed_at.timestamp(),
+            )
+            self.events.emit("environment", reading)
+
+    @property
+    def advertisement_monitoring(self) -> bool:
+        return self._advertisement_scanner is not None
+
+    def scan(
+        self,
+        timeout: float = 5.0,
+        stop_on_known: bool = True,
+        *,
+        keep_advertisement_monitoring: bool = False,
+    ) -> list[BleDeviceInfo]:
+        safe_timeout = max(1.0, min(float(timeout), 30.0))
+        return self._submit(
+            self._scan(safe_timeout, stop_on_known, keep_advertisement_monitoring)
+        ).result(timeout=safe_timeout + 5)
+
+    async def _scan(
+        self,
+        timeout: float,
+        stop_on_known: bool,
+        keep_advertisement_monitoring: bool,
+    ) -> list[BleDeviceInfo]:
         try:
             from bleak import BleakScanner
         except ImportError as exc:
             raise RuntimeError("缺少 bleak，请先安装 requirements.txt") from exc
+        await self._stop_advertisement_monitor()
         known_records = self.storage.known_ble_devices()
         known_by_address = {str(item["address"]): item for item in known_records}
         known_names = {str(item.get("name") or "").casefold() for item in known_records if item.get("name")}
@@ -231,6 +320,24 @@ class BLETransport(BaseTransport):
 
         def detection_callback(device: Any, advertisement: Any) -> None:
             info = device_info_from_scan(device, advertisement)
+            frame = BleAdvertisementFrame.from_scan(device, advertisement)
+            outcome = self.advertisement_decoders.decode(frame)
+            self.events.emit("advertisement", outcome)
+            for error in outcome.errors:
+                self.log.warning(
+                    "BLE advertisement decoder %s failed during %s: %s",
+                    error.decoder_id,
+                    error.stage,
+                    error.message,
+                )
+            for decoded in outcome.features:
+                try:
+                    self._handle_advertisement_feature(decoded)
+                except Exception:
+                    self.log.exception(
+                        "Failed to persist advertisement feature from %s",
+                        decoded.decoder_id,
+                    )
             known = known_by_address.get(info.address)
             matched_name = info.name.casefold() in known_names
             if known or matched_name:
@@ -257,7 +364,10 @@ class BLETransport(BaseTransport):
             else:
                 await asyncio.sleep(timeout)
         finally:
-            await scanner.stop()
+            if keep_advertisement_monitoring:
+                self._advertisement_scanner = scanner
+            else:
+                await scanner.stop()
 
         result = list(seen.values())
         seen_addresses = set(seen)
@@ -282,8 +392,21 @@ class BLETransport(BaseTransport):
         self.events.emit("devices", [asdict(device) for device in result])
         live_count = sum(1 for device in result if device.available)
         suffix = "，已命中历史设备并提前结束" if stopped_early else ""
+        if keep_advertisement_monitoring:
+            suffix += "；广播数据监听已保持"
         self._status("idle", f"扫描完成：发现 {live_count} 个在线设备{suffix}")
         return result
+
+    def stop_advertisement_monitor(self, timeout: float = 10.0) -> None:
+        if not self._loop.is_running():
+            return
+        self._submit(self._stop_advertisement_monitor()).result(timeout=timeout)
+
+    async def _stop_advertisement_monitor(self) -> None:
+        scanner = self._advertisement_scanner
+        self._advertisement_scanner = None
+        if scanner is not None:
+            await scanner.stop()
 
     def connect(
         self,
@@ -348,7 +471,7 @@ class BLETransport(BaseTransport):
         self._emit_connections()
 
         for item in connection.characteristics:
-            if item.uuid not in AUTO_CHARACTERISTICS:
+            if item.uuid not in self.auto_characteristics:
                 continue
             can_notify = "notify" in item.properties or "indicate" in item.properties
             if can_notify:
@@ -503,7 +626,17 @@ class BLETransport(BaseTransport):
                 if remaining <= 0:
                     raise TimeoutError("等待 Polar PMD Control Point 响应超时")
                 payload = await asyncio.wait_for(connection.pmd_response_queue.get(), remaining)
-                response = parse_control_point_response(payload)
+                decoded = self.gatt_decoders.decode(
+                    GattDecodeContext(
+                        device_address=connection.address,
+                        device_name=connection.name,
+                        characteristic_uuid=PMD_CONTROL_POINT_UUID,
+                        payload=payload,
+                    )
+                )
+                if decoded is None or not isinstance(decoded.native, PmdControlPointResponse):
+                    raise RuntimeError("Polar PMD Control Point decoder is not available")
+                response = decoded.native
                 if response.opcode != expected_opcode or response.measurement_type != expected_measurement:
                     continue
                 response.require_success(allow_already_in_state=allow_already_in_state)
@@ -642,40 +775,23 @@ class BLETransport(BaseTransport):
         parser_name = "raw_bytes"
         pmd_frame: PmdPpgFrame | PmdPpiFrame | None = None
         pmd_response: PmdControlPointResponse | None = None
-        if normalized_uuid == HEART_RATE_MEASUREMENT_UUID:
-            parsed = parse_heart_rate_measurement(payload)
-            parser_name = "ble_heart_rate_measurement"
-        elif normalized_uuid == TEMPERATURE_UUID:
-            parsed = {"temperature_c": parse_temperature(payload)}
-            parser_name = "ble_ess_temperature"
-        elif normalized_uuid == HUMIDITY_UUID:
-            parsed = {"humidity_percent": parse_humidity(payload)}
-            parser_name = "ble_ess_humidity"
-        elif normalized_uuid == PMD_CONTROL_POINT_UUID:
-            pmd_response = parse_control_point_response(payload)
-            parsed = {
-                "opcode": pmd_response.opcode,
-                "measurement_type": pmd_response.measurement_type,
-                "status": pmd_response.status,
-                "more": pmd_response.more,
-                "parameters_hex": pmd_response.parameters.hex(),
-            }
-            parser_name = "polar_verity_pmd_control_point"
-        elif normalized_uuid == PMD_DATA_UUID:
-            selected = connection.pmd_settings.get(MEASUREMENT_PPG, {}) if connection else {}
-            sample_rate = selected.get(SETTING_SAMPLE_RATE, 55)
-            pmd_frame = parse_pmd_data(payload, sample_rate_hz=sample_rate)
-            if isinstance(pmd_frame, PmdPpgFrame):
-                parsed = summarize_ppg_frame(pmd_frame)
-            else:
-                parsed = {
-                    "measurement": "ppi",
-                    "pmd_timestamp_ns": pmd_frame.timestamp_ns,
-                    "sample_count": len(pmd_frame.samples),
-                    "heart_rate_bpm": pmd_frame.samples[-1].heart_rate_bpm if pmd_frame.samples else None,
-                    "pp_intervals_ms": [sample.pp_interval_ms for sample in pmd_frame.samples],
-                }
-            parser_name = "polar_verity_pmd_data"
+        selected = connection.pmd_settings.get(MEASUREMENT_PPG, {}) if connection else {}
+        decoded = self.gatt_decoders.decode(
+            GattDecodeContext(
+                device_address=address,
+                device_name=device_name,
+                characteristic_uuid=normalized_uuid,
+                payload=payload,
+                sample_rate_hz=selected.get(SETTING_SAMPLE_RATE, 55),
+            )
+        )
+        if decoded is not None:
+            parsed = decoded.parsed
+            parser_name = decoded.parser_name
+            if isinstance(decoded.native, PmdControlPointResponse):
+                pmd_response = decoded.native
+            elif isinstance(decoded.native, (PmdPpgFrame, PmdPpiFrame)):
+                pmd_frame = decoded.native
 
         timestamp = utc_now_iso()
         packet = RawPacket(
@@ -853,12 +969,17 @@ class BLETransport(BaseTransport):
                 self.log.exception("BLE disconnect failed for %s", address)
 
     def stop(self) -> None:
-        if not self._loop.is_running():
-            return
-        try:
-            self.disconnect_all()
-        except Exception:
-            self.log.exception("BLE disconnect failed")
-        self._loop.call_soon_threadsafe(self._loop.stop)
-        if self._loop_thread is not threading.current_thread():
-            self._loop_thread.join(timeout=3)
+        if self._loop.is_running():
+            try:
+                self.stop_advertisement_monitor()
+            except Exception:
+                self.log.exception("BLE advertisement monitor stop failed")
+            try:
+                self.disconnect_all()
+            except Exception:
+                self.log.exception("BLE disconnect failed")
+            self._loop.call_soon_threadsafe(self._loop.stop)
+            if self._loop_thread is not threading.current_thread():
+                self._loop_thread.join(timeout=3)
+        if self._builtin_capabilities is not None:
+            self._builtin_capabilities.close()

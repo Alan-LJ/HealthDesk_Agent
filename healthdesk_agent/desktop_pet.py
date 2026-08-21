@@ -25,7 +25,6 @@ from typing import Any, Callable
 from tkinter import messagebox, ttk
 
 from .companion import (
-    CHAT_ROLE_LABELS,
     CompanionPetBase,
     PROJECT_ROOT,
     calculate_bubble_placement,
@@ -38,6 +37,7 @@ from .posture import (
     PostureSnapshot,
     discover_cameras,
 )
+from .user_profile import UserProfile, load_active_profile
 
 
 _INSTANCE_MUTEX: int | None = None
@@ -356,6 +356,7 @@ class HealthDeskPet(CompanionPetBase):
     """Xiao Ling companion driven by Polar, environment and posture facts."""
 
     def __init__(self, api_url: str | None = None) -> None:
+        self._runtime_services_started = False
         self.agent_stop_event = threading.Event()
         self.agent_actions: queue.Queue[tuple[PetAction, bool]] = queue.Queue()
         self.agent_ui_callbacks: queue.Queue[
@@ -397,6 +398,13 @@ class HealthDeskPet(CompanionPetBase):
             value=bool(self.config.get("posture_enabled", False))
         )
         self._augment_menu()
+        if not self.profile_needs_onboarding:
+            self._start_runtime_services()
+
+    def _start_runtime_services(self) -> None:
+        if self._runtime_services_started:
+            return
+        self._runtime_services_started = True
         self._start_agent_listener()
         self.root.after(100, self._poll_agent_events)
         self.root.after(
@@ -409,6 +417,10 @@ class HealthDeskPet(CompanionPetBase):
         )
         if self.posture_enabled_var.get():
             self.root.after(1000, self._start_posture)
+
+    def _apply_profile(self, profile: UserProfile) -> None:
+        super()._apply_profile(profile)
+        self._start_runtime_services()
 
     def _augment_menu(self) -> None:
         health_menu = tk.Menu(self.menu, tearoff=False)
@@ -641,7 +653,7 @@ class HealthDeskPet(CompanionPetBase):
 
         window = tk.Toplevel(self.root)
         self.health_panel = window
-        window.title("小灵 · 实时健康指标")
+        window.title(f"{self.pet_name} · 实时健康指标")
         window.geometry("680x530")
         window.minsize(620, 500)
         window.attributes("-topmost", True)
@@ -893,7 +905,7 @@ class HealthDeskPet(CompanionPetBase):
         reference = float(self.config.get("screen_distance_reference_cm", 60.0))
         self.show_bubble(
             f"请正对屏幕自然正坐，并保持约 {reference:g} cm。"
-            "小灵会同时校准坐姿和双眼虹膜距离。",
+            f"{self.pet_name}会同时校准坐姿和双眼虹膜距离。",
             6500,
         )
 
@@ -994,7 +1006,7 @@ class HealthDeskPet(CompanionPetBase):
             return
         window = tk.Toplevel(self.root)
         self.posture_panel = window
-        window.title("小灵 · 本地坐姿评估")
+        window.title(f"{self.pet_name} · 本地坐姿评估")
         window.geometry("720x680")
         window.minsize(620, 590)
         window.attributes("-topmost", True)
@@ -1191,7 +1203,7 @@ class HealthDeskPet(CompanionPetBase):
             return
         window = tk.Toplevel(self.root)
         self.chat_window = window
-        window.title("和小灵聊健康与工作")
+        window.title(f"和{self.pet_name}聊健康与工作")
         window.geometry("520x600")
         window.minsize(440, 480)
         window.attributes("-topmost", True)
@@ -1203,7 +1215,7 @@ class HealthDeskPet(CompanionPetBase):
         header.grid(row=0, column=0, sticky="ew")
         tk.Label(
             header,
-            text="小灵 · HealthDesk",
+            text=f"{self.pet_name} · HealthDesk",
             bg="#0c4a6e",
             fg="white",
             font=("Microsoft YaHei UI", 13, "bold"),
@@ -1458,7 +1470,7 @@ class HealthDeskPet(CompanionPetBase):
 
     def open_settings(self) -> None:
         window = tk.Toplevel(self.root)
-        window.title("小灵 HealthDesk 设置")
+        window.title(f"{self.pet_name} HealthDesk 设置")
         window.geometry("660x650")
         window.minsize(600, 580)
         window.attributes("-topmost", True)
@@ -1541,7 +1553,7 @@ class HealthDeskPet(CompanionPetBase):
         )
         ttk.Label(
             base_tab,
-            text="隐身后仅保留屏幕边缘的细条热区；提醒出现时会自动唤醒小灵。",
+            text=f"隐身后仅保留屏幕边缘的细条热区；提醒出现时会自动唤醒{self.pet_name}。",
             foreground="#475569",
             wraplength=500,
         ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(4, 0))
@@ -1558,7 +1570,7 @@ class HealthDeskPet(CompanionPetBase):
         add_entry(environment_tab, 3, "舒适湿度上限（%RH）", "environment_humidity_high_percent", 60.0)
         ttk.Label(
             environment_tab,
-            text="超出舒适区时，小灵只给出办公环境调整建议，不进行疾病判断。",
+            text=f"超出舒适区时，{self.pet_name}只给出办公环境调整建议，不进行疾病判断。",
             foreground="#475569",
             wraplength=500,
         ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(18, 0))
@@ -1603,7 +1615,7 @@ class HealthDeskPet(CompanionPetBase):
         ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(12, 4))
         ttk.Checkbutton(
             posture_tab,
-            text="启动小灵时自动开启坐姿评估",
+            text=f"启动{self.pet_name}时自动开启坐姿评估",
             variable=posture_auto_var,
         ).grid(row=7, column=0, columnspan=2, sticky="w", pady=4)
         ttk.Label(
@@ -1789,10 +1801,11 @@ class HealthDeskPet(CompanionPetBase):
 
 def main() -> None:
     if not _acquire_desktop_pet_instance():
+        pet_name = load_active_profile().pet_name
         if os.name == "nt":
             ctypes.windll.user32.MessageBoxW(
                 None,
-                "小灵已经在运行。请使用当前桌宠窗口，避免重复进程占用摄像头。",
+                f"{pet_name}已经在运行。请使用当前桌宠窗口，避免重复进程占用摄像头。",
                 "HealthDesk Agent",
                 0x40,
             )
@@ -1801,7 +1814,7 @@ def main() -> None:
     try:
         HealthDeskPet(api_url).run()
     except (tk.TclError, RuntimeError) as exc:
-        print(f"小灵 HealthDesk 桌宠启动失败：{exc}")
+        print(f"{load_active_profile().pet_name} HealthDesk 桌宠启动失败：{exc}")
 
 
 if __name__ == "__main__":

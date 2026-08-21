@@ -44,7 +44,7 @@ class EnvironmentPayload(StrictModel):
     source: str = "ble_environment"
     device_name: str | None = None
     device_address: str | None = None
-    temperature_c: float | None = Field(default=None, ge=-100, le=200)
+    temperature_c: float | None = Field(default=None, ge=-100, le=500)
     humidity_percent: float | None = Field(default=None, ge=0, le=100)
     signal_quality: QualityLevel = "unknown"
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
@@ -103,6 +103,15 @@ class SensorHealthPayload(StrictModel):
     battery_percent: int | None = Field(default=None, ge=0, le=100)
     rssi: int | None = Field(default=None, ge=-150, le=20)
     error: str | None = None
+    recording_active: bool | None = None
+    alarm_flags: list[
+        Literal[
+            "temperature_high",
+            "temperature_low",
+            "humidity_high",
+            "humidity_low",
+        ]
+    ] = Field(default_factory=list, max_length=4)
 
 
 PAYLOAD_MODELS = {

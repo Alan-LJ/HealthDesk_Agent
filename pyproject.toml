@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "healthdesk-agent"
-version = "0.5.0"
+version = "0.6.0"
 description = "Office-health Agent MVP with Polar, BLE environment, posture, local RAG and Xiao Ling"
 readme = "README.md"
 requires-python = ">=3.10"

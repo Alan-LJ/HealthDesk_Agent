@@ -680,7 +680,11 @@ class MainWindow(QMainWindow):
         self.scan_button.setText("扫描中（最多 5 秒）…")
         self.ble_status.setText("● 正在快速查找历史设备…" if stop_on_known else "● 正在扫描新设备…")
         worker = self._run_task(
-            lambda: self.ble.scan(5, stop_on_known=stop_on_known),
+            lambda: self.ble.scan(
+                5,
+                stop_on_known=stop_on_known,
+                keep_advertisement_monitoring=True,
+            ),
             None,
             "BLE 扫描失败",
         )
