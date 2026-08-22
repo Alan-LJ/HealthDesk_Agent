@@ -146,11 +146,12 @@ def calculate_bubble_placement(
     return x, above_y, "above"
 
 
-def load_config() -> dict[str, Any]:
+def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
+    path = Path(config_path).resolve() if config_path is not None else CONFIG_PATH
     defaults = json.loads(CONFIG_EXAMPLE_PATH.read_text(encoding="utf-8"))
-    if CONFIG_PATH.exists():
+    if path.exists():
         try:
-            current = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            current = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(current, dict):
                 defaults.update(current)
         except (OSError, json.JSONDecodeError):
@@ -161,14 +162,18 @@ def load_config() -> dict[str, Any]:
     return defaults
 
 
-def save_config(config: dict[str, Any]) -> None:
-    PET_DATA_DIR.mkdir(parents=True, exist_ok=True)
+def save_config(
+    config: dict[str, Any],
+    config_path: str | Path | None = None,
+) -> None:
+    path = Path(config_path).resolve() if config_path is not None else CONFIG_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
     persisted = dict(config)
     # Persona data has its own per-Windows-user store and must not be copied
     # back into the project-local legacy settings file.
     persisted.pop("pet_name", None)
     persisted.pop("system_prompt", None)
-    CONFIG_PATH.write_text(
+    path.write_text(
         json.dumps(persisted, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
@@ -795,15 +800,22 @@ class CompanionPetBase:
         if new_mode == "work":
             self._schedule_next_reminder()
         self._refresh_activity_summary()
+        self.on_activity_context_updated()
 
     def _schedule_activity_checkpoint(self) -> None:
         if self._exiting:
             return
         self.activity_tracker.checkpoint()
+        self.on_activity_context_updated()
         self._activity_checkpoint_after_id = self.root.after(
             30_000,
             self._schedule_activity_checkpoint,
         )
+
+    def on_activity_context_updated(self) -> None:
+        """Extension hook for editions that publish context to an Agent."""
+
+        return
 
     def open_activity_summary(self) -> None:
         if self.activity_panel is not None and self.activity_panel.winfo_exists():

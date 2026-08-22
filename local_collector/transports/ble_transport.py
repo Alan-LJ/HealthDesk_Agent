@@ -470,6 +470,16 @@ class BLETransport(BaseTransport):
         self.events.emit("gatt", [asdict(item) for item in connection.characteristics])
         self._emit_connections()
 
+        if any(
+            item.uuid in {TEMPERATURE_UUID, HUMIDITY_UUID}
+            for item in connection.characteristics
+        ):
+            self.environment_aggregator.begin_point_measurement(
+                str(session_id),
+                device_name=device_name,
+                device_address=address,
+            )
+
         for item in connection.characteristics:
             if item.uuid not in self.auto_characteristics:
                 continue
@@ -566,6 +576,32 @@ class BLETransport(BaseTransport):
         if normalized_uuid in connection.subscriptions:
             await connection.client.stop_notify(characteristic_uuid)
             connection.subscriptions.discard(normalized_uuid)
+
+    async def _restart_standard_heart_rate_subscription(
+        self,
+        connection: _BleConnection,
+    ) -> bool:
+        """Rewrite the Heart Rate CCCD after PMD releases the optical sensor."""
+
+        characteristic = next(
+            (
+                item
+                for item in connection.characteristics
+                if item.uuid == HEART_RATE_MEASUREMENT_UUID
+                and ("notify" in item.properties or "indicate" in item.properties)
+            ),
+            None,
+        )
+        if characteristic is None:
+            return False
+
+        if HEART_RATE_MEASUREMENT_UUID in connection.subscriptions:
+            try:
+                await connection.client.stop_notify(HEART_RATE_MEASUREMENT_UUID)
+            finally:
+                connection.subscriptions.discard(HEART_RATE_MEASUREMENT_UUID)
+        await self._subscribe(HEART_RATE_MEASUREMENT_UUID, connection.address)
+        return True
 
     def start_polar_stream(
         self,
@@ -725,6 +761,7 @@ class BLETransport(BaseTransport):
             if normalized not in mapping:
                 raise ValueError("Polar stream_type 仅支持 ppg 或 ppi")
             targets = [mapping[normalized]]
+        stopped_measurements: list[int] = []
         for measurement_type in targets:
             if measurement_type not in connection.pmd_active_streams:
                 continue
@@ -735,21 +772,48 @@ class BLETransport(BaseTransport):
             )
             connection.pmd_active_streams.discard(measurement_type)
             connection.pmd_settings.pop(measurement_type, None)
-        if disable_sdk_mode and connection.pmd_sdk_mode:
+            stopped_measurements.append(measurement_type)
+        if disable_sdk_mode and connection.pmd_sdk_mode and not connection.pmd_active_streams:
             await self._pmd_command(
                 connection,
                 build_stop_sdk_mode(),
                 allow_already_in_state=True,
             )
             connection.pmd_sdk_mode = False
+
+        heart_rate_subscription_restarted = False
+        if not connection.pmd_active_streams:
+            trend = self.aggregator.resume_heart_rate_stream()
+            self.events.emit("vital_trend", trend)
+            try:
+                heart_rate_subscription_restarted = (
+                    await self._restart_standard_heart_rate_subscription(connection)
+                )
+            except Exception as exc:
+                self.log.warning(
+                    "Standard heart-rate subscription restart failed after PMD stop: %s",
+                    exc,
+                )
+                self._status(
+                    "subscription_warning",
+                    "PMD 已停止，但标准心率订阅恢复失败；可断开并重新连接 Verity Sense",
+                )
+
+        still_streaming = bool(connection.pmd_active_streams)
         result = {
             "device_address": connection.address,
             "stream_type": stream_type or "all",
             "sdk_mode": connection.pmd_sdk_mode,
-            "status": "stopped",
+            "stopped_measurements": stopped_measurements,
+            "active_measurements": sorted(connection.pmd_active_streams),
+            "heart_rate_subscription_restarted": heart_rate_subscription_restarted,
+            "status": "streaming" if still_streaming else "stopped",
         }
         self.events.emit("polar_stream_status", result)
-        self._status("polar_stream_stopped", "Verity Sense PMD 数据流已停止")
+        if still_streaming:
+            self._status("polar_streaming", "仍有 Verity Sense PMD 数据流正在运行")
+        else:
+            self._status("polar_stream_stopped", "Verity Sense PMD 数据流已停止；正在恢复标准心率")
         return result
 
     async def _poll_characteristic(self, address: str, characteristic_uuid: str) -> None:
@@ -943,6 +1007,7 @@ class BLETransport(BaseTransport):
                 humidity_percent=parsed.get("humidity_percent"),
                 device_name=device_name,
                 device_address=address,
+                measurement_session_id=str(session_id) if session_id is not None else None,
             )
             self.events.emit("environment", reading)
 

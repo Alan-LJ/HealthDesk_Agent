@@ -7,9 +7,9 @@ import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
-from .schemas import AgentFinalOutput, AgentThresholds, FeatureEnvelope
+from .schemas import AgentFinalOutput, AgentThresholds, FeatureEnvelope, UserFeedback
 
 
 SCHEMA = """
@@ -49,8 +49,26 @@ CREATE TABLE IF NOT EXISTS settings (
     value_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS user_feedback (
+    feedback_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    trigger TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_feature_kind_time ON feature_events(sensor_kind, observed_at);
+CREATE INDEX IF NOT EXISTS idx_feedback_user_time ON user_feedback(user_id, observed_at);
 """
+
+
+FEATURE_KINDS = {
+    "ppg_vital",
+    "environment",
+    "posture",
+    "activity_context",
+    "sensor_health",
+}
 
 
 class AgentRepository:
@@ -123,6 +141,57 @@ class AgentRepository:
             ).fetchone()
         return self._row_to_feature(row)
 
+    def latest_before(
+        self,
+        sensor_kind: str,
+        before: datetime,
+    ) -> dict[str, Any] | None:
+        if sensor_kind not in FEATURE_KINDS:
+            raise ValueError(f"Unsupported sensor kind: {sensor_kind}")
+        boundary = self._utc_iso(before)
+        with self._lock:
+            row = self._connection.execute(
+                """SELECT * FROM feature_events
+                   WHERE sensor_kind=? AND observed_at<?
+                   ORDER BY observed_at DESC LIMIT 1""",
+                (sensor_kind, boundary),
+            ).fetchone()
+        return self._row_to_feature(row)
+
+    def feature_range(
+        self,
+        started_at: datetime,
+        ended_at: datetime,
+        sensor_kinds: Sequence[str] | None = None,
+        *,
+        limit: int = 100000,
+    ) -> list[dict[str, Any]]:
+        """Return trusted feature events in ascending event-time order."""
+
+        start = self._utc_iso(started_at)
+        end = self._utc_iso(ended_at)
+        if end <= start:
+            raise ValueError("ended_at must be after started_at")
+        kinds = tuple(dict.fromkeys(sensor_kinds or ()))
+        unsupported = set(kinds) - FEATURE_KINDS
+        if unsupported:
+            raise ValueError(f"Unsupported sensor kinds: {', '.join(sorted(unsupported))}")
+        safe_limit = max(1, min(int(limit), 100000))
+        parameters: list[Any] = [start, end]
+        kind_clause = ""
+        if kinds:
+            kind_clause = f" AND sensor_kind IN ({','.join('?' for _ in kinds)})"
+            parameters.extend(kinds)
+        parameters.append(safe_limit)
+        with self._lock:
+            rows = self._connection.execute(
+                f"""SELECT * FROM feature_events
+                    WHERE observed_at>=? AND observed_at<?{kind_clause}
+                    ORDER BY observed_at ASC, id ASC LIMIT ?""",
+                tuple(parameters),
+            ).fetchall()
+        return [self._row_to_feature(row) for row in rows if row is not None]
+
     def current_features(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._connection.execute(
@@ -184,6 +253,49 @@ class AgentRepository:
             )
             self._connection.commit()
 
+    def save_user_feedback(self, feedback: UserFeedback) -> str:
+        observed_at = self._utc_iso(feedback.observed_at)
+        payload = feedback.model_dump(mode="json")
+        payload["observed_at"] = observed_at
+        with self._lock:
+            self._connection.execute(
+                """INSERT INTO user_feedback(
+                    feedback_id, user_id, observed_at, trigger, payload_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    feedback.feedback_id,
+                    feedback.user_id,
+                    observed_at,
+                    feedback.trigger,
+                    json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+            self._connection.commit()
+        return feedback.feedback_id
+
+    def feedback_range(
+        self,
+        started_at: datetime,
+        ended_at: datetime,
+        *,
+        user_id: str = "local-user",
+        limit: int = 2000,
+    ) -> list[dict[str, Any]]:
+        start = self._utc_iso(started_at)
+        end = self._utc_iso(ended_at)
+        if end <= start:
+            raise ValueError("ended_at must be after started_at")
+        safe_limit = max(1, min(int(limit), 10000))
+        with self._lock:
+            rows = self._connection.execute(
+                """SELECT payload_json FROM user_feedback
+                   WHERE user_id=? AND observed_at>=? AND observed_at<?
+                   ORDER BY observed_at ASC LIMIT ?""",
+                (user_id, start, end, safe_limit),
+            ).fetchall()
+        return [json.loads(row["payload_json"]) for row in rows]
+
     def save_run(self, task: str, output: AgentFinalOutput, trace: list[dict[str, Any]]) -> None:
         with self._lock:
             self._connection.execute(
@@ -199,8 +311,20 @@ class AgentRepository:
             self._connection.commit()
 
     def count(self, table: str) -> int:
-        if table not in {"feature_events", "current_features", "agent_runs", "settings"}:
+        if table not in {
+            "feature_events",
+            "current_features",
+            "agent_runs",
+            "settings",
+            "user_feedback",
+        }:
             raise ValueError(f"Unsupported table: {table}")
         with self._lock:
             row = self._connection.execute(f"SELECT COUNT(*) AS count FROM {table}").fetchone()
         return int(row["count"])
+
+    @staticmethod
+    def _utc_iso(value: datetime) -> str:
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat()

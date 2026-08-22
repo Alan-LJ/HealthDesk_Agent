@@ -28,4 +28,4 @@ if (-not (Test-Path -LiteralPath $modelPath) -or (Get-Item -LiteralPath $modelPa
 }
 
 Write-Host "坐姿评估依赖与 Pose Landmarker 模型已安装。" -ForegroundColor Green
-Write-Host "启动小灵后，右键选择：HealthDesk 健康 -> 启用本地坐姿评估。"
+Write-Host "打开 HealthDesk Local Data Collector，在 BLE 数据采集页点击“启动坐姿评估”。"

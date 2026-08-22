@@ -4,16 +4,30 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any, Literal
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 QualityLevel = Literal["unknown", "low", "medium", "high"]
-SensorKind = Literal["ppg_vital", "environment", "posture", "sensor_health"]
+SensorKind = Literal[
+    "ppg_vital",
+    "environment",
+    "posture",
+    "activity_context",
+    "sensor_health",
+]
+ActivityState = Literal["work", "rest", "exercise", "meal"]
 
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 class StrictModel(BaseModel):
@@ -44,6 +58,8 @@ class EnvironmentPayload(StrictModel):
     source: str = "ble_environment"
     device_name: str | None = None
     device_address: str | None = None
+    measurement_session_id: str | None = Field(default=None, max_length=100)
+    point_measurement_complete: bool = False
     temperature_c: float | None = Field(default=None, ge=-100, le=500)
     humidity_percent: float | None = Field(default=None, ge=0, le=100)
     signal_quality: QualityLevel = "unknown"
@@ -98,6 +114,36 @@ class PosturePayload(StrictModel):
     medical_claim_allowed: bool = False
 
 
+class ActivityContextPayload(StrictModel):
+    """User-declared work context; it is not an inferred presence signal."""
+
+    source: str = "desktop_pet_declared"
+    user_id: str = Field(default="local-user", min_length=1, max_length=100)
+    activity_state: ActivityState
+    activity_label: str = Field(min_length=1, max_length=20)
+    session_id: str = Field(min_length=1, max_length=200)
+    state_started_at: datetime
+    state_elapsed_sec: float = Field(default=0.0, ge=0, le=604800)
+    continuous_work_sec: float = Field(default=0.0, ge=0, le=604800)
+    time_since_last_rest_sec: float | None = Field(default=None, ge=0, le=604800)
+    last_rest_ended_at: datetime | None = None
+    work_seconds_today: float = Field(default=0.0, ge=0, le=86400)
+    rest_seconds_today: float = Field(default=0.0, ge=0, le=86400)
+    exercise_seconds_today: float = Field(default=0.0, ge=0, le=86400)
+    meal_seconds_today: float = Field(default=0.0, ge=0, le=86400)
+    user_declared: bool = True
+    last_update_time: str | None = None
+    diagnostic_allowed: bool = False
+    medical_claim_allowed: bool = False
+
+    @model_validator(mode="after")
+    def normalize_timestamps(self) -> "ActivityContextPayload":
+        self.state_started_at = as_utc(self.state_started_at)
+        if self.last_rest_ended_at is not None:
+            self.last_rest_ended_at = as_utc(self.last_rest_ended_at)
+        return self
+
+
 class SensorHealthPayload(StrictModel):
     connected: bool
     battery_percent: int | None = Field(default=None, ge=0, le=100)
@@ -118,6 +164,7 @@ PAYLOAD_MODELS = {
     "ppg_vital": PpgVitalPayload,
     "environment": EnvironmentPayload,
     "posture": PosturePayload,
+    "activity_context": ActivityContextPayload,
     "sensor_health": SensorHealthPayload,
 }
 
@@ -137,14 +184,8 @@ class FeatureEnvelope(StrictModel):
     def validate_payload(self) -> "FeatureEnvelope":
         model = PAYLOAD_MODELS[self.sensor_kind].model_validate(self.payload)
         self.payload = model.model_dump(mode="json")
-        if self.observed_at.tzinfo is None:
-            self.observed_at = self.observed_at.replace(tzinfo=timezone.utc)
-        else:
-            self.observed_at = self.observed_at.astimezone(timezone.utc)
-        if self.received_at.tzinfo is None:
-            self.received_at = self.received_at.replace(tzinfo=timezone.utc)
-        else:
-            self.received_at = self.received_at.astimezone(timezone.utc)
+        self.observed_at = as_utc(self.observed_at)
+        self.received_at = as_utc(self.received_at)
         return self
 
 
@@ -165,6 +206,7 @@ class AgentThresholds(StrictModel):
     ppg_stale_after_sec: int = Field(default=20, ge=5, le=3600)
     environment_stale_after_sec: int = Field(default=300, ge=30, le=86400)
     posture_stale_after_sec: int = Field(default=12, ge=3, le=3600)
+    activity_stale_after_sec: int = Field(default=90, ge=30, le=3600)
     proactive_cooldown_sec: int = Field(default=300, ge=10, le=86400)
 
     @model_validator(mode="after")
@@ -177,6 +219,106 @@ class AgentThresholds(StrictModel):
             raise ValueError("humidity_high_percent must be greater than humidity_low_percent")
         if self.posture_recovery_score < self.posture_attention_score:
             raise ValueError("posture_recovery_score must be >= posture_attention_score")
+        return self
+
+
+class FusionMetricSummary(StrictModel):
+    """One numeric metric summarized over a time-aligned fusion window."""
+
+    metric: str = Field(min_length=1, max_length=100)
+    unit: str = Field(default="", max_length=32)
+    latest: float | None = None
+    mean: float | None = None
+    minimum: float | None = None
+    maximum: float | None = None
+    p10: float | None = None
+    p90: float | None = None
+    slope_per_minute: float | None = None
+    sample_count: int = Field(default=0, ge=0)
+    covered_minute_count: int = Field(default=0, ge=0)
+    coverage_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    quality: QualityLevel = "unknown"
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    latest_observed_at: datetime | None = None
+
+
+class FusionWindow(StrictModel):
+    """A model-ready, time-aligned view of trusted feature events."""
+
+    schema_version: Literal["1.0"] = "1.0"
+    window_start: datetime
+    window_end: datetime
+    window_minutes: int = Field(ge=1, le=1440)
+    generated_at: datetime = Field(default_factory=utc_now)
+    required_sensor_kinds: list[SensorKind]
+    present_sensor_kinds: list[SensorKind]
+    missing_sensor_kinds: list[SensorKind]
+    carried_forward_sensor_kinds: list[SensorKind] = Field(default_factory=list)
+    carried_forward_age_seconds: dict[str, float] = Field(default_factory=dict)
+    source_event_counts: dict[str, int] = Field(default_factory=dict)
+    source_sensor_ids: dict[str, list[str]] = Field(default_factory=dict)
+    metrics: dict[str, FusionMetricSummary] = Field(default_factory=dict)
+    activity_context: ActivityContextPayload | None = None
+    coverage_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    quality: QualityLevel = "unknown"
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+
+
+class RiskHead(StrictModel):
+    status: Literal["unknown", "low", "medium", "high"] = "unknown"
+    probability: float | None = Field(default=None, ge=0.0, le=1.0)
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    factors: list[str] = Field(default_factory=list, max_length=12)
+    explanation: str = Field(default="", max_length=500)
+
+
+class RiskForecast(StrictModel):
+    """Stable output contract for the rule/model stages implemented later."""
+
+    schema_version: Literal["1.0"] = "1.0"
+    forecast_id: str = Field(default_factory=lambda: str(uuid4()))
+    generated_at: datetime = Field(default_factory=utc_now)
+    window_end: datetime
+    horizon_minutes: int = Field(default=30, ge=1, le=240)
+    model_version: str = Field(default="unimplemented", min_length=1, max_length=100)
+    musculoskeletal: RiskHead = Field(default_factory=RiskHead)
+    visual: RiskHead = Field(default_factory=RiskHead)
+    thermal: RiskHead = Field(default_factory=RiskHead)
+    physiological: RiskHead = Field(default_factory=RiskHead)
+    break_priority: RiskHead = Field(default_factory=RiskHead)
+    guardrail_notice: str = "仅用于办公健康趋势参考，不用于医疗诊断。"
+
+
+class UserFeedback(StrictModel):
+    """Local EMA label used to train and evaluate later prediction stages."""
+
+    schema_version: Literal["1.0"] = "1.0"
+    feedback_id: str = Field(default_factory=lambda: str(uuid4()))
+    user_id: str = Field(default="local-user", min_length=1, max_length=100)
+    observed_at: datetime = Field(default_factory=utc_now)
+    trigger: Literal["random", "risk", "manual", "post_intervention"] = "manual"
+    neck_shoulder_discomfort: int | None = Field(default=None, ge=0, le=10)
+    eye_strain: int | None = Field(default=None, ge=0, le=10)
+    mental_fatigue: int | None = Field(default=None, ge=0, le=10)
+    thermal_sensation: int | None = Field(default=None, ge=-3, le=3)
+    break_needed: bool | None = None
+    intervention_helpful: int | None = Field(default=None, ge=0, le=10)
+    related_forecast_id: str | None = Field(default=None, max_length=100)
+    note: str = Field(default="", max_length=500)
+
+    @model_validator(mode="after")
+    def require_one_answer(self) -> "UserFeedback":
+        self.observed_at = as_utc(self.observed_at)
+        values = (
+            self.neck_shoulder_discomfort,
+            self.eye_strain,
+            self.mental_fatigue,
+            self.thermal_sensation,
+            self.break_needed,
+            self.intervention_helpful,
+        )
+        if all(value is None for value in values):
+            raise ValueError("User feedback must contain at least one answer")
         return self
 
 

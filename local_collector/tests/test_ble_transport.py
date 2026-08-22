@@ -138,9 +138,16 @@ def test_ble_transport_starts_sdk_ppg_and_persists_frame(tmp_path):
         def __init__(self):
             self.is_connected = True
             self.callbacks = {}
+            self.start_notify_calls = []
+            self.stop_notify_calls = []
 
         async def start_notify(self, uuid, callback):
+            self.start_notify_calls.append(uuid.lower())
             self.callbacks[uuid.lower()] = callback
+
+        async def stop_notify(self, uuid):
+            self.stop_notify_calls.append(uuid.lower())
+            self.callbacks.pop(uuid.lower(), None)
 
         async def write_gatt_char(self, uuid, command, response=True):
             if command[:2] == b"\x04\x01":
@@ -171,12 +178,14 @@ def test_ble_transport_starts_sdk_ppg_and_persists_frame(tmp_path):
         address="AA:VS",
         session_id=storage.create_session("ble"),
         characteristics=[
+            GattCharacteristicInfo("service", HEART_RATE_MEASUREMENT_UUID, "Heart Rate", ["notify"]),
             GattCharacteristicInfo("service", PMD_CONTROL_POINT_UUID, "PMD CP", ["write", "indicate"]),
             GattCharacteristicInfo("service", PMD_DATA_UUID, "PMD Data", ["notify"]),
         ],
     )
     transport._connections[connection.address] = connection
     transport._active_address = connection.address
+    transport.subscribe(HEART_RATE_MEASUREMENT_UUID)
 
     status = transport.start_polar_stream("ppg", 55, sdk_mode=True)
     assert status["status"] == "streaming"
@@ -206,6 +215,16 @@ def test_ble_transport_starts_sdk_ppg_and_persists_frame(tmp_path):
     assert trend.raw_ppg_available is True
     assert trend.ppg_stream_mode == "ppg"
 
-    transport.stop_polar_stream("ppg")
+    stopped = transport.stop_polar_stream(None)
+    assert stopped["status"] == "stopped"
+    assert stopped["heart_rate_subscription_restarted"] is True
+    assert client.stop_notify_calls == [HEART_RATE_MEASUREMENT_UUID]
+    assert client.start_notify_calls.count(HEART_RATE_MEASUREMENT_UUID) == 2
+    assert aggregator.trend().raw_ppg_available is False
+    assert aggregator.trend().ppg_stream_mode == "heart_rate"
+
+    sender = SimpleNamespace(uuid=HEART_RATE_MEASUREMENT_UUID)
+    client.callbacks[HEART_RATE_MEASUREMENT_UUID](sender, bytearray(b"\x00\x4d"))
+    assert aggregator.trend().heart_rate_bpm == 77
     transport.stop()
     storage.close()

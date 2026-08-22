@@ -12,6 +12,8 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
+from .schemas import FeatureEnvelope
+
 
 BEIJING_TIME = timezone(timedelta(hours=8), name="Asia/Shanghai")
 ACTIVITY_LABELS = {
@@ -365,3 +367,62 @@ class ActivityStateTracker:
         if clipped_end <= clipped_start:
             return 0.0
         return (clipped_end - clipped_start).total_seconds()
+
+
+def activity_context_feature(
+    snapshot: ActivitySnapshot,
+    *,
+    observed_at: datetime | None = None,
+    user_id: str = "local-user",
+) -> FeatureEnvelope:
+    """Convert the local tracker snapshot into the shared trusted contract."""
+
+    current = _aware(observed_at)
+    last_rest_ended_at: datetime | None = None
+    for interval in reversed(snapshot.intervals):
+        if interval.get("state") != "rest":
+            continue
+        last_rest_ended_at = _parse_timestamp(interval.get("ended_at"))
+        if last_rest_ended_at is not None:
+            break
+    if snapshot.current_state == "rest":
+        time_since_last_rest_sec: float | None = 0.0
+    elif last_rest_ended_at is not None:
+        time_since_last_rest_sec = max(
+            0.0,
+            (current - last_rest_ended_at).total_seconds(),
+        )
+    else:
+        time_since_last_rest_sec = None
+
+    started_at = _aware(snapshot.current_started_at)
+    state_elapsed_sec = max(0.0, (current - started_at).total_seconds())
+    session_id = f"{snapshot.current_state}:{started_at.isoformat(timespec='seconds')}"
+    payload = {
+        "source": "desktop_pet_declared",
+        "user_id": user_id,
+        "activity_state": snapshot.current_state,
+        "activity_label": snapshot.current_label,
+        "session_id": session_id,
+        "state_started_at": started_at,
+        "state_elapsed_sec": state_elapsed_sec,
+        "continuous_work_sec": (
+            state_elapsed_sec if snapshot.current_state == "work" else 0
+        ),
+        "time_since_last_rest_sec": time_since_last_rest_sec,
+        "last_rest_ended_at": last_rest_ended_at,
+        "work_seconds_today": snapshot.state_seconds["work"],
+        "rest_seconds_today": snapshot.state_seconds["rest"],
+        "exercise_seconds_today": snapshot.state_seconds["exercise"],
+        "meal_seconds_today": snapshot.state_seconds["meal"],
+        "user_declared": True,
+        "last_update_time": current.astimezone(timezone.utc).isoformat(),
+    }
+    return FeatureEnvelope(
+        sensor_id=f"desktop-pet-activity:{user_id}",
+        sensor_kind="activity_context",
+        observed_at=current,
+        quality="high",
+        confidence=1.0,
+        payload=payload,
+    )

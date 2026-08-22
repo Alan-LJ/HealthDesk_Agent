@@ -30,6 +30,52 @@ def test_environment_aggregator_combines_partial_characteristics():
     assert aggregator.reading(now=500).signal_quality == "low"
 
 
+def test_environment_aggregator_freezes_first_complete_point_per_connection():
+    aggregator = EnvironmentAggregator()
+    aggregator.begin_point_measurement("session-1", device_address="AA")
+
+    partial = aggregator.update(
+        temperature_c=23.5,
+        device_address="AA",
+        measurement_session_id="session-1",
+        at=100,
+    )
+    point = aggregator.update(
+        humidity_percent=45.0,
+        device_address="AA",
+        measurement_session_id="session-1",
+        at=101,
+    )
+    repeated = aggregator.update(
+        temperature_c=30.0,
+        humidity_percent=70.0,
+        device_address="AA",
+        measurement_session_id="session-1",
+        at=111,
+    )
+
+    assert partial.point_measurement_complete is False
+    assert point.point_measurement_complete is True
+    assert repeated.temperature_c == 23.5
+    assert repeated.humidity_percent == 45.0
+    assert repeated.last_update_time == point.last_update_time
+
+    aggregator.begin_point_measurement("session-2", device_address="AA")
+    aggregator.update(
+        temperature_c=24.0,
+        measurement_session_id="session-2",
+        at=200,
+    )
+    replacement = aggregator.update(
+        humidity_percent=50.0,
+        measurement_session_id="session-2",
+        at=201,
+    )
+    assert replacement.measurement_session_id == "session-2"
+    assert replacement.temperature_c == 24.0
+    assert replacement.humidity_percent == 50.0
+
+
 def test_classifies_optical_and_chest_strap_sources():
     assert classify_heart_rate_source("Polar Verity Sense 123") == ("polar_verity_sense", "optical_ppg")
     assert classify_heart_rate_source("Polar H10 456") == ("polar_h10", "ecg_chest_strap")

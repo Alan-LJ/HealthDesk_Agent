@@ -72,6 +72,44 @@ def test_pet_reports_existing_collector_activation():
     assert "正在运行" in bubbles[-1][0]
 
 
+def test_pet_health_menu_delegates_posture_controls_to_collector(monkeypatch):
+    class FakeMenu:
+        def __init__(self, *_args, **_kwargs):
+            self.items = []
+
+        def add_command(self, **kwargs):
+            self.items.append(("command", kwargs))
+
+        def add_checkbutton(self, **kwargs):
+            self.items.append(("checkbutton", kwargs))
+
+        def add_separator(self):
+            self.items.append(("separator", {}))
+
+        def insert_cascade(self, index, **kwargs):
+            self.items.append(("cascade", {"index": index, **kwargs}))
+
+    monkeypatch.setattr("healthdesk_agent.desktop_pet.tk.Menu", FakeMenu)
+    pet = HealthDeskPet.__new__(HealthDeskPet)
+    pet.menu = FakeMenu()
+    pet.agent_muted_var = object()
+
+    pet._augment_menu()
+
+    health_menu = next(
+        item[1]["menu"] for item in pet.menu.items if item[0] == "cascade"
+    )
+    labels = {
+        item[1].get("label")
+        for item in health_menu.items
+        if item[0] in {"command", "checkbutton"}
+    }
+    assert "打开数据采集面板…" in labels
+    assert "启用本地坐姿评估" not in labels
+    assert "坐姿评估面板…" not in labels
+    assert "重新校准正坐姿" not in labels
+
+
 def test_bubble_placement_remains_visible():
     x, y, side = calculate_bubble_placement(1700, 800, 192, 208, 260, 100, 1920, 1080)
     assert side in {"left", "above"}

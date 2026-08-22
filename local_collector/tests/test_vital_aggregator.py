@@ -37,6 +37,13 @@ def test_vital_aggregator_tracks_raw_ppg_without_claiming_heart_rate():
     assert trend.ppg_sample_rate_hz == 55
     assert trend.ppg_channel_count == 3
 
+    resumed = aggregator.resume_heart_rate_stream(at=101)
+    assert resumed.heart_rate_bpm is None
+    assert resumed.raw_ppg_available is False
+    assert resumed.ppg_stream_mode == "heart_rate"
+    assert resumed.ppg_sample_rate_hz is None
+    assert resumed.ppg_channel_count is None
+
 
 def test_vital_aggregator_accepts_polar_ppi_batch():
     trend = VitalAggregator().add_ppi_samples(72, [800.0, 810.0, 790.0, 805.0, 795.0], at=100)

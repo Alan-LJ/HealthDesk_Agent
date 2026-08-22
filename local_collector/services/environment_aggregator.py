@@ -15,7 +15,27 @@ class EnvironmentAggregator:
         self._last_update: float | None = None
         self._device_name: str | None = None
         self._device_address: str | None = None
+        self._measurement_session_id: str | None = None
+        self._point_measurement_complete = False
         self._lock = threading.RLock()
+
+    def begin_point_measurement(
+        self,
+        measurement_session_id: str,
+        *,
+        device_name: str | None = None,
+        device_address: str | None = None,
+    ) -> None:
+        """Reset the public snapshot for a newly connected ESS device."""
+
+        with self._lock:
+            self._temperature_c = None
+            self._humidity_percent = None
+            self._last_update = None
+            self._device_name = device_name
+            self._device_address = device_address
+            self._measurement_session_id = str(measurement_session_id)
+            self._point_measurement_complete = False
 
     def update(
         self,
@@ -24,10 +44,22 @@ class EnvironmentAggregator:
         humidity_percent: float | None = None,
         device_name: str | None = None,
         device_address: str | None = None,
+        measurement_session_id: str | None = None,
         at: float | None = None,
     ) -> EnvironmentReading:
         timestamp = datetime.now(timezone.utc).timestamp() if at is None else float(at)
         with self._lock:
+            if (
+                measurement_session_id is not None
+                and str(measurement_session_id) != self._measurement_session_id
+            ):
+                self.begin_point_measurement(
+                    str(measurement_session_id),
+                    device_name=device_name,
+                    device_address=device_address,
+                )
+            if measurement_session_id is not None and self._point_measurement_complete:
+                return self._build(timestamp)
             if temperature_c is not None:
                 self._temperature_c = float(temperature_c)
             if humidity_percent is not None:
@@ -35,6 +67,12 @@ class EnvironmentAggregator:
             self._device_name = device_name or self._device_name
             self._device_address = device_address or self._device_address
             self._last_update = timestamp
+            if measurement_session_id is not None:
+                self._measurement_session_id = str(measurement_session_id)
+                self._point_measurement_complete = (
+                    self._temperature_c is not None
+                    and self._humidity_percent is not None
+                )
             return self._build(timestamp)
 
     def reading(self, now: float | None = None) -> EnvironmentReading:
@@ -58,6 +96,8 @@ class EnvironmentAggregator:
         return EnvironmentReading(
             device_name=self._device_name,
             device_address=self._device_address,
+            measurement_session_id=self._measurement_session_id,
+            point_measurement_complete=self._point_measurement_complete,
             temperature_c=self._temperature_c,
             humidity_percent=self._humidity_percent,
             signal_quality=quality,

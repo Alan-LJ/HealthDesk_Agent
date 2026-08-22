@@ -81,7 +81,7 @@ class HealthDeskTools:
         defaults = {
             "get_health_snapshot": ToolDefinition(
                 "get_health_snapshot",
-                "获取最新的 Polar 派生生命体征、环境温湿度、本地坐姿评分和离屏距离。",
+                "获取最新的 Polar 派生生命体征、环境温湿度、本地坐姿、离屏距离和用户声明的活动上下文。",
                 self.get_health_snapshot,
             ),
             "get_ppg_state": ToolDefinition(
@@ -171,6 +171,10 @@ class HealthDeskTools:
         posture = self._decorate(
             self.repository.latest("posture"), thresholds.posture_stale_after_sec
         )
+        activity_context = self._decorate(
+            self.repository.latest("activity_context"),
+            thresholds.activity_stale_after_sec,
+        )
         if posture is not None and posture.get("payload", {}).get("score") is None:
             recent_scores = self.repository.metric_history(
                 "posture_score", hours=1.0, limit=300
@@ -192,10 +196,13 @@ class HealthDeskTools:
             "ppg_vital": ppg,
             "environment": environment,
             "posture": posture,
+            "activity_context": activity_context,
             "capabilities": {
                 "polar_ppg": True,
                 "environment": True,
                 "posture_assessment": True,
+                "declared_activity_context": True,
+                "continuous_work_duration": True,
                 "presence": False,
                 "sitting_duration": False,
                 "hydration": False,

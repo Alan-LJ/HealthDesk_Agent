@@ -24,6 +24,7 @@ from typing import Any, Callable
 
 from tkinter import messagebox, ttk
 
+from .activity_state import activity_context_feature
 from .companion import (
     CompanionPetBase,
     PROJECT_ROOT,
@@ -386,6 +387,7 @@ class HealthDeskPet(CompanionPetBase):
         self.collector_process: subprocess.Popen[bytes] | None = None
         self._last_posture_push_at = 0.0
         self._posture_push_error_at = 0.0
+        self._activity_push_lock = threading.Lock()
         super().__init__()
 
         configured_url = api_url or os.getenv("HEALTHDESK_AGENT_API") or str(
@@ -406,6 +408,7 @@ class HealthDeskPet(CompanionPetBase):
             return
         self._runtime_services_started = True
         self._start_agent_listener()
+        self.on_activity_context_updated()
         self.root.after(100, self._poll_agent_events)
         self.root.after(
             700,
@@ -415,8 +418,34 @@ class HealthDeskPet(CompanionPetBase):
                 user_id="desktop-pet-startup",
             ),
         )
-        if self.posture_enabled_var.get():
-            self.root.after(1000, self._start_posture)
+
+    def on_activity_context_updated(self) -> None:
+        if (
+            not getattr(self, "_runtime_services_started", False)
+            or not hasattr(self, "agent_client")
+            or not self._activity_push_lock.acquire(blocking=False)
+        ):
+            return
+        feature = activity_context_feature(
+            self.activity_tracker.snapshot(),
+            user_id="local-user",
+        ).model_dump(mode="json")
+
+        def work() -> None:
+            try:
+                self.agent_client.push_feature(feature)
+            except (OSError, ValueError, urllib.error.URLError):
+                # Context is opportunistic. The next 30-second checkpoint
+                # retries without interrupting the user.
+                pass
+            finally:
+                self._activity_push_lock.release()
+
+        threading.Thread(
+            target=work,
+            name="activity-context-push",
+            daemon=True,
+        ).start()
 
     def _apply_profile(self, profile: UserProfile) -> None:
         super()._apply_profile(profile)
@@ -437,14 +466,6 @@ class HealthDeskPet(CompanionPetBase):
         health_menu.add_command(
             label="检查传感器状态", command=self.request_sensor_status
         )
-        health_menu.add_separator()
-        health_menu.add_checkbutton(
-            label="启用本地坐姿评估",
-            variable=self.posture_enabled_var,
-            command=self._toggle_posture,
-        )
-        health_menu.add_command(label="坐姿评估面板…", command=self.open_posture_panel)
-        health_menu.add_command(label="重新校准正坐姿", command=self._recalibrate_posture)
         health_menu.add_separator()
         health_menu.add_checkbutton(
             label="静音主动健康提醒",
@@ -1575,7 +1596,6 @@ class HealthDeskPet(CompanionPetBase):
             wraplength=500,
         ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(18, 0))
 
-        posture_auto_var = tk.BooleanVar(value=bool(self.config.get("posture_enabled", False)))
         posture_fallback_var = tk.BooleanVar(
             value=bool(self.config.get("posture_camera_auto_fallback", True))
         )
@@ -1613,20 +1633,16 @@ class HealthDeskPet(CompanionPetBase):
             text="黑帧时自动尝试备用摄像头",
             variable=posture_fallback_var,
         ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(12, 4))
-        ttk.Checkbutton(
-            posture_tab,
-            text=f"启动{self.pet_name}时自动开启坐姿评估",
-            variable=posture_auto_var,
-        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=4)
         ttk.Label(
             posture_tab,
             text=(
                 "校准时请用尺子确认眼睛到屏幕平面的距离，并正对屏幕自然正坐。"
-                "程序只向 Agent 推送评分、距离、角度和质量；画面不落盘、不上传。"
+                "请在数据采集面板中启动或重新校准；程序只向 Agent 推送评分、"
+                "距离、角度和质量，画面不落盘、不上传。"
             ),
             foreground="#475569",
             wraplength=500,
-        ).grid(row=8, column=0, columnspan=2, sticky="w", pady=(12, 0))
+        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(12, 0))
 
         provider_var = tk.StringVar(value=str(self.config.get("chat_provider", "healthdesk_agent")))
         ttk.Label(model_tab, text="对话服务").grid(row=0, column=0, sticky="w", pady=8)
@@ -1734,8 +1750,6 @@ class HealthDeskPet(CompanionPetBase):
             updated["mute_proactive"] = mute_var.get()
             updated["reduced_motion"] = reduced_var.get()
             updated["auto_hide_enabled"] = auto_hide_var.get()
-            updated["posture_enabled"] = posture_auto_var.get()
-            posture_was_running = bool(self.posture_worker and self.posture_worker.running)
             save_config(updated)
             self.config = updated
             self.client.update_config(updated)
@@ -1743,11 +1757,7 @@ class HealthDeskPet(CompanionPetBase):
             self._restart_agent_listener()
             self.agent_muted = bool(mute_var.get())
             self.agent_muted_var.set(mute_var.get())
-            self.posture_enabled_var.set(posture_auto_var.get())
             self.apply_auto_hide_preferences()
-            if posture_was_running:
-                self._stop_posture(persist=False)
-                self._start_posture()
             if self.activity_mode == "work" and self.reminder_window is None:
                 self._schedule_next_reminder()
 

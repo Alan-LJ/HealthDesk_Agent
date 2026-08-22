@@ -113,6 +113,18 @@ class VitalAggregator:
             self._prune(timestamp)
             return self._build(timestamp)
 
+    def resume_heart_rate_stream(self, at: float | None = None) -> VitalTrend:
+        """Leave PMD mode and wait for fresh standard BLE heart-rate samples."""
+
+        timestamp = datetime.now(timezone.utc).timestamp() if at is None else float(at)
+        with self._lock:
+            self._ppg_sample_rate_hz = None
+            self._ppg_channel_count = None
+            self._raw_ppg_available = False
+            self._stream_mode = "heart_rate"
+            self._prune(timestamp)
+            return self._build(timestamp)
+
     def trend(self, now: float | None = None) -> VitalTrend:
         timestamp = datetime.now(timezone.utc).timestamp() if now is None else float(now)
         with self._lock:

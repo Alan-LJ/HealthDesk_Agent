@@ -6,6 +6,8 @@ import csv
 import json
 import logging
 import os
+import queue
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -41,14 +43,28 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from healthdesk_agent.companion import load_config, save_config
+from healthdesk_agent.posture import (
+    CalibrationData,
+    CameraPostureWorker,
+    PostureMonitorConfig,
+    PostureSnapshot,
+)
+
 from ..adapters.healthdesk_api import HealthDeskApiClient
 from ..services.event_bus import EventBus
 from ..services.environment_aggregator import EnvironmentAggregator
 from ..services.vital_aggregator import VitalAggregator
 from ..storage.db import SQLiteStorage
 from ..storage.file_store import LocalFileStore
-from ..storage.models import EnvironmentReading, PolarVerityPpgFrame, ReceivedFile, VitalTrend
-from ..transports.ble_transport import BLETransport, HEART_RATE_MEASUREMENT_UUID
+from ..storage.models import (
+    EnvironmentReading,
+    PolarVerityPpgFrame,
+    ReceivedFile,
+    SensorSample,
+    VitalTrend,
+)
+from ..transports.ble_transport import BLETransport
 from ..transports.bluetooth_file_watcher import BluetoothFileWatcherTransport
 from ..transports.bluetooth_serial_transport import BluetoothSerialTransport
 from ..transports.http_upload_transport import HttpUploadTransport
@@ -94,6 +110,7 @@ QFrame#heroStatCard QLabel#statSuffix { color: #d9eef9; font-size: 12px; }
 QFrame#metricMeta { background: #f8fcff; border: 1px solid #d7e7ef; border-radius: 8px; }
 QLabel#statusPill { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; border-radius: 10px; padding: 6px 11px; }
 QLabel#warning { background: #fffbeb; color: #92400e; border: 1px solid #fcd34d; border-radius: 8px; padding: 10px; }
+QLabel#posturePreview { background: #0f172a; color: #cbd5e1; border: 1px solid #334155; border-radius: 8px; }
 QTextEdit#dataLog { font-family: "Cascadia Mono", "Consolas"; font-size: 11px; }
 QTabWidget::pane { background: white; border: 1px solid #bae6fd; border-radius: 8px; top: -1px; }
 QTabBar::tab { background: #e8f2f8; color: #475569; border: 1px solid #bae6fd; padding: 7px 14px; min-width: 72px; }
@@ -183,6 +200,14 @@ class MainWindow(QMainWindow):
     def __init__(self, data_dir: str | Path = "data") -> None:
         super().__init__()
         self.data_dir = Path(data_dir).resolve()
+        self.posture_config_path = self.data_dir / "desktop_pet" / "config.json"
+        self.posture_config = load_config(self.posture_config_path)
+        self.posture_event_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self.posture_worker: CameraPostureWorker | None = None
+        self.posture_snapshot: PostureSnapshot | None = None
+        self.posture_last_error: str | None = None
+        self._last_posture_store_at = 0.0
+        self._posture_preview_pixmap = QPixmap()
         self.storage = SQLiteStorage(self.data_dir / "local_collector.db")
         self.file_store = LocalFileStore(self.data_dir / "received")
         self.aggregator = VitalAggregator()
@@ -190,7 +215,11 @@ class MainWindow(QMainWindow):
         self.bridge = EventBridge()
         self.thread_pool = QThreadPool.globalInstance()
         self._workers: set[FunctionWorker] = set()
+        self._ble_device_catalog: list[dict[str, Any]] = []
         self._ble_devices: list[dict[str, Any]] = []
+        self._connected_ble_addresses: set[str] = set()
+        self._connected_ble_devices: list[dict[str, Any]] = []
+        self._agent_api_unavailable = False
 
         self.ble_events = EventBus()
         self.file_events = EventBus()
@@ -209,6 +238,10 @@ class MainWindow(QMainWindow):
 
         self._wire_events()
         self._build_ui()
+        self.posture_event_timer = QTimer(self)
+        self.posture_event_timer.setInterval(100)
+        self.posture_event_timer.timeout.connect(self._poll_posture_events)
+        self.posture_event_timer.start()
         self._load_known_ble_devices()
         self._load_recent_files()
         self.setWindowTitle("HealthDesk Local Data Collector")
@@ -218,10 +251,11 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self.refresh_ports)
         if self.agent.enabled_by_environment:
             self.push_checkbox.setChecked(True)
+        if bool(self.posture_config.get("posture_enabled", False)):
+            QTimer.singleShot(1000, self.start_posture_assessment)
 
     def _wire_events(self) -> None:
         self.ble_events.subscribe("devices", self.bridge.ble_devices.emit)
-        self.ble_events.subscribe("gatt", self.bridge.ble_gatt.emit)
         self.ble_events.subscribe("packet", self.bridge.packet.emit)
         self.ble_events.subscribe("vital_trend", self.bridge.trend.emit)
         self.ble_events.subscribe("environment", self.bridge.environment.emit)
@@ -237,7 +271,6 @@ class MainWindow(QMainWindow):
             bus.subscribe("error", self.bridge.error.emit)
 
         self.bridge.ble_devices.connect(self._show_ble_devices)
-        self.bridge.ble_gatt.connect(self._show_gatt)
         self.bridge.packet.connect(self._show_packet)
         self.bridge.trend.connect(self._show_trend)
         self.bridge.environment.connect(self._show_environment)
@@ -362,24 +395,7 @@ class MainWindow(QMainWindow):
         device_layout.addWidget(self.ble_device_table)
         left.addWidget(device_group, 1)
 
-        gatt_group = QGroupBox("GATT Services / Characteristics")
-        gatt_layout = QVBoxLayout(gatt_group)
-        self.gatt_table = self._table(["Service", "Characteristic", "属性"])
-        self.gatt_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.gatt_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.gatt_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.gatt_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        gatt_layout.addWidget(self.gatt_table)
-        gatt_actions = QHBoxLayout()
-        read_button = QPushButton("Read")
-        read_button.clicked.connect(self.read_characteristic)
-        notify_button = QPushButton("订阅 Notify")
-        notify_button.clicked.connect(self.subscribe_characteristic)
-        gatt_actions.addWidget(read_button)
-        gatt_actions.addWidget(notify_button)
-        gatt_actions.addStretch()
-        gatt_layout.addLayout(gatt_actions)
-        left.addWidget(gatt_group, 1)
+        left.addWidget(self._build_posture_group(), 1)
 
         right = QSplitter(Qt.Orientation.Vertical)
         right.setChildrenCollapsible(False)
@@ -544,6 +560,71 @@ class MainWindow(QMainWindow):
         layout.addWidget(content, 1)
         return page
 
+    def _build_posture_group(self) -> QGroupBox:
+        group = QGroupBox("本地坐姿评估")
+        group.setObjectName("postureAssessmentGroup")
+        layout = QVBoxLayout(group)
+        layout.setSpacing(7)
+
+        controls = QHBoxLayout()
+        self.posture_start_button = QPushButton("启动坐姿评估")
+        self.posture_start_button.setObjectName("primary")
+        self.posture_start_button.clicked.connect(self.start_posture_assessment)
+        self.posture_stop_button = QPushButton("停止")
+        self.posture_stop_button.setEnabled(False)
+        self.posture_stop_button.clicked.connect(self.stop_posture_assessment)
+        self.posture_recalibrate_button = QPushButton("重新校准")
+        self.posture_recalibrate_button.clicked.connect(
+            self.recalibrate_posture_assessment
+        )
+        controls.addWidget(self.posture_start_button)
+        controls.addWidget(self.posture_stop_button)
+        controls.addWidget(self.posture_recalibrate_button)
+        controls.addStretch()
+        layout.addLayout(controls)
+
+        self.posture_status_label = QLabel(
+            "启动后请自然正坐，让眼睛、鼻子和双肩完整进入画面。"
+        )
+        self.posture_status_label.setObjectName("streamStatus")
+        self.posture_status_label.setWordWrap(True)
+        layout.addWidget(self.posture_status_label)
+
+        cards = QGridLayout()
+        cards.setContentsMargins(0, 0, 0, 0)
+        cards.setHorizontalSpacing(6)
+        self.posture_score_card = StatCard("当前评分", "—", "分")
+        self.posture_stage_card = StatCard("评估阶段", "等待启动", "")
+        self.posture_quality_card = StatCard("识别质量", "—", "关键点置信度")
+        self.posture_distance_card = StatCard("离屏距离", "—", "cm")
+        for index, card in enumerate(
+            (
+                self.posture_score_card,
+                self.posture_stage_card,
+                self.posture_quality_card,
+                self.posture_distance_card,
+            )
+        ):
+            card.setMinimumHeight(76)
+            cards.addWidget(card, 0, index)
+            cards.setColumnStretch(index, 1)
+        layout.addLayout(cards)
+
+        self.posture_preview_label = QLabel("本地摄像头预览（画面不保存、不上传）")
+        self.posture_preview_label.setObjectName("posturePreview")
+        self.posture_preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.posture_preview_label.setMinimumHeight(170)
+        self.posture_preview_label.setScaledContents(False)
+        layout.addWidget(self.posture_preview_label, 1)
+
+        privacy = QLabel(
+            "仅保存和推送评分、角度、离屏距离与质量；摄像头帧只在本机内存中预览。"
+        )
+        privacy.setWordWrap(True)
+        privacy.setObjectName("statSuffix")
+        layout.addWidget(privacy)
+        return group
+
     def _build_file_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -696,15 +777,41 @@ class MainWindow(QMainWindow):
 
         worker.signals.finished.connect(restore_scan_button)
 
-    def _show_ble_devices(self, devices: list[dict[str, Any]]) -> None:
-        self._ble_devices = devices
+    @staticmethod
+    def _ble_address_key(address: Any) -> str:
+        return str(address or "").strip().casefold()
+
+    def _selected_ble_address(self) -> str | None:
+        row = self.ble_device_table.currentRow()
+        if 0 <= row < len(self._ble_devices):
+            return self._ble_address_key(self._ble_devices[row].get("address"))
+        return None
+
+    def _render_ble_devices(self, selected_address: str | None = None) -> None:
+        self._ble_devices = sorted(
+            self._ble_device_catalog,
+            key=lambda device: self._ble_address_key(device.get("address"))
+            not in self._connected_ble_addresses,
+        )
         self.ble_device_table.setRowCount(0)
-        for device in devices:
+        selected_row: int | None = None
+        for device in self._ble_devices:
             row = self.ble_device_table.rowCount()
             self.ble_device_table.insertRow(row)
             advertised_services = ", ".join(device.get("service_uuids") or []) or "—"
-            is_historical = bool(device.get("registered")) and not bool(device.get("available", True))
-            display_name = f"{device['name']}（历史）" if is_historical else device["name"]
+            address_key = self._ble_address_key(device.get("address"))
+            is_connected = address_key in self._connected_ble_addresses
+            is_historical = (
+                bool(device.get("registered"))
+                and not bool(device.get("available", True))
+                and not is_connected
+            )
+            if is_connected:
+                display_name = f"{device['name']}（已连接）"
+            elif is_historical:
+                display_name = f"{device['name']}（历史）"
+            else:
+                display_name = device["name"]
             for column, value in enumerate(
                 (
                     display_name,
@@ -716,11 +823,20 @@ class MainWindow(QMainWindow):
                 item = QTableWidgetItem(str(value))
                 item.setToolTip(str(value))
                 self.ble_device_table.setItem(row, column, item)
+            if selected_address and address_key == selected_address:
+                selected_row = row
+        if selected_row is not None:
+            self.ble_device_table.selectRow(selected_row)
+        elif self._ble_devices:
+            self.ble_device_table.selectRow(0)
+
+    def _show_ble_devices(self, devices: list[dict[str, Any]]) -> None:
+        selected_address = self._selected_ble_address()
+        self._ble_device_catalog = list(devices)
+        self._render_ble_devices(selected_address)
         self.scan_button.setEnabled(True)
         live_count = sum(1 for device in devices if device.get("available", True))
         historical_count = len(devices) - live_count
-        if devices and self.ble_device_table.currentRow() < 0:
-            self.ble_device_table.selectRow(0)
         suffix = f"，另有 {historical_count} 个历史设备" if historical_count else ""
         self.ble_status.setText(f"● 发现 {live_count} 个在线设备{suffix}")
 
@@ -781,50 +897,212 @@ class MainWindow(QMainWindow):
         worker.signals.finished.connect(lambda: self.polar_start_button.setEnabled(True))
 
     def stop_polar_stream(self) -> None:
-        stream_type = str(self.polar_stream_combo.currentData())
         self.polar_stop_button.setEnabled(False)
         worker = self._run_task(
-            lambda: self.ble.stop_polar_stream(stream_type, disable_sdk_mode=True),
+            lambda: self.ble.stop_polar_stream(None, disable_sdk_mode=True),
             self._show_polar_stream_status,
             "Verity Sense 数据流停止失败",
         )
         worker.signals.finished.connect(lambda: self.polar_stop_button.setEnabled(True))
 
-    def _show_gatt(self, characteristics: list[dict[str, Any]]) -> None:
-        self.gatt_table.setRowCount(0)
-        heart_rate_row = -1
-        for item in characteristics:
-            row = self.gatt_table.rowCount()
-            self.gatt_table.insertRow(row)
-            values = (item["service_uuid"], item["uuid"], ", ".join(item["properties"]))
-            for column, value in enumerate(values):
-                cell = QTableWidgetItem(value)
-                cell.setToolTip(value)
-                self.gatt_table.setItem(row, column, cell)
-            if item["uuid"].lower() == HEART_RATE_MEASUREMENT_UUID:
-                heart_rate_row = row
-        if heart_rate_row >= 0:
-            self.gatt_table.selectRow(heart_rate_row)
-            self._run_task(lambda: self.ble.subscribe(HEART_RATE_MEASUREMENT_UUID), None, "Polar H10 自动订阅失败")
+    def _save_posture_config(self) -> None:
+        save_config(self.posture_config, self.posture_config_path)
 
-    def _selected_characteristic(self) -> str | None:
-        row = self.gatt_table.currentRow()
-        item = self.gatt_table.item(row, 1) if row >= 0 else None
-        return item.text() if item else None
-
-    def read_characteristic(self) -> None:
-        uuid = self._selected_characteristic()
-        if not uuid:
-            self._show_error("请先选择一个 characteristic")
+    def start_posture_assessment(self) -> None:
+        if self.posture_worker is not None and self.posture_worker.running:
             return
-        self._run_task(lambda: self.ble.read(uuid), None, "读取 characteristic 失败")
-
-    def subscribe_characteristic(self) -> None:
-        uuid = self._selected_characteristic()
-        if not uuid:
-            self._show_error("请先选择一个 characteristic")
+        try:
+            config = PostureMonitorConfig.from_mapping(self.posture_config)
+        except (TypeError, ValueError) as exc:
+            self._show_error(f"坐姿设置无效：{exc}")
             return
-        self._run_task(lambda: self.ble.subscribe(uuid), None, "订阅 characteristic 失败")
+
+        self.posture_last_error = None
+        self.posture_config["posture_enabled"] = True
+        self._save_posture_config()
+        worker = CameraPostureWorker(config, self.posture_event_queue)
+        worker.set_preview_enabled(True)
+        self.posture_worker = worker
+        self.posture_start_button.setEnabled(False)
+        self.posture_stop_button.setEnabled(True)
+        self.posture_status_label.setText("正在启动摄像头与本地姿态模型…")
+        worker.start()
+
+    def stop_posture_assessment(self, *, persist: bool = True) -> None:
+        worker = self.posture_worker
+        self.posture_worker = None
+        if worker is not None:
+            worker.set_preview_enabled(False)
+            worker.stop()
+        if persist:
+            self.posture_config["posture_enabled"] = False
+            self._save_posture_config()
+        self.posture_start_button.setEnabled(True)
+        self.posture_stop_button.setEnabled(False)
+        self.posture_status_label.setText("坐姿评估已停止，摄像头已释放。")
+        self._posture_preview_pixmap = QPixmap()
+        self.posture_preview_label.setPixmap(QPixmap())
+        self.posture_preview_label.setText("本地摄像头预览（画面不保存、不上传）")
+
+    def recalibrate_posture_assessment(self) -> None:
+        self.posture_config.pop("posture_baseline", None)
+        self._save_posture_config()
+        worker = self.posture_worker
+        if worker is None or not worker.running:
+            self.start_posture_assessment()
+            return
+        worker.request_recalibration()
+        reference = float(
+            self.posture_config.get("screen_distance_reference_cm", 60.0)
+        )
+        self.posture_status_label.setText(
+            f"重新校准：请正对屏幕自然正坐，并保持约 {reference:g} cm。"
+        )
+
+    def _poll_posture_events(self) -> None:
+        try:
+            while True:
+                kind, payload = self.posture_event_queue.get_nowait()
+                if kind in {"started", "camera_status", "calibrating"}:
+                    self.posture_status_label.setText(str(payload))
+                elif kind == "calibrated" and isinstance(payload, CalibrationData):
+                    self.posture_config["posture_baseline"] = payload.to_mapping()
+                    self._save_posture_config()
+                    suffix = (
+                        "坐姿与离屏距离基线已记录。"
+                        if payload.screen_distance is not None
+                        else "坐姿基线已记录；虹膜样本不足，离屏距离暂不可用。"
+                    )
+                    self.posture_status_label.setText(suffix)
+                elif kind == "snapshot" and isinstance(payload, PostureSnapshot):
+                    self.posture_snapshot = payload
+                    self._record_posture_snapshot(payload)
+                elif kind == "error":
+                    self.posture_last_error = str(payload)
+                    self.posture_config["posture_enabled"] = False
+                    self._save_posture_config()
+                    self.posture_worker = None
+                    self.posture_start_button.setEnabled(True)
+                    self.posture_stop_button.setEnabled(False)
+                    self.posture_status_label.setText(
+                        f"坐姿评估停止：{self.posture_last_error}"
+                    )
+                    self.posture_preview_label.setPixmap(QPixmap())
+                    self.posture_preview_label.setText(
+                        "没有取得有效摄像头画面，请查看运行状态。"
+                    )
+                elif kind == "stopped" and self.posture_worker is not None:
+                    if not self.posture_worker.running:
+                        self.posture_worker = None
+                        self.posture_start_button.setEnabled(True)
+                        self.posture_stop_button.setEnabled(False)
+        except queue.Empty:
+            pass
+        self._refresh_posture_panel()
+
+    def _record_posture_snapshot(self, snapshot: PostureSnapshot) -> None:
+        now = time.monotonic()
+        if not snapshot.alert_triggered and now - self._last_posture_store_at < 2.5:
+            return
+        self._last_posture_store_at = now
+        payload = snapshot.to_payload()
+        quality = str(payload["signal_quality"])
+        self.storage.insert_sensor_sample(
+            SensorSample(
+                source_type="local_camera",
+                sensor_type="posture",
+                timestamp=snapshot.observed_at,
+                value_json=payload,
+                confidence=snapshot.confidence,
+                quality=quality,
+            )
+        )
+        if not self.push_checkbox.isChecked():
+            return
+        feature = {
+            "schema_version": "1.0",
+            "sensor_id": f"camera-{snapshot.camera_index}",
+            "sensor_kind": "posture",
+            "observed_at": snapshot.observed_at,
+            "quality": quality,
+            "confidence": snapshot.confidence,
+            "payload": payload,
+        }
+        self._run_task(
+            lambda: self.agent.push_feature(feature),
+            None,
+            "坐姿评分推送失败",
+        )
+
+    def _refresh_posture_panel(self) -> None:
+        snapshot = self.posture_snapshot
+        if snapshot is not None:
+            self.posture_score_card.set_value(snapshot.score)
+            if snapshot.posture_state == "calibrating":
+                stage = (
+                    f"校准 {snapshot.calibration_sample_count}/"
+                    f"{snapshot.calibration_sample_target or '?'}"
+                )
+            else:
+                stage = {
+                    "good": "坐姿良好",
+                    "attention": "需要关注",
+                    "bad": "提醒状态",
+                    "no_pose": "关键点不稳",
+                }.get(snapshot.posture_state, "等待评估")
+            self.posture_stage_card.set_value(stage)
+            self.posture_quality_card.set_value(
+                f"{snapshot.confidence * 100:.0f}%"
+            )
+            if snapshot.screen_distance is not None:
+                suffix = "cm · 过近" if snapshot.screen_distance.too_close else "cm"
+                self.posture_distance_card.set_value(
+                    f"{snapshot.screen_distance.distance_cm:.1f}", suffix
+                )
+            elif snapshot.screen_distance_calibrated:
+                self.posture_distance_card.set_value("稳定中…", "")
+            else:
+                self.posture_distance_card.set_value("待校准", "")
+
+            if snapshot.posture_state == "calibrating":
+                text = snapshot.quality_hint or (
+                    "请自然正坐并让眼睛、鼻子和双肩完整进入画面。"
+                )
+            elif snapshot.posture_state == "no_pose":
+                text = snapshot.quality_hint or "未获得稳定关键点，请调整摄像头。"
+            else:
+                text = f"坐姿 {snapshot.score if snapshot.score is not None else '--'} 分"
+                if snapshot.angles is not None:
+                    text += (
+                        f" · 颈倾 {snapshot.angles.neck_inclination:.1f}°"
+                        f" · 头倾 {snapshot.angles.head_tilt:.1f}°"
+                        f" · 肩倾 {snapshot.angles.shoulder_tilt:.1f}°"
+                    )
+                if snapshot.screen_distance is not None:
+                    text += f" · 离屏 {snapshot.screen_distance.distance_cm:.1f} cm"
+            worker = self.posture_worker
+            if worker is not None and worker.camera_description:
+                text += f"\n图像源：{worker.camera_description}"
+            self.posture_status_label.setText(text)
+
+        worker = self.posture_worker
+        if worker is None:
+            return
+        png = worker.latest_preview_png()
+        if not png:
+            return
+        pixmap = QPixmap()
+        if not pixmap.loadFromData(png, "PNG"):
+            return
+        self._posture_preview_pixmap = pixmap
+        self.posture_preview_label.setText("")
+        self.posture_preview_label.setPixmap(
+            pixmap.scaled(
+                self.posture_preview_label.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
 
     def _show_packet(self, packet) -> None:
         parsed = json.dumps(packet.parsed_json, ensure_ascii=False) if packet.parsed_json else ""
@@ -904,11 +1182,30 @@ class MainWindow(QMainWindow):
         self.humidity_card.set_value(humidity, f"%RH · {reading.signal_quality}")
 
     def _show_ble_connections(self, connections: list[dict[str, Any]]) -> None:
-        if connections:
-            names = ", ".join(str(item.get("name") or item.get("address")) for item in connections)
-            self.ble_status.setText(f"● 已连接 {len(connections)} 个：{names}")
-        else:
-            self.ble_status.setText("● 未连接")
+        selected_address = self._selected_ble_address()
+        self._connected_ble_devices = [dict(item) for item in connections]
+        self._connected_ble_addresses = {
+            self._ble_address_key(item.get("address"))
+            for item in connections
+            if item.get("address")
+        }
+        self._render_ble_devices(selected_address)
+        self._restore_ble_connection_status()
+
+    def _restore_ble_connection_status(self) -> None:
+        if self._agent_api_unavailable and self.push_checkbox.isChecked():
+            self.ble_status.setText("● Agent 暂不可用，采集仍在继续")
+            return
+        if self._connected_ble_devices:
+            names = ", ".join(
+                str(item.get("name") or item.get("address"))
+                for item in self._connected_ble_devices
+            )
+            self.ble_status.setText(
+                f"● 已连接 {len(self._connected_ble_devices)} 个：{names}"
+            )
+            return
+        self.ble_status.setText("● 未连接")
 
     def _agent_features(self) -> list[VitalTrend | EnvironmentReading]:
         result: list[VitalTrend | EnvironmentReading] = []
@@ -916,7 +1213,13 @@ class MainWindow(QMainWindow):
         environment = self.environment_aggregator.reading()
         if vital.heart_rate_bpm is not None or vital.raw_ppg_available or vital.ppg_stream_mode == "ppi":
             result.append(vital)
-        if environment.temperature_c is not None or environment.humidity_percent is not None:
+        if (
+            environment.temperature_c is not None
+            or environment.humidity_percent is not None
+        ) and (
+            environment.measurement_session_id is None
+            or environment.point_measurement_complete
+        ):
             result.append(environment)
         return result
 
@@ -928,8 +1231,17 @@ class MainWindow(QMainWindow):
 
     def _show_agent_status(self, ok: bool, message: str) -> None:
         self._log(message)
-        if not ok and self.push_checkbox.isChecked() and "已关闭" not in message:
-            self.ble_status.setText("● Agent 暂不可用，采集仍在继续")
+        if "已关闭" in message:
+            self._agent_api_unavailable = False
+            self._restore_ble_connection_status()
+            return
+        if not ok and self.push_checkbox.isChecked():
+            self._agent_api_unavailable = True
+            self._restore_ble_connection_status()
+            return
+        if ok and "已推送到 Agent" in message:
+            self._agent_api_unavailable = False
+            self._restore_ble_connection_status()
 
     def choose_watch_directory(self) -> None:
         selected = QFileDialog.getExistingDirectory(self, "选择 Windows 蓝牙接收目录", self.watch_directory.text())
@@ -1073,6 +1385,10 @@ class MainWindow(QMainWindow):
         return f"{value:.1f} GB"
 
     def closeEvent(self, event) -> None:
+        try:
+            self.stop_posture_assessment(persist=False)
+        except Exception:
+            logging.getLogger(__name__).exception("Posture worker shutdown failed")
         for transport in (self.file_watcher, self.serial, self.http, self.ble):
             try:
                 transport.stop()

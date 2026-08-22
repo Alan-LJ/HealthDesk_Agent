@@ -15,6 +15,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
 from .events import EventBroker
+from .fusion import FusionWindowService
 from .repository import AgentRepository
 from .rag.models import KnowledgeSearchRequest, KnowledgeSearchResponse
 from .rag.service import HealthKnowledgeService
@@ -25,7 +26,9 @@ from .schemas import (
     AgentRunResponse,
     AgentThresholds,
     FeatureEnvelope,
+    FusionWindow,
     IngestionResponse,
+    UserFeedback,
 )
 from .tools import HealthDeskTools
 from .user_profile import load_active_profile
@@ -38,6 +41,7 @@ class HealthDeskService:
             os.getenv("HDA_RAG_DB", "data/rag/healthdesk_knowledge.db")
         )
         self.tools = HealthDeskTools(self.repository, self.knowledge)
+        self.fusion = FusionWindowService(self.repository)
         self.runtime = HealthDeskRuntime(self.repository, self.tools)
         self.events = EventBroker()
         self.posture_reminders = PostureReminderMonitor()
@@ -87,6 +91,8 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
                 "ble_environment",
                 "local_posture_assessment",
                 "local_screen_distance",
+                "time_aligned_fusion_windows",
+                "declared_activity_context",
                 "langgraph_single_agent",
                 "desktop_pet_sse",
                 "local_health_rag",
@@ -199,6 +205,63 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
     ) -> list[dict[str, Any]]:
         try:
             return service.tools.query_metric_history(metric, hours, limit)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/fusion/windows/latest", response_model=FusionWindow)
+    async def latest_fusion_window(
+        minutes: int = Query(default=1, ge=1, le=1440),
+    ) -> FusionWindow:
+        return service.fusion.latest(minutes)
+
+    @app.get("/api/v1/fusion/windows", response_model=list[FusionWindow])
+    async def fusion_windows(
+        started_at: datetime,
+        ended_at: datetime,
+        window_minutes: int = Query(default=1, ge=1, le=1440),
+    ) -> list[FusionWindow]:
+        try:
+            return service.fusion.series(
+                started_at,
+                ended_at,
+                window_minutes=window_minutes,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/feedback", status_code=201)
+    async def save_feedback(feedback: UserFeedback) -> dict[str, Any]:
+        if feedback.observed_at > datetime.now(timezone.utc) + timedelta(minutes=5):
+            raise HTTPException(
+                status_code=422,
+                detail="observed_at cannot be more than 5 minutes in the future",
+            )
+        feedback_id = service.repository.save_user_feedback(feedback)
+        service.events.publish(
+            "user_feedback",
+            {
+                "feedback_id": feedback_id,
+                "user_id": feedback.user_id,
+                "observed_at": feedback.observed_at.isoformat(),
+                "trigger": feedback.trigger,
+            },
+        )
+        return {"accepted": True, "feedback_id": feedback_id}
+
+    @app.get("/api/v1/feedback", response_model=list[UserFeedback])
+    async def feedback_history(
+        started_at: datetime,
+        ended_at: datetime,
+        user_id: str = Query(default="local-user", min_length=1, max_length=100),
+        limit: int = Query(default=2000, ge=1, le=10000),
+    ) -> list[dict[str, Any]]:
+        try:
+            return service.repository.feedback_range(
+                started_at,
+                ended_at,
+                user_id=user_id,
+                limit=limit,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
