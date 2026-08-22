@@ -8,7 +8,7 @@
     <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white" />
     <img alt="Windows 11" src="https://img.shields.io/badge/Platform-Windows%2011-0078D4?logo=windows11&logoColor=white" />
     <img alt="HealthDesk Agent MVP 0.6.0" src="https://img.shields.io/badge/Status-MVP%200.6.0-0C4A6E" />
-    <img alt="153 tests passed" src="https://img.shields.io/badge/Tests-153%20passed-059669" />
+    <img alt="167 tests passed" src="https://img.shields.io/badge/Tests-167%20passed-059669" />
     <img alt="Local first" src="https://img.shields.io/badge/Privacy-Local--first-7C3AED" />
   </p>
 </div>
@@ -46,13 +46,33 @@
   </tr>
 </table>
 
-### Polar PPG 与环境温湿度联采
+### 当前最新实现：数据采集面板
 
 <p align="center">
-  <img src="./docs/assets/demo/collector-polar-ykt-environment.png" alt="HealthDesk Local Data Collector 同时采集 Polar Verity Sense PPG 与 YKT-S05 温湿度数据" />
+  <img src="./docs/assets/demo/collector-latest-posture-fusion.png" alt="HealthDesk Local Data Collector 最新数据采集面板：BLE、Polar、温湿度与本地坐姿评估" />
   <br />
-  <sub>Windows 实机联调：Polar Verity Sense 55 Hz 三通道原始 PPG 与 YKT-S05 标准 BLE ESS 温湿度数据同时接入、解析并写入本地 SQLite</sub>
+  <strong>图一：当前最新实现——数据采集面板</strong><br />
+  <sub>Windows 实机联调：已连接 Polar Verity Sense 与 YKT-S05；统一展示 BLE 设备、心率与环境数据，并在 Collector 内启动、预览和校准本地坐姿评估。结构化结果可写入 SQLite 并推送给 HealthDesk Agent。</sub>
 </p>
+
+### 小灵主动健康提醒
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/assets/demo/xiaoling-posture-low-score-reminder.png" alt="小灵在坐姿评分连续一分钟低于 80 分时主动提醒" />
+      <br />
+      <strong>图二：连续低分坐姿提醒</strong><br />
+      <sub>坐姿评分连续 1 分钟低于 80 分后，小灵建议暂停片刻、活动身体并重新坐好。</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/assets/demo/xiaoling-environment-reminder.png" alt="小灵在室温偏高且湿度较大时主动提醒" />
+      <br />
+      <strong>图三：温湿度异常提醒</strong><br />
+      <sub>检测到室温偏高且湿度较大时，小灵建议开窗通风或开启除湿设备。</sub>
+    </td>
+  </tr>
+</table>
 
 ### 本地坐姿评估
 
@@ -66,7 +86,7 @@
     <td width="32%" align="center">
       <img src="./docs/assets/demo/xiaoling-health-menu.png" alt="小灵 HealthDesk 健康菜单" />
       <br />
-      <sub>健康快照、传感器检查、坐姿面板、重新校准与提醒静音</sub>
+      <sub>桌宠读取结构化坐姿结果；摄像头启动、预览与重新校准统一由 Collector 管理</sub>
     </td>
   </tr>
 </table>
@@ -151,11 +171,12 @@
 | 模块 | 状态 | 当前实现 |
 |---|---|---|
 | Polar Verity Sense | 已完成并实机验证 | Windows BLE 扫描与 GATT 连接；标准 Heart Rate Service；Polar PMD PPG/PPI 控制、订阅与解析 |
-| Local Data Collector | 已完成 | PySide6 桌面端；设备历史、GATT 浏览、实时指标、SQLite、Agent 周期推送；支持从小灵菜单启动或唤醒 |
+| Local Data Collector | 已完成 | PySide6 桌面端；BLE 设备管理、实时指标、SQLite、Agent 周期推送，以及坐姿评估的启动、预览与重新校准；支持从小灵菜单启动或唤醒 |
 | 本地坐姿评估 | 四种办公场景已实机验证；绝对误差待量化 | MediaPipe Pose + Face Landmarker；上半身评分；双眼虹膜离屏测距；个人基线；质量门控与摄像头自动恢复 |
 | 健康状态 Agent | 已完成 | FastAPI + Pydantic + LangGraph；语义 Tool 路由；确定性健康规则；Guardrail；Trace 持久化 |
 | 桌宠“小灵” | 已完成 | Windows 透明桌宠、状态动画、拖拽、菜单、聊天、主动气泡、健康面板；支持闲置贴边隐身与鼠标移入唤醒 |
 | 用户活动状态 | 已完成 | “工作 / 休息 / 运动 / 吃饭”互斥切换；状态气泡与动画反馈；30 秒检查点；北京时间每日区间和累计时长本地记录 |
+| 传感器融合基础 | 第一阶段已完成 | 活动上下文进入 `FeatureEnvelope`；SQLite 事件范围查询；1～1440 分钟时间窗口、来源、覆盖率、缺失模态与质量统计；EMA 标签契约与本地接口 |
 | 坐姿主动提醒 | 已完成 | 有效评分连续 60 秒低于 80 分时触发；断流/丢点重置；恢复后重新布防；阈值可配置 |
 | 本地健康 RAG | 已完成 | PDF/HTML/Markdown 预处理、OCR、父子切块、FTS5 + 多语向量混合召回、来源与页码追踪 |
 | 环境温湿度 | 标准 ESS 实机验证通过；YKT-S06 私有广播适配完成 | 已使用 YKT-S05 验证标准 BLE ESS `0x181A` 与 Polar PPG 并行采集；支持 YKT-S06 默认私有广播、五种采样通道、持续广播监听、温湿度阈值和 Agent Tool |
@@ -273,7 +294,7 @@ Collector 与 Agent 之间使用统一特征契约，而不是为每个硬件单
 {
   "schema_version": "1.0",
   "sensor_id": "device-or-logical-id",
-  "sensor_kind": "ppg_vital | environment | posture | sensor_health",
+  "sensor_kind": "ppg_vital | environment | posture | activity_context | sensor_health",
   "observed_at": "2026-08-07T08:00:00+00:00",
   "quality": "high",
   "confidence": 0.95,
@@ -298,6 +319,26 @@ $env:HDA_CAPABILITY_PROFILE = "ykt-s06"  # 也可使用 polar-office / generic-b
 发现事件和 RSSI 波动保持为瞬时事件；通过可信 `FeatureEnvelope` 校验的广播特征才会写入 SQLite，并复用现有环境聚合、Agent 推送和桌宠链路。当前只加载随项目发布、经过审核的内置插件，不扫描外部目录，也不支持动态安装或热重载。
 
 接口、Manifest、Profile、生命周期和新增设备步骤见 [内置能力插件架构](./docs/PLUGIN_ARCHITECTURE.md)。
+
+### 6. 传感器融合基础
+
+桌宠声明的“工作 / 休息 / 运动 / 吃饭”状态现在每 30 秒通过
+`activity_context` 特征推送到 Agent，包含当前状态持续时间、连续工作时间、距最近休息时间和
+当天累计。该状态是用户声明的上下文，不等同于摄像头存在检测或真实坐姿时长。
+
+`FusionWindowService` 将不同频率的 PPG、温湿度、坐姿、离屏距离和活动上下文按事件时间
+汇总为统一窗口。窗口支持 1～1440 分钟，包含最新值、均值、分位数、每分钟斜率、分钟覆盖率、
+信号质量、来源设备以及缺失模态。第一阶段只建立模型输入，不输出未经验证的健康概率；
+`RiskForecast` 的五个风险头默认保持 `unknown`，供后续规则和个性化模型实现。
+
+YKT 温湿度当前按“点测”处理：每次 ESS 连接后取得的第一组完整温湿度会冻结为环境快照，
+同一连接的后续轮询只保留在 Collector 本地记录中；融合窗口持续复用该快照，直到下一次连接
+产生新点测。复用不会改写原始采集时间，API 会通过
+`carried_forward_sensor_kinds` 和 `carried_forward_age_seconds` 明确标记沿用状态；PPG 与坐姿等
+实时模态仍必须在窗口内产生新事件，不会沿用历史值。
+
+本地 `UserFeedback` 契约与 API 已预留颈肩不适、眼疲劳、精神疲劳、热感觉、休息需求和
+干预效果等 EMA 标签。当前不会自动弹出问卷；标签采集界面属于后续阶段。
 
 ## 技术栈
 
@@ -401,10 +442,10 @@ $env:HDA_LLM_MODEL = "deepseek-chat"
 
 ### 坐姿评估
 
-1. 右键小灵，选择 `HealthDesk 健康 → 启用本地坐姿评估`；
-2. 打开坐姿评估面板，让头部和双肩完整进入画面；
+1. 打开 Collector，在 BLE 数据采集页左侧点击“启动坐姿评估”；
+2. 在本地预览中让眼睛、鼻子和双肩完整进入画面；
 3. 在 `设置 → 坐姿评估` 填写校准时实际的眼睛到屏幕平面距离，默认 60 cm；
-4. 用尺子确认该距离，正对屏幕自然正坐并执行“重新校准”；
+4. 用尺子确认该距离，正对屏幕自然正坐并在 Collector 中执行“重新校准”；
 5. 查看实时分数、离屏距离、角度和质量；连续低分达到配置时间后，小灵主动提醒。
 
 ### 温湿度演示
@@ -452,9 +493,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\demo_environment.ps1 -Tempera
 
 | 接口 | 作用 |
 |---|---|
-| `POST /api/v1/ingestion/features` | 接收 PPG、环境和坐姿结构化特征 |
+| `POST /api/v1/ingestion/features` | 接收 PPG、环境、坐姿和活动上下文结构化特征 |
 | `GET /api/v1/state/current` | 获取统一实时健康快照 |
 | `GET /api/v1/sensors/health` | 检查数据源在线状态、质量和新鲜度 |
+| `GET /api/v1/fusion/windows/latest` | 获取最新的时间对齐融合窗口 |
+| `GET /api/v1/fusion/windows` | 按起止时间和窗口分钟数重采样历史特征 |
+| `POST /api/v1/feedback` | 保存一条本地用户 EMA 标签 |
+| `GET /api/v1/feedback` | 查询指定时间范围的本地 EMA 标签 |
 | `GET /api/v1/tools` | 查看 Agent 可调用的语义 Tool |
 | `POST /api/v1/agent/run` | 执行 Agent 工作流 |
 | `GET /api/v1/agent/graph` | 获取 LangGraph Mermaid 图 |
@@ -469,6 +514,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\demo_environment.ps1 -Tempera
 HealthDesk_Agent/
 ├─ local_collector/          # BLE、Polar PMD、桌面采集 UI、SQLite 与 Agent 推送
 ├─ healthdesk_agent/         # API、LangGraph、Tools、Guardrail、桌宠与坐姿模块
+│  ├─ fusion/                # 多模态事件时间对齐、重采样、质量与缺失门控
 │  ├─ rag/                   # 文档处理、切块、索引、检索与评测
 │  ├─ assets/                # 小灵动画和桌宠配置
 │  └─ tests/
@@ -484,7 +530,7 @@ HealthDesk_Agent/
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-当前本地回归结果：`153 passed`。覆盖 Polar/BLE 解析、广播帧标准化、持续广播监听、Decoder 异常隔离与撤销、注册失败回滚、BTHome v2、YKT-S06 五种采样通道与异常值、Manifest/Profile 依赖、Tool 注入、广播特征持久化、SQLite、数据契约、坐姿评分、双眼虹膜几何、头部姿态门控、距离时间窗口、摄像头恢复、连续低分状态机、RAG 字段预切词与查询策略、Top-5、LLM 回退、LangGraph Trace、Guardrail、SSE、桌宠状态映射、四态区间记录与崩溃检查点、用户资料持久化、在线/离线人格生成、Agent 人格注入、Collector 菜单启动与贴边隐身几何。
+当前本地回归结果：`167 passed`。覆盖 Polar/BLE 解析、广播帧标准化、持续广播监听、Decoder 异常隔离与撤销、注册失败回滚、BTHome v2、YKT-S06 五种采样通道与异常值、Manifest/Profile 依赖、Tool 注入、广播特征持久化、SQLite、数据契约、多模态时间窗口、活动上下文携带与过期、EMA 标签存取、坐姿评分、双眼虹膜几何、头部姿态门控、距离时间窗口、摄像头恢复、连续低分状态机、Collector 坐姿面板与桌宠控制权迁移、RAG 字段预切词与查询策略、Top-5、LLM 回退、LangGraph Trace、Guardrail、SSE、桌宠状态映射、四态区间记录与崩溃检查点、用户资料持久化、在线/离线人格生成、Agent 人格注入、Collector 菜单启动与贴边隐身几何。
 
 ## 隐私与安全边界
 
