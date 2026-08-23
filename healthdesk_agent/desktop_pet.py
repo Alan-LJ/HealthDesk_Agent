@@ -252,6 +252,7 @@ class LocalAgentClient:
         task: str,
         user_id: str = "desktop-pet",
         knowledge_response_mode: str = "llm_refine",
+        thread_id: str = "default",
     ) -> dict[str, Any]:
         request = urllib.request.Request(
             f"{self.base_url}/api/v1/agent/run",
@@ -259,6 +260,7 @@ class LocalAgentClient:
                 {
                     "task": task,
                     "user_id": user_id,
+                    "thread_id": thread_id,
                     "knowledge_response_mode": normalize_knowledge_response_mode(
                         knowledge_response_mode
                     ),
@@ -572,6 +574,7 @@ class HealthDeskPet(CompanionPetBase):
         show_action: bool = True,
         user_id: str = "desktop-pet",
         knowledge_response_mode: str = "llm_refine",
+        thread_id: str = "default",
     ) -> None:
         self.play_state("waiting", 20)
 
@@ -581,6 +584,7 @@ class HealthDeskPet(CompanionPetBase):
                     task,
                     user_id=user_id,
                     knowledge_response_mode=knowledge_response_mode,
+                    thread_id=thread_id,
                 )
                 output = response["output"]
                 if show_action:
@@ -1459,6 +1463,7 @@ class HealthDeskPet(CompanionPetBase):
             show_action=False,
             user_id="desktop-pet-chat",
             knowledge_response_mode=knowledge_response_mode,
+            thread_id=str(self.config.get("conversation_thread_id", "desktop-pet-main")),
         )
 
     def _send_external_chat(self) -> None:

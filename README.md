@@ -7,7 +7,7 @@
   <p>
     <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white" />
     <img alt="Windows 11" src="https://img.shields.io/badge/Platform-Windows%2011-0078D4?logo=windows11&logoColor=white" />
-    <img alt="HealthDesk Agent MVP 0.6.0" src="https://img.shields.io/badge/Status-MVP%200.6.0-0C4A6E" />
+    <img alt="HealthDesk Agent MVP 0.7.0" src="https://img.shields.io/badge/Status-MVP%200.7.0-0C4A6E" />
     <img alt="167 tests passed" src="https://img.shields.io/badge/Tests-167%20passed-059669" />
     <img alt="Local first" src="https://img.shields.io/badge/Privacy-Local--first-7C3AED" />
   </p>
@@ -173,7 +173,7 @@
 | Polar Verity Sense | 已完成并实机验证 | Windows BLE 扫描与 GATT 连接；标准 Heart Rate Service；Polar PMD PPG/PPI 控制、订阅与解析 |
 | Local Data Collector | 已完成 | PySide6 桌面端；BLE 设备管理、实时指标、SQLite、Agent 周期推送，以及坐姿评估的启动、预览与重新校准；支持从小灵菜单启动或唤醒 |
 | 本地坐姿评估 | 四种办公场景已实机验证；绝对误差待量化 | MediaPipe Pose + Face Landmarker；上半身评分；双眼虹膜离屏测距；个人基线；质量门控与摄像头自动恢复 |
-| 健康状态 Agent | 已完成 | FastAPI + Pydantic + LangGraph；语义 Tool 路由；确定性健康规则；Guardrail；Trace 持久化 |
+| 健康状态 Agent | 已完成 | FastAPI + Pydantic + LangGraph；`thread_id` Checkpoint；跨会话语义记忆；Token 预算压缩；最多两轮的受控证据补全；确定性健康规则与 Guardrail |
 | 桌宠“小灵” | 已完成 | Windows 透明桌宠、状态动画、拖拽、菜单、聊天、主动气泡、健康面板；支持闲置贴边隐身与鼠标移入唤醒 |
 | 用户活动状态 | 已完成 | “工作 / 休息 / 运动 / 吃饭”互斥切换；状态气泡与动画反馈；30 秒检查点；北京时间每日区间和累计时长本地记录 |
 | 传感器融合基础 | 第一阶段已完成 | 活动上下文进入 `FeatureEnvelope`；SQLite 事件范围查询；1～1440 分钟时间窗口、来源、覆盖率、缺失模态与质量统计；EMA 标签契约与本地接口 |
@@ -204,12 +204,16 @@ flowchart TB
     API --> State[(SQLite<br/>最新状态、历史、Trace)]
 
     subgraph Agent[HealthDesk Agent]
-        Context[load_context]
+        Context[load_context / recall_memory<br/>budget_context]
         Tools[execute_tools<br/>PPG / 环境 / 坐姿 / 设备状态]
+        Assess{assess_evidence}
         Reason[reason<br/>确定性判断 + 可选 LLM]
         Guard[guardrail]
-        Trace[persist_trace]
-        Context --> Tools --> Reason --> Guard --> Trace
+        Memory[write_memory / compact_context]
+        Trace[persist_trace / checkpoint]
+        Context --> Tools --> Assess
+        Assess -->|证据不足且未到上限| Tools
+        Assess -->|充分或到达上限| Reason --> Guard --> Memory --> Trace
     end
 
     State --> Context
@@ -222,16 +226,22 @@ flowchart TB
 ### Agent 工作流
 
 ```text
-load_context → execute_tools → reason → guardrail → persist_trace
+load_context → recall_memory → budget_context → execute_tools
+→ assess_evidence ──证据不足且未到上限──┐
+        ↑───────────────────────────────┘
+→ reason → guardrail → write_memory → compact_context → persist_trace
 ```
 
-- `load_context`：识别任务意图，选择最小必要 Tool 集合；
+- `load_context / recall_memory`：恢复 `thread_id` 会话并召回同一用户的跨会话记忆；
+- `budget_context`：按 12K 默认输入预算裁剪最近消息、摘要、记忆和 RAG 证据；完整历史仍保存在 SQLite；
 - `execute_tools`：读取结构化心率、坐姿、环境、设备状态或知识库证据；
+- `assess_evidence`：趋势问题补查历史指标，指代型知识问题可携带线程上下文重试，默认最多两轮；
 - `reason`：规则负责阈值、质量和状态判断，LLM 只负责有证据约束的表达提炼；
 - `guardrail`：限制诊断性语言，保留非医疗边界和结构化输出；
-- `persist_trace`：保存输入、工具序列、证据来源、运行模式和最终动作，便于复盘。
+- `write_memory / compact_context`：保存完整对话，仅提取用户明确表达的长期偏好、设备、目标和后续事项，并对旧上下文做带来源 ID 的滚动摘要；
+- `persist_trace`：保存输入、工具序列、证据来源、运行模式和最终动作；LangGraph SQLite Checkpointer 同时保存节点状态，支持恢复和检查。
 
-选择单 Agent 顺序图，是因为当前 MVP 的数据源和任务边界清晰。相比多 Agent，它延迟更低、状态更容易审计，也便于理解和复盘每一步为什么发生。
+选择单 Agent 受控循环图，是因为当前数据源和健康安全边界清晰。简单问题保持一次工具执行；只有趋势补查或指代型知识检索证据不足时才进入第二轮。相比无界 ReAct 或多 Agent，它延迟更可控，同时利用 LangGraph 条件边、Checkpoint 和线程状态实现恢复与审计。
 
 ## 核心设计
 
@@ -501,8 +511,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\demo_environment.ps1 -Tempera
 | `POST /api/v1/feedback` | 保存一条本地用户 EMA 标签 |
 | `GET /api/v1/feedback` | 查询指定时间范围的本地 EMA 标签 |
 | `GET /api/v1/tools` | 查看 Agent 可调用的语义 Tool |
-| `POST /api/v1/agent/run` | 执行 Agent 工作流 |
+| `POST /api/v1/agent/run` | 使用 `thread_id` 执行受控 Agent 循环 |
 | `GET /api/v1/agent/graph` | 获取 LangGraph Mermaid 图 |
+| `GET /api/v1/conversations/threads` | 查询用户会话 |
+| `GET /api/v1/conversations/threads/{thread_id}/messages` | 查询完整会话消息 |
+| `GET /api/v1/conversations/threads/{thread_id}/summary` | 查询 Token 预算滚动摘要 |
+| `GET /api/v1/memories` | 查询或语义检索跨会话记忆 |
+| `DELETE /api/v1/memories/{memory_id}` | 删除指定用户记忆 |
 | `GET /api/v1/knowledge/status` | 查看本地知识库状态 |
 | `POST /api/v1/knowledge/search` | 执行带领域过滤的混合检索 |
 | `GET /api/v1/reasoner/status` | 查看 LLM 可用性，不返回密钥 |
@@ -530,17 +545,19 @@ HealthDesk_Agent/
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-当前本地回归结果：`167 passed`。覆盖 Polar/BLE 解析、广播帧标准化、持续广播监听、Decoder 异常隔离与撤销、注册失败回滚、BTHome v2、YKT-S06 五种采样通道与异常值、Manifest/Profile 依赖、Tool 注入、广播特征持久化、SQLite、数据契约、多模态时间窗口、活动上下文携带与过期、EMA 标签存取、坐姿评分、双眼虹膜几何、头部姿态门控、距离时间窗口、摄像头恢复、连续低分状态机、Collector 坐姿面板与桌宠控制权迁移、RAG 字段预切词与查询策略、Top-5、LLM 回退、LangGraph Trace、Guardrail、SSE、桌宠状态映射、四态区间记录与崩溃检查点、用户资料持久化、在线/离线人格生成、Agent 人格注入、Collector 菜单启动与贴边隐身几何。
+当前本地回归结果：`173 passed`。覆盖 Polar/BLE 解析、广播帧标准化、持续广播监听、Decoder 异常隔离与撤销、注册失败回滚、BTHome v2、YKT-S06 五种采样通道与异常值、Manifest/Profile 依赖、Tool 注入、广播特征持久化、SQLite、数据契约、多模态时间窗口、活动上下文携带与过期、EMA 标签存取、坐姿评分、双眼虹膜几何、头部姿态门控、距离时间窗口、摄像头恢复、连续低分状态机、Collector 坐姿面板与桌宠控制权迁移、RAG 字段预切词与查询策略、Top-5、LLM 回退、LangGraph Checkpoint、跨会话记忆、Token 预算压缩、受控工具循环、Trace、Guardrail、SSE、桌宠状态映射、四态区间记录与崩溃检查点、用户资料持久化、在线/离线人格生成、Agent 人格注入、Collector 菜单启动与贴边隐身几何。
 
 ## 隐私与安全边界
 
 - 摄像头帧只用于本地姿态与虹膜几何推理，不写入 SQLite，不上传到 Agent 或 LLM；Agent 只接收评分、距离、姿态和质量等结构化特征；
 - 原始 PPG 只在 Collector 本地解析和展示，不直接发送给 LLM；
-- DeepSeek 只接收经过校验的结构化摘要和 Top-5 知识证据；
+- 配置 DeepSeek 后，它会接收当前问题、经过校验的结构化摘要、预算内最近对话/显式记忆与 Top-5 知识证据；设置 `HDA_REMOTE_CONTEXT_ENABLED=0` 可禁止发送历史上下文并改用本地压缩回退；
 - 单次心率、RMSSD、坐姿或温湿度读数不会被解释为疾病、压力或情绪结论；
 - 输出统一保留“仅用于办公健康趋势参考，不用于医疗诊断”的安全声明。
 
 ## Roadmap
+
+- **下一阶段已批准：** 通过 API 接入 `Qwen3-VL-2B`，实现视觉资产 Embedding、独立图片检索、图表问答及图例/坐标轴/曲线解析；开始前应提醒项目所有者。详见 [视觉 RAG 下一阶段](./docs/VISUAL_RAG_NEXT_PHASE.md)；
 
 - 使用真实 YKT-S06 完成私有广播与标准 ESS GATT 的交叉联调；
 - 基于统一特征契约扩展其他 BLE 生理与环境传感器；

@@ -24,6 +24,9 @@ class OpenAICompatibleReasoner:
             "deepseek-chat" if deepseek_key else ""
         )
         self.timeout = float(os.getenv("HDA_LLM_TIMEOUT_SEC", "12"))
+        self.remote_context_enabled = os.getenv(
+            "HDA_REMOTE_CONTEXT_ENABLED", "1"
+        ).strip().lower() not in {"0", "false", "no"}
         self.log = logging.getLogger(__name__)
 
     @property
@@ -37,6 +40,7 @@ class OpenAICompatibleReasoner:
             "model": self.model or None,
             "base_url": self.base_url or None,
             "api_key_configured": bool(self.api_key),
+            "remote_context_enabled": self.remote_context_enabled,
         }
 
     @staticmethod
@@ -95,6 +99,7 @@ class OpenAICompatibleReasoner:
         analysis: dict[str, Any],
         knowledge: dict[str, Any] | None = None,
         knowledge_response_mode: str = "llm_refine",
+        conversation_context: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], str]:
         hits = list((knowledge or {}).get("hits") or [])
         is_knowledge_question = bool(hits and self._is_knowledge_question(task))
@@ -114,6 +119,11 @@ class OpenAICompatibleReasoner:
             "summary": analysis["summary"],
             "risk_tags": analysis["risk_tags"],
             "recommendations": analysis["recommendations"],
+            "conversation_context": (
+                conversation_context or {}
+                if self.remote_context_enabled
+                else {"withheld": "HDA_REMOTE_CONTEXT_ENABLED=0"}
+            ),
             "knowledge_evidence": [
                 {
                     "id": f"K{index}",
@@ -135,6 +145,8 @@ class OpenAICompatibleReasoner:
                         profile.system_prompt
                         + "传感器摘要是当前事实，"
                         "knowledge_evidence 是检索证据；只能依据两者回答，不新增测量、诊断或因果推断。"
+                        "conversation_context 只用于理解指代、用户明确偏好和历史决策；"
+                        "其中的历史传感器值不得当作当前值，也不得将推断写成用户事实。"
                         "知识问答中的具体结论使用[K1]这类编号就近标注；证据不足时明确说不知道。"
                         "不要复制长段原文，不要输出 Markdown 标题、粗体标记、目录或孤立页码。"
                         "先直接回答用户问题，再给 1 到 3 条可执行建议；不要把特定人群建议泛化给普通成年人。"
@@ -186,3 +198,85 @@ class OpenAICompatibleReasoner:
                     "rag_raw_chunks_after_llm_error",
                 )
             return analysis, "local_deterministic_fallback"
+
+    def compress_history(
+        self,
+        previous_summary: dict[str, Any],
+        messages: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Create a bounded, source-linked semantic summary when an LLM is available.
+
+        Callers retain a deterministic extractive fallback, so conversation
+        persistence and compaction remain available offline.
+        """
+
+        if not self.available or not self.remote_context_enabled:
+            raise RuntimeError("Remote history summarizer is not configured or allowed")
+        url = (
+            self.base_url
+            if self.base_url.endswith("/chat/completions")
+            else f"{self.base_url}/chat/completions"
+        )
+        payload_messages = [
+            {
+                "message_id": item.get("message_id"),
+                "role": item.get("role"),
+                "content": item.get("content"),
+                "created_at": item.get("created_at"),
+            }
+            for item in messages
+        ]
+        body = {
+            "model": self.model,
+            "temperature": 0.0,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "将历史对话压缩成严格 JSON。只保留用户明确陈述的稳定事实、偏好、"
+                        "已做决定、未解决问题、设备上下文和健康约束；不要推断疾病或情绪。"
+                        "数值、单位、设备名和时间戳必须原样保留。输出键固定为 stable_facts、"
+                        "user_preferences、decisions、open_questions、device_context、"
+                        "health_constraints、source_message_ids；每个值都是字符串数组，"
+                        "总长度尽量不超过 3000 汉字。"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "previous_summary": previous_summary,
+                            "messages": payload_messages,
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
+            ],
+        }
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        content = payload["choices"][0]["message"]["content"]
+        result = json.loads(content)
+        allowed = (
+            "stable_facts",
+            "user_preferences",
+            "decisions",
+            "open_questions",
+            "device_context",
+            "health_constraints",
+            "source_message_ids",
+        )
+        return {
+            key: [str(value)[:500] for value in result.get(key, []) if str(value).strip()][-20:]
+            for key in allowed
+        }

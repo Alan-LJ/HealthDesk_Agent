@@ -66,11 +66,12 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
     async def lifespan(_app: FastAPI):
         yield
         service.knowledge.close()
+        service.runtime.close()
         service.repository.close()
 
     app = FastAPI(
         title="HealthDesk Agent API",
-        version="0.6.0",
+        version="0.7.0",
         description=(
             "Local-first office health Agent for Polar PPG, BLE environment data, "
             "local posture assessment and Xiao Ling companion actions."
@@ -93,7 +94,10 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
                 "local_screen_distance",
                 "time_aligned_fusion_windows",
                 "declared_activity_context",
-                "langgraph_single_agent",
+                "langgraph_bounded_agent_loop",
+                "thread_scoped_checkpoints",
+                "cross_session_memory",
+                "token_budget_context_compression",
                 "desktop_pet_sse",
                 "local_health_rag",
             ],
@@ -135,6 +139,8 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
                 service.runtime.run,
                 task,
                 "local-user",
+                "llm_refine",
+                "proactive-reminders",
             )
             proactive_action = response.output.pet_action
             if posture_trigger:
@@ -305,10 +311,67 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
             request.task,
             request.user_id,
             request.knowledge_response_mode,
+            request.thread_id,
         )
         service.events.publish("agent_result", response.output.model_dump(mode="json"))
         service.events.publish("pet_action", response.output.pet_action.model_dump(mode="json"))
         return response
+
+    @app.get("/api/v1/conversations/threads")
+    async def conversation_threads(
+        user_id: str = Query(default="local-user", min_length=1, max_length=100),
+        include_archived: bool = False,
+        limit: int = Query(default=100, ge=1, le=1000),
+    ) -> list[dict[str, Any]]:
+        return service.repository.conversation_threads(
+            user_id,
+            include_archived=include_archived,
+            limit=limit,
+        )
+
+    @app.get("/api/v1/conversations/threads/{thread_id}/messages")
+    async def conversation_messages(
+        thread_id: str,
+        user_id: str = Query(default="local-user", min_length=1, max_length=100),
+        limit: int = Query(default=500, ge=1, le=10_000),
+    ) -> list[dict[str, Any]]:
+        return service.repository.conversation_messages(user_id, thread_id, limit=limit)
+
+    @app.get("/api/v1/conversations/threads/{thread_id}/summary")
+    async def conversation_summary(
+        thread_id: str,
+        user_id: str = Query(default="local-user", min_length=1, max_length=100),
+    ) -> dict[str, Any]:
+        return service.repository.get_thread_summary(user_id, thread_id) or {}
+
+    @app.get("/api/v1/memories")
+    async def user_memories(
+        user_id: str = Query(default="local-user", min_length=1, max_length=100),
+        query: str = Query(default="", max_length=1000),
+        limit: int = Query(default=20, ge=1, le=100),
+    ) -> list[dict[str, Any]]:
+        if query.strip():
+            return await asyncio.to_thread(
+                service.runtime.memory.search_memories,
+                user_id,
+                query,
+                limit=limit,
+            )
+        values = service.repository.user_memories(user_id, limit=limit)
+        return [
+            {key: value for key, value in item.items() if key != "embedding"}
+            for item in values
+        ]
+
+    @app.delete("/api/v1/memories/{memory_id}")
+    async def delete_user_memory(
+        memory_id: str,
+        user_id: str = Query(default="local-user", min_length=1, max_length=100),
+    ) -> dict[str, Any]:
+        deleted = service.repository.delete_memory(user_id, memory_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Memory not found")
+        return {"deleted": True, "memory_id": memory_id}
 
     @app.get("/api/v1/config/thresholds", response_model=AgentThresholds)
     async def get_thresholds() -> AgentThresholds:

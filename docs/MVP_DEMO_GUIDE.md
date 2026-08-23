@@ -27,33 +27,37 @@ HealthDesk Agent 是一个面向办公人群的本地健康监测与情绪陪伴
 点击“立即分析健康状态”，让小灵给出动作和气泡。再说明主动坐姿链路：有效评分连续 60 秒低于 80 分时，Agent 先按 `office_health` 领域检索本地知识库，保存引用后才通过 SSE 推送简短气泡；关键点丢失或数据断流不会误累计。随后调用：
 
 ```powershell
-$body = @{ task = "请检查当前所有传感器状态"; user_id = "demo" } | ConvertTo-Json
+$body = @{ task = "请检查当前所有传感器状态"; user_id = "demo"; thread_id = "demo-main" } | ConvertTo-Json
 Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/v1/agent/run" -Method Post -ContentType "application/json" -Body $body
 ```
 
-再打开 `http://127.0.0.1:8000/api/v1/agent/graph`，讲清楚五个节点：
+再打开 `http://127.0.0.1:8000/api/v1/agent/graph`，讲清楚受控循环与记忆节点：
 
 ```mermaid
 flowchart LR
-    A["load_context"] --> B["execute_tools"]
-    B --> C["reason"]
-    C --> D["guardrail"]
-    D --> E["persist_trace"]
+    A["load_context"] --> B["recall_memory"] --> C["budget_context"]
+    C --> D["execute_tools"] --> E{"assess_evidence"}
+    E -->|证据不足且未到上限| D
+    E -->|充分或到达上限| F["reason"] --> G["guardrail"]
+    G --> H["write_memory"] --> I["compact_context"] --> J["persist_trace"]
 ```
 
 讲述重点：
 
-- `load_context`：读取任务并选择少量语义 Tool；
+- `load_context / recall_memory`：按 `thread_id` 恢复对话并召回用户跨会话记忆；
+- `budget_context`：只把预算内最近消息、摘要和相关记忆交给模型；
 - `execute_tools`：只读取结构化最新状态，不碰图片和原始波形；
+- `assess_evidence`：仅在趋势补查或上下文知识检索不足时进入第二轮；
 - `reason`：确定性分析，可选模型只润色表达；
 - `guardrail`：去除诊断性语言并限制结构；
-- `persist_trace`：保存输入、Tool 和最终输出，便于复盘。
+- `write_memory / compact_context`：保存完整对话、明确偏好和带来源的滚动摘要；
+- `persist_trace`：保存输入、Tool 和最终输出，SQLite Checkpoint 支持恢复与复盘。
 
 也可以双击小灵提问“久坐行为对健康有什么影响？”，展示带机构、标题和页码的本地 RAG 回答。
 
 ### 2:15–3:00：讲工程取舍和下一步
 
-“这不是一个多 Agent 拼盘。当前状态分析只有一条主链，原因是数据源少、任务边界清晰，多 Agent 会增加时延和调试成本。RAG 只是一个证据 Tool：确定性规则负责判断传感器异常，知识库负责提供有出处的健康教育信息，不能反过来改写用户的实时测量事实。”
+“这不是一个多 Agent 拼盘或无界 ReAct。简单问题走一次工具执行，只有证据不足时进入最多第二轮；确定性规则负责判断传感器异常，RAG 只提供有出处的健康教育信息，历史记忆也不能改写用户的实时测量事实。”
 
 下一步只说两项：
 

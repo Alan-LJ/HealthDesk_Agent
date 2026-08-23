@@ -359,12 +359,31 @@ class AgentFinalOutput(StrictModel):
 class AgentRunRequest(StrictModel):
     task: str = Field(default="请分析我当前的办公健康状态", min_length=1, max_length=1000)
     user_id: str = Field(default="local-user", min_length=1, max_length=100)
+    thread_id: str = Field(default="default", min_length=1, max_length=128)
     knowledge_response_mode: Literal["raw_chunks", "llm_refine"] = "llm_refine"
+
+
+class AgentContextStats(StrictModel):
+    budget: int = Field(default=12_000, ge=1)
+    projected_tokens: int = Field(default=0, ge=0)
+    current_request_tokens: int = Field(default=0, ge=0)
+    recent_message_tokens: int = Field(default=0, ge=0)
+    thread_summary_tokens: int = Field(default=0, ge=0)
+    recalled_memory_tokens: int = Field(default=0, ge=0)
+    tool_observation_tokens: int = Field(default=0, ge=0)
+    rag_evidence_tokens: int = Field(default=0, ge=0)
+    fixed_and_margin_tokens: int = Field(default=0, ge=0)
+    remaining_tokens: int = Field(default=0, ge=0)
+    recalled_memory_count: int = Field(default=0, ge=0)
+    tool_rounds: int = Field(default=1, ge=0, le=10)
+    compressed: bool = False
 
 
 class AgentRunResponse(StrictModel):
     output: AgentFinalOutput
     trace: list[dict[str, Any]]
+    thread_id: str = "default"
+    context: AgentContextStats = Field(default_factory=AgentContextStats)
 
 
 class IngestionResponse(StrictModel):

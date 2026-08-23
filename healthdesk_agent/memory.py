@@ -1,0 +1,428 @@
+"""Thread-scoped context, durable user memory and token-budget compaction.
+
+The conversation database is the auditable source of truth.  LangGraph
+checkpoints keep resumable execution state, while this module builds a small,
+model-facing projection without deleting the original messages.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import math
+import os
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+
+from .rag.embeddings import DEFAULT_EMBEDDING_MODEL, FastEmbedder
+from .repository import AgentRepository
+
+
+_CJK_RE = re.compile(r"[\u3400-\u9fff]")
+_WORD_RE = re.compile(r"[A-Za-z0-9_]+|[\u3400-\u9fff]")
+_SENTENCE_RE = re.compile(r"(?<=[。！？!?；;])\s*|\n+")
+_MEMORY_TRIGGERS = (
+    "请记住",
+    "记住",
+    "以后",
+    "后续",
+    "下次",
+    "提醒我",
+    "我喜欢",
+    "我偏好",
+    "我习惯",
+    "我希望",
+    "我需要",
+    "我使用",
+    "我正在使用",
+    "我的设备",
+    "我的目标",
+    "i prefer",
+    "i like",
+    "remember",
+    "remind me",
+    "my device",
+    "my goal",
+)
+
+
+def estimate_tokens(value: str) -> int:
+    """Cheap, deterministic estimate suitable for mixed Chinese/English text."""
+
+    value = value or ""
+    cjk = len(_CJK_RE.findall(value))
+    non_cjk = len(_CJK_RE.sub("", value))
+    return max(1, cjk + math.ceil(non_cjk / 4)) if value else 0
+
+
+@dataclass(frozen=True, slots=True)
+class ContextBudget:
+    total_input: int = 12_000
+    current_request: int = 1_000
+    recent_messages: int = 2_500
+    thread_summary: int = 1_200
+    recalled_memories: int = 1_200
+    tool_observations: int = 1_000
+    rag_visual_evidence: int = 3_200
+    fixed_and_margin: int = 1_900
+
+    @classmethod
+    def from_environment(cls) -> "ContextBudget":
+        total = max(4_000, int(os.getenv("HDA_CONTEXT_TOKEN_BUDGET", "12000")))
+        scale = total / 12_000
+        return cls(
+            total_input=total,
+            current_request=max(500, round(1_000 * scale)),
+            recent_messages=max(1_000, round(2_500 * scale)),
+            thread_summary=max(500, round(1_200 * scale)),
+            recalled_memories=max(400, round(1_200 * scale)),
+            tool_observations=max(400, round(1_000 * scale)),
+            rag_visual_evidence=max(900, round(3_200 * scale)),
+            fixed_and_margin=max(800, round(1_900 * scale)),
+        )
+
+
+def _clip_text(value: str, token_limit: int) -> str:
+    value = (value or "").strip()
+    if estimate_tokens(value) <= token_limit:
+        return value
+    low, high = 0, len(value)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if estimate_tokens(value[:middle]) <= token_limit:
+            low = middle
+        else:
+            high = middle - 1
+    return value[:low].rstrip() + "…"
+
+
+def _lexical_similarity(left: str, right: str) -> float:
+    left_tokens = set(token.lower() for token in _WORD_RE.findall(left))
+    right_tokens = set(token.lower() for token in _WORD_RE.findall(right))
+    if not left_tokens or not right_tokens:
+        return 0.0
+    return len(left_tokens & right_tokens) / math.sqrt(len(left_tokens) * len(right_tokens))
+
+
+class ConversationMemoryManager:
+    """Build bounded context and manage explicit, user-scoped durable memories."""
+
+    def __init__(
+        self,
+        repository: AgentRepository,
+        *,
+        budget: ContextBudget | None = None,
+        embedder: Any | None = None,
+    ) -> None:
+        self.repository = repository
+        self.budget = budget or ContextBudget.from_environment()
+        self._embedder = embedder
+        self._embedder_attempted = embedder is not None
+        self.log = logging.getLogger(__name__)
+
+    def _get_embedder(self) -> Any | None:
+        if os.getenv("HDA_MEMORY_DENSE", "1").strip().lower() in {"0", "false", "no"}:
+            return None
+        if not self._embedder_attempted:
+            self._embedder_attempted = True
+            try:
+                cache = Path(os.getenv("HDA_MEMORY_MODEL_DIR", "data/rag/models"))
+                self._embedder = FastEmbedder(
+                    os.getenv("HDA_MEMORY_EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL),
+                    cache,
+                )
+            except Exception as exc:  # pragma: no cover - depends on optional model cache
+                self.log.warning("Memory embedding unavailable; lexical fallback active: %s", exc)
+                self._embedder = None
+        return self._embedder
+
+    def ensure_thread(self, user_id: str, thread_id: str, *, title: str = "") -> None:
+        self.repository.ensure_conversation_thread(user_id, thread_id, title=title)
+
+    def recent_context(self, user_id: str, thread_id: str) -> dict[str, Any]:
+        messages = self.repository.conversation_messages(
+            user_id,
+            thread_id,
+            limit=500,
+        )
+        selected: list[dict[str, Any]] = []
+        used = 0
+        for message in reversed(messages):
+            cost = int(message.get("token_count") or estimate_tokens(message["content"]))
+            if selected and used + cost > self.budget.recent_messages:
+                break
+            clipped = dict(message)
+            if cost > self.budget.recent_messages:
+                clipped["content"] = _clip_text(
+                    str(clipped["content"]), self.budget.recent_messages
+                )
+                cost = estimate_tokens(str(clipped["content"]))
+            selected.append(clipped)
+            used += cost
+        selected.reverse()
+        summary = self.repository.get_thread_summary(user_id, thread_id)
+        summary_value = dict((summary or {}).get("summary") or {})
+        if summary_value:
+            encoded = json.dumps(summary_value, ensure_ascii=False)
+            if estimate_tokens(encoded) > self.budget.thread_summary:
+                summary_value = {"summary": _clip_text(encoded, self.budget.thread_summary)}
+        return {
+            "recent_messages": [
+                {
+                    "message_id": item["message_id"],
+                    "role": item["role"],
+                    "content": item["content"],
+                    "created_at": item["created_at"],
+                }
+                for item in selected
+            ],
+            "thread_summary": summary_value,
+            "recent_message_tokens": used,
+            "summary_tokens": estimate_tokens(json.dumps(summary_value, ensure_ascii=False)),
+        }
+
+    def _embed_memory(self, memory_id: str, content: str) -> None:
+        embedder = self._get_embedder()
+        if embedder is None:
+            return
+        try:
+            vector = np.asarray(embedder.passages([content])[0], dtype=np.float32)
+            self.repository.save_memory_embedding(
+                memory_id,
+                getattr(embedder, "model_name", DEFAULT_EMBEDDING_MODEL),
+                vector,
+            )
+        except Exception as exc:  # pragma: no cover - defensive optional fallback
+            self.log.warning("Unable to embed memory %s: %s", memory_id, exc)
+
+    @staticmethod
+    def _memory_type(sentence: str) -> str:
+        lowered = sentence.lower()
+        if any(token in lowered for token in ("提醒", "下次", "以后", "后续", "remind")):
+            return "procedural"
+        if any(token in lowered for token in ("喜欢", "偏好", "习惯", "设备", "目标", "prefer", "device", "goal")):
+            return "semantic"
+        return "episodic"
+
+    def extract_explicit_memories(
+        self,
+        user_id: str,
+        thread_id: str,
+        message_id: str,
+        text: str,
+    ) -> list[dict[str, Any]]:
+        """Persist explicit durable statements; never infer diagnoses or emotions."""
+
+        memories: list[dict[str, Any]] = []
+        for raw in _SENTENCE_RE.split(text):
+            sentence = raw.strip(" \t-，,")
+            lowered = sentence.lower()
+            if len(sentence) < 4 or not any(trigger in lowered for trigger in _MEMORY_TRIGGERS):
+                continue
+            content = sentence[:600]
+            memory_type = self._memory_type(content)
+            canonical_key = hashlib.sha256(
+                re.sub(r"\s+", "", content.lower()).encode("utf-8")
+            ).hexdigest()[:32]
+            importance = 0.9 if any(token in lowered for token in ("请记住", "提醒我", "remember", "remind me")) else 0.7
+            memory = self.repository.upsert_memory(
+                user_id=user_id,
+                memory_type=memory_type,
+                canonical_key=canonical_key,
+                content=content,
+                importance=importance,
+                confidence=1.0,
+                source_thread_id=thread_id,
+                source_message_id=message_id,
+            )
+            self._embed_memory(memory["memory_id"], content)
+            memories.append(memory)
+        return memories
+
+    def search_memories(
+        self,
+        user_id: str,
+        query: str,
+        *,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        candidates = self.repository.user_memories(user_id, limit=1000)
+        if not candidates:
+            return []
+        query_vector: np.ndarray | None = None
+        embedder = self._get_embedder()
+        if embedder is not None:
+            try:
+                query_vector = np.asarray(embedder.query(query), dtype=np.float32)
+            except Exception as exc:  # pragma: no cover - optional model failure
+                self.log.warning("Memory query embedding failed: %s", exc)
+        now = datetime.now(timezone.utc)
+        general_memory_query = any(
+            token in query.lower()
+            for token in ("记得", "记忆", "偏好", "习惯", "提醒", "remember", "memory", "preference")
+        )
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for item in candidates:
+            semantic = _lexical_similarity(query, str(item["content"]))
+            vector = item.get("embedding")
+            if query_vector is not None and isinstance(vector, np.ndarray):
+                denominator = float(np.linalg.norm(query_vector) * np.linalg.norm(vector))
+                if denominator:
+                    semantic = max(semantic, float(np.dot(query_vector, vector) / denominator))
+            if semantic < 0.05 and not general_memory_query:
+                continue
+            updated = datetime.fromisoformat(str(item["updated_at"]))
+            if updated.tzinfo is None:
+                updated = updated.replace(tzinfo=timezone.utc)
+            age_days = max(0.0, (now - updated.astimezone(timezone.utc)).total_seconds() / 86400)
+            recency = math.exp(-age_days / 180)
+            entity = 1.0 if _lexical_similarity(query, str(item["content"])) > 0 else 0.0
+            score = (
+                0.55 * max(0.0, semantic)
+                + 0.20 * recency
+                + 0.15 * float(item["importance"])
+                + 0.10 * entity
+            )
+            scored.append((score, item))
+        result = []
+        used_tokens = 0
+        for score, item in sorted(scored, key=lambda value: value[0], reverse=True):
+            if score < 0.18:
+                continue
+            cost = estimate_tokens(str(item["content"]))
+            if result and used_tokens + cost > self.budget.recalled_memories:
+                break
+            public = {key: value for key, value in item.items() if key != "embedding"}
+            public["score"] = round(score, 6)
+            result.append(public)
+            used_tokens += cost
+            if len(result) >= max(1, min(limit, 12)):
+                break
+        if result:
+            self.repository.touch_memories([item["memory_id"] for item in result])
+        return result
+
+    @staticmethod
+    def _local_summary(previous: dict[str, Any], messages: list[dict[str, Any]]) -> dict[str, Any]:
+        result = {
+            "stable_facts": list(previous.get("stable_facts") or []),
+            "user_preferences": list(previous.get("user_preferences") or []),
+            "decisions": list(previous.get("decisions") or []),
+            "open_questions": list(previous.get("open_questions") or []),
+            "device_context": list(previous.get("device_context") or []),
+            "health_constraints": list(previous.get("health_constraints") or []),
+            "source_message_ids": list(previous.get("source_message_ids") or []),
+        }
+        for message in messages:
+            content = str(message["content"]).strip()
+            if not content:
+                continue
+            role = str(message["role"])
+            lowered = content.lower()
+            target = "stable_facts"
+            if role == "user" and any(token in lowered for token in ("喜欢", "偏好", "习惯", "希望", "prefer")):
+                target = "user_preferences"
+            elif role == "user" and any(token in lowered for token in ("设备", "polar", "ble", "传感器")):
+                target = "device_context"
+            elif any(token in lowered for token in ("决定", "采用", "批准", "方案")):
+                target = "decisions"
+            elif role == "user" and ("？" in content or "?" in content):
+                target = "open_questions"
+            excerpt = _clip_text(content, 180)
+            if excerpt not in result[target]:
+                result[target].append(excerpt)
+            message_id = str(message["message_id"])
+            if message_id not in result["source_message_ids"]:
+                result["source_message_ids"].append(message_id)
+        for key in result:
+            result[key] = result[key][-20:]
+        return result
+
+    def compact_thread(
+        self,
+        user_id: str,
+        thread_id: str,
+        *,
+        summarizer: Callable[[dict[str, Any], list[dict[str, Any]]], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        messages = self.repository.conversation_messages(user_id, thread_id, limit=10_000)
+        existing = self.repository.get_thread_summary(user_id, thread_id) or {}
+        through_row_id = int(existing.get("through_row_id") or 0)
+        used = 0
+        retain_from = len(messages)
+        for index in range(len(messages) - 1, -1, -1):
+            cost = int(messages[index].get("token_count") or 0)
+            if retain_from < len(messages) and used + cost > self.budget.recent_messages:
+                break
+            used += cost
+            retain_from = index
+        if retain_from <= 0:
+            return existing
+        cutoff = int(messages[retain_from - 1]["row_id"])
+        pending = [
+            item
+            for item in messages
+            if through_row_id < int(item["row_id"]) <= cutoff
+        ]
+        if not pending:
+            return existing
+        previous_summary = dict(existing.get("summary") or {})
+        try:
+            summary = (
+                summarizer(previous_summary, pending)
+                if summarizer is not None
+                else self._local_summary(previous_summary, pending)
+            )
+        except Exception as exc:  # pragma: no cover - network summarizer fallback
+            self.log.warning("Semantic history compression failed; using local fallback: %s", exc)
+            summary = self._local_summary(previous_summary, pending)
+        encoded = json.dumps(summary, ensure_ascii=False)
+        if estimate_tokens(encoded) > self.budget.thread_summary:
+            summary = {
+                "summary": _clip_text(encoded, self.budget.thread_summary),
+                "source_message_ids": [item["message_id"] for item in pending][-40:],
+            }
+        return self.repository.save_thread_summary(
+            user_id,
+            thread_id,
+            summary,
+            through_row_id=cutoff,
+        )
+
+    def context_stats(
+        self,
+        context: dict[str, Any],
+        memories: list[dict[str, Any]],
+        task: str,
+    ) -> dict[str, Any]:
+        recent_tokens = int(context.get("recent_message_tokens") or 0)
+        summary_tokens = int(context.get("summary_tokens") or 0)
+        memory_tokens = estimate_tokens(
+            json.dumps([item.get("content") for item in memories], ensure_ascii=False)
+        )
+        request_tokens = estimate_tokens(task)
+        projected = (
+            self.budget.fixed_and_margin
+            + request_tokens
+            + recent_tokens
+            + summary_tokens
+            + memory_tokens
+        )
+        return {
+            "budget": self.budget.total_input,
+            "projected_tokens": projected,
+            "current_request_tokens": request_tokens,
+            "recent_message_tokens": recent_tokens,
+            "thread_summary_tokens": summary_tokens,
+            "recalled_memory_tokens": memory_tokens,
+            "tool_observation_tokens": 0,
+            "rag_evidence_tokens": 0,
+            "fixed_and_margin_tokens": self.budget.fixed_and_margin,
+            "remaining_tokens": max(0, self.budget.total_input - projected),
+        }

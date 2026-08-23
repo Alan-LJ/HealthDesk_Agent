@@ -6,6 +6,7 @@
   "temperature": 0.8,
   "agent_api_url": "http://127.0.0.1:8000",
   "chat_provider": "healthdesk_agent",
+  "conversation_thread_id": "desktop-pet-main",
   "knowledge_response_mode": "llm_refine",
   "reminder_interval_minutes": 45,
   "reminder_grace_seconds": 60,
