@@ -55,12 +55,24 @@ class StatCard(QFrame):
         parent=None,
         *,
         emphasis: bool = False,
+        compact: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("heroStatCard" if emphasis else "statCard")
-        self.setMinimumHeight(176 if emphasis else 82)
+        if compact:
+            self.setMinimumHeight(112 if emphasis else 70)
+        else:
+            self.setMinimumHeight(176 if emphasis else 82)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16 if emphasis else 12, 12 if emphasis else 9, 16 if emphasis else 12, 12 if emphasis else 9)
+        if compact:
+            layout.setContentsMargins(10, 7, 10, 7)
+        else:
+            layout.setContentsMargins(
+                16 if emphasis else 12,
+                12 if emphasis else 9,
+                16 if emphasis else 12,
+                12 if emphasis else 9,
+            )
         layout.setSpacing(4)
         title_label = QLabel(title)
         title_label.setObjectName("statTitle")
@@ -105,7 +117,9 @@ class PpgWaveformWidget(QWidget):
         self._paused = False
         self._dirty = True
         self._empty_message = "启动“原始 PPG”数据流后显示波形；标准心率服务仅提供 BPM。"
-        self.setMinimumHeight(190)
+        # This is an auxiliary preview below the primary sensor metrics. Keep
+        # the compact state useful without forcing the whole lower panel tall.
+        self.setMinimumHeight(60)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setAccessibleName("PPG 三通道实时波形")
         self.setAccessibleDescription("显示最近八秒 Polar Verity Sense 原始 PPG；三个通道分别归一化")
@@ -182,7 +196,11 @@ class PpgWaveformWidget(QWidget):
 
         width = self.width()
         height = self.height()
-        left, top, right, bottom = 58, 28, 14, 22
+        compact = height < 140
+        left = 50 if compact else 58
+        top = 20 if compact else 28
+        right = 10 if compact else 14
+        bottom = 14 if compact else 22
         plot_width = max(1, width - left - right)
         plot_height = max(1, height - top - bottom)
 
@@ -195,11 +213,12 @@ class PpgWaveformWidget(QWidget):
             painter.drawLine(left, int(y), left + plot_width, int(y))
 
         painter.setPen(QColor("#64748b"))
-        painter.drawText(left, height - 5, f"-{self.window_seconds} s")
-        painter.drawText(left + plot_width - 20, height - 5, "0 s")
+        painter.drawText(left, height - 3, f"-{self.window_seconds} s")
+        painter.drawText(left + plot_width - 20, height - 3, "0 s")
         status = "已暂停" if self._paused else f"{self._sample_rate_hz} Hz · {self.window_seconds} 秒窗口"
-        painter.drawText(left, 18, status)
-        painter.drawText(width - 235, 18, "各通道独立归一化 · 仅作波形预览")
+        painter.drawText(left, 15 if compact else 18, status)
+        if not compact:
+            painter.drawText(width - 235, 18, "各通道独立归一化 · 仅作波形预览")
 
         if not self.sample_count:
             painter.setPen(QColor("#64748b"))
@@ -214,13 +233,14 @@ class PpgWaveformWidget(QWidget):
             span = max(1, high - low)
             lane_top = top + plot_height * channel_index / 3
             lane_height = plot_height / 3
-            usable_height = max(1.0, lane_height - 18)
+            lane_padding = 4 if compact else 9
+            usable_height = max(1.0, lane_height - lane_padding * 2)
             count = len(values)
             points = QPolygonF()
             for sample_index, value in enumerate(values):
                 x = left + (sample_index / max(1, count - 1)) * plot_width
                 normalized = (value - low) / span
-                y = lane_top + 9 + (1.0 - normalized) * usable_height
+                y = lane_top + lane_padding + (1.0 - normalized) * usable_height
                 points.append(QPointF(x, y))
 
             pen = QPen(self._COLORS[channel_index], 1.6, self._LINE_STYLES[channel_index])
@@ -228,9 +248,10 @@ class PpgWaveformWidget(QWidget):
             painter.setPen(pen)
             painter.drawPolyline(points)
             painter.setPen(self._COLORS[channel_index])
-            painter.drawText(7, int(lane_top + 18), f"CH{channel_index + 1}")
-            painter.setPen(QColor("#64748b"))
-            painter.drawText(7, int(lane_top + 34), str(values[-1]))
+            painter.drawText(7, int(lane_top + (13 if compact else 18)), f"CH{channel_index + 1}")
+            if not compact:
+                painter.setPen(QColor("#64748b"))
+                painter.drawText(7, int(lane_top + 34), str(values[-1]))
 
 
 class EventBridge(QObject):

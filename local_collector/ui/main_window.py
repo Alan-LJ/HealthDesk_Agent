@@ -88,9 +88,12 @@ QPushButton:disabled { background: #e8f2f8; color: #94a3b8; border-color: #d7e7e
 QPushButton#primary { background: #0284c7; border-color: #0284c7; color: white; font-weight: 600; }
 QPushButton#primary:hover { background: #0369a1; border-color: #0369a1; color: white; }
 QPushButton#danger { background: #fff; border-color: #fca5a5; color: #dc2626; }
+QPushButton#compactButton { padding: 4px 9px; min-height: 18px; border-radius: 6px; }
 QFrame#actionBar, QFrame#sensorToolbar { background: #ffffff; border: 1px solid #bae6fd; border-radius: 10px; }
 QGroupBox { background: white; border: 1px solid #bae6fd; border-radius: 12px; margin-top: 14px; padding: 14px 12px 12px; font-weight: 600; }
 QGroupBox::title { subcontrol-origin: margin; left: 14px; padding: 0 6px; color: #0c4a6e; }
+QGroupBox#realtimeGroup { margin-top: 10px; padding: 5px 4px 4px; }
+QGroupBox#realtimeGroup QTabBar::tab { padding: 5px 12px; }
 QLabel#sectionLabel { color: #0c4a6e; font-size: 13px; font-weight: 700; }
 QLabel#streamStatus { color: #0369a1; background: #e8f2f8; border-radius: 6px; padding: 5px 8px; }
 QLineEdit, QComboBox, QSpinBox { background: white; border: 1px solid #bae6fd; border-radius: 7px; padding: 7px; min-height: 20px; }
@@ -248,6 +251,7 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1200, 760)
         self.resize(1440, 900)
         self.setStyleSheet(APP_STYLE)
+        QTimer.singleShot(0, self._apply_initial_workspace_split)
         QTimer.singleShot(0, self.refresh_ports)
         if self.agent.enabled_by_environment:
             self.push_checkbox.setChecked(True)
@@ -299,17 +303,45 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self._build_file_page())
         self.pages.addWidget(self._build_serial_page())
         self.pages.addWidget(self._build_http_page())
-        body_layout.addWidget(self.pages, 1)
+
+        self.workspace_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.workspace_splitter.setObjectName("workspaceSplitter")
+        self.workspace_splitter.setAccessibleName("采集面板与底部监控区域分隔器")
+        self.workspace_splitter.setChildrenCollapsible(False)
+        self.workspace_splitter.setHandleWidth(8)
+        self.workspace_splitter.addWidget(self.pages)
+
+        self.bottom_monitor_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.bottom_monitor_splitter.setObjectName("bottomMonitorSplitter")
+        self.bottom_monitor_splitter.setAccessibleName("运行状态与实时数据分隔器")
+        self.bottom_monitor_splitter.setChildrenCollapsible(False)
+        self.bottom_monitor_splitter.setHandleWidth(8)
+
+        status_panel = QWidget()
+        status_layout = QVBoxLayout(status_panel)
+        status_layout.setContentsMargins(0, 0, 0, 0)
+        status_layout.setSpacing(6)
         log_label = QLabel("运行状态")
         log_label.setObjectName("sectionLabel")
-        body_layout.addWidget(log_label)
+        status_layout.addWidget(log_label)
         self.global_log = QTextEdit()
         self.global_log.setObjectName("dataLog")
         self.global_log.setReadOnly(True)
-        self.global_log.setMaximumHeight(90)
+        self.global_log.setMinimumHeight(80)
         self.global_log.document().setMaximumBlockCount(400)
         self.global_log.setPlaceholderText("运行日志将在这里显示…")
-        body_layout.addWidget(self.global_log)
+        status_layout.addWidget(self.global_log, 1)
+
+        self.bottom_monitor_splitter.addWidget(status_panel)
+        self.bottom_monitor_splitter.addWidget(self.realtime_group)
+        self.bottom_monitor_splitter.setStretchFactor(0, 9)
+        self.bottom_monitor_splitter.setStretchFactor(1, 11)
+        self.bottom_monitor_splitter.setSizes([620, 760])
+        self.workspace_splitter.addWidget(self.bottom_monitor_splitter)
+        self.workspace_splitter.setStretchFactor(0, 4)
+        self.workspace_splitter.setStretchFactor(1, 1)
+        self.workspace_splitter.setSizes([600, 175])
+        body_layout.addWidget(self.workspace_splitter, 1)
         root_layout.addWidget(body, 1)
         self.setCentralWidget(root)
 
@@ -344,6 +376,10 @@ class MainWindow(QMainWindow):
     def pages_set_index(self, index: int) -> None:
         if hasattr(self, "pages"):
             self.pages.setCurrentIndex(index)
+        if hasattr(self, "realtime_group"):
+            self.realtime_group.setVisible(index == 0)
+            if index == 0:
+                QTimer.singleShot(0, self._apply_initial_monitor_widths)
 
     def _build_ble_page(self) -> QWidget:
         page = QWidget()
@@ -381,27 +417,35 @@ class MainWindow(QMainWindow):
         content = QSplitter(Qt.Orientation.Horizontal)
         content.setChildrenCollapsible(False)
 
-        left_panel = QWidget()
-        left = QVBoxLayout(left_panel)
-        left.setContentsMargins(0, 0, 0, 0)
-        left.setSpacing(12)
-        device_group = QGroupBox("附近 BLE 设备")
-        device_layout = QVBoxLayout(device_group)
+        self.ble_posture_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.ble_posture_splitter.setObjectName("blePostureSplitter")
+        self.ble_posture_splitter.setAccessibleName("BLE 设备与坐姿评估面板分隔器")
+        self.ble_posture_splitter.setChildrenCollapsible(False)
+        self.ble_posture_splitter.setHandleWidth(8)
+
+        self.ble_device_group = QGroupBox("附近 BLE 设备")
+        # Header + four 34 px rows + group/table chrome. Additional devices
+        # remain reachable by scrolling without taking space from posture.
+        self.ble_device_group.setMinimumHeight(230)
+        device_layout = QVBoxLayout(self.ble_device_group)
         self.ble_device_table = self._table(["设备名称", "Address", "RSSI", "广播 Service UUID"])
         self.ble_device_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.ble_device_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.ble_device_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.ble_device_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         device_layout.addWidget(self.ble_device_table)
-        left.addWidget(device_group, 1)
+        self.ble_posture_splitter.addWidget(self.ble_device_group)
 
-        left.addWidget(self._build_posture_group(), 1)
+        self.posture_group = self._build_posture_group()
+        self.posture_group.setMinimumHeight(260)
+        self.ble_posture_splitter.addWidget(self.posture_group)
+        self.ble_posture_splitter.setStretchFactor(0, 0)
+        self.ble_posture_splitter.setStretchFactor(1, 1)
+        self.ble_posture_splitter.setSizes([230, 1000])
 
-        right = QSplitter(Qt.Orientation.Vertical)
-        right.setChildrenCollapsible(False)
         polar_group = QGroupBox("BLE 生理与环境传感器")
         polar_layout = QVBoxLayout(polar_group)
-        polar_layout.setSpacing(8)
+        polar_layout.setSpacing(6)
 
         sensor_toolbar = QFrame()
         sensor_toolbar.setObjectName("sensorToolbar")
@@ -442,20 +486,31 @@ class MainWindow(QMainWindow):
 
         primary_cards = QGridLayout()
         primary_cards.setContentsMargins(0, 0, 0, 0)
-        primary_cards.setHorizontalSpacing(10)
-        primary_cards.setVerticalSpacing(10)
-        self.hr_card = StatCard("当前心率", "—", "BPM · 标准 BLE 心率服务", emphasis=True)
-        self.avg30_card = StatCard("30 秒平均", "—", "BPM")
-        self.avg60_card = StatCard("60 秒平均", "—", "BPM")
-        self.rmssd_card = StatCard("RMSSD", "—", "ms")
-        self.quality_card = StatCard("信号质量", "unknown", "confidence 0.00")
-        primary_cards.addWidget(self.hr_card, 0, 0, 2, 1)
+        primary_cards.setHorizontalSpacing(8)
+        self.hr_card = StatCard(
+            "当前心率",
+            "—",
+            "BPM · 标准 BLE 心率服务",
+            emphasis=True,
+            compact=True,
+        )
+        self.avg30_card = StatCard("30 秒平均", "—", "BPM", compact=True)
+        self.avg60_card = StatCard("60 秒平均", "—", "BPM", compact=True)
+        self.quality_card = StatCard(
+            "信号质量", "unknown", "confidence 0.00", compact=True
+        )
+        # RMSSD is retained for backend aggregation but omitted from the
+        # dashboard until the usual acquisition flow produces enough RR/PPI.
+        self.rmssd_card = StatCard("RMSSD", "—", "ms", polar_group, compact=True)
+        self.rmssd_card.hide()
+        primary_cards.addWidget(self.hr_card, 0, 0)
         primary_cards.addWidget(self.avg30_card, 0, 1)
         primary_cards.addWidget(self.avg60_card, 0, 2)
-        primary_cards.addWidget(self.rmssd_card, 1, 1)
-        primary_cards.addWidget(self.quality_card, 1, 2)
-        for column in range(3):
+        primary_cards.addWidget(self.quality_card, 0, 3)
+        primary_cards.addWidget(self.rmssd_card, 0, 4)
+        for column in range(4):
             primary_cards.setColumnStretch(column, 1)
+        self.primary_metric_cards = primary_cards
         polar_layout.addLayout(primary_cards)
 
         sensor_label = QLabel("传感器与环境")
@@ -463,12 +518,14 @@ class MainWindow(QMainWindow):
         polar_layout.addWidget(sensor_label)
         secondary_cards = QGridLayout()
         secondary_cards.setContentsMargins(0, 0, 0, 0)
-        secondary_cards.setHorizontalSpacing(10)
-        self.rr_card = StatCard("RR 间期数", "0", "最近 60 秒")
-        self.temperature_card = StatCard("环境温度", "—", "°C")
-        self.humidity_card = StatCard("相对湿度", "—", "%RH")
-        self.raw_ppg_card = StatCard("原始 PPG", "未启用", "Verity Sense PMD")
-        self.ppg_frame_card = StatCard("PPG 帧", "—", "样本/帧")
+        secondary_cards.setHorizontalSpacing(8)
+        self.rr_card = StatCard("RR 间期数", "0", "最近 60 秒", compact=True)
+        self.temperature_card = StatCard("环境温度", "—", "°C", compact=True)
+        self.humidity_card = StatCard("相对湿度", "—", "%RH", compact=True)
+        self.raw_ppg_card = StatCard(
+            "原始 PPG", "未启用", "Verity Sense PMD", compact=True
+        )
+        self.ppg_frame_card = StatCard("PPG 帧", "—", "样本/帧", compact=True)
         for index, card in enumerate((self.rr_card, self.raw_ppg_card, self.ppg_frame_card, self.temperature_card, self.humidity_card)):
             secondary_cards.addWidget(card, 0, index)
         for column in range(5):
@@ -494,36 +551,41 @@ class MainWindow(QMainWindow):
         flags.addWidget(sqlite_check)
         flags.addWidget(self.push_checkbox)
         polar_layout.addLayout(flags)
-        warning = QLabel("SDK Mode 可采集原始 PPG，但该模式下 Polar 不提供 Heart Rate 与 PPI；生命体征仅供办公健康趋势参考，不用于医疗诊断。")
+        warning = QLabel("生命体征仅供办公健康参考，不作为医疗诊断依据。")
         warning.setWordWrap(True)
         warning.setObjectName("warning")
         polar_layout.addWidget(warning)
 
-        polar_group.setMinimumHeight(620)
-        polar_scroll = QScrollArea()
-        polar_scroll.setObjectName("metricScroll")
-        polar_scroll.setWidgetResizable(True)
-        polar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        polar_scroll.setWidget(polar_group)
-        right.addWidget(polar_scroll)
+        polar_group.setMinimumHeight(500)
+        self.sensor_metric_scroll = QScrollArea()
+        self.sensor_metric_scroll.setObjectName("metricScroll")
+        self.sensor_metric_scroll.setWidgetResizable(True)
+        self.sensor_metric_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.sensor_metric_scroll.setWidget(polar_group)
 
-        packet_group = QGroupBox("实时数据")
-        packet_layout = QVBoxLayout(packet_group)
+        self.realtime_group = QGroupBox("实时数据")
+        self.realtime_group.setObjectName("realtimeGroup")
+        packet_layout = QVBoxLayout(self.realtime_group)
+        packet_layout.setContentsMargins(4, 4, 4, 4)
         self.realtime_tabs = QTabWidget()
         self.realtime_tabs.setAccessibleName("实时数据视图")
 
         waveform_page = QWidget()
         waveform_layout = QVBoxLayout(waveform_page)
-        waveform_layout.setContentsMargins(8, 8, 8, 8)
-        waveform_layout.setSpacing(6)
+        waveform_layout.setContentsMargins(4, 4, 4, 4)
+        waveform_layout.setSpacing(4)
         waveform_toolbar = QHBoxLayout()
         waveform_hint = QLabel("Polar Verity Sense 原始 PPG · CH1/CH2/CH3")
         waveform_hint.setObjectName("sectionLabel")
         self.waveform_pause_button = QPushButton("暂停波形")
+        self.waveform_pause_button.setObjectName("compactButton")
         self.waveform_pause_button.setCheckable(True)
         self.waveform_pause_button.setToolTip("暂停或继续波形预览；不会停止 BLE 采集与 SQLite 保存")
         self.waveform_pause_button.toggled.connect(self._toggle_ppg_waveform)
         self.waveform_clear_button = QPushButton("清空")
+        self.waveform_clear_button.setObjectName("compactButton")
         self.waveform_clear_button.setToolTip("清空当前预览窗口；后续 PPG 数据会继续显示")
         self.waveform_clear_button.clicked.connect(self._clear_ppg_waveform)
         waveform_toolbar.addWidget(waveform_hint)
@@ -537,28 +599,65 @@ class MainWindow(QMainWindow):
 
         log_page = QWidget()
         log_layout = QVBoxLayout(log_page)
-        log_layout.setContentsMargins(8, 8, 8, 8)
+        log_layout.setContentsMargins(4, 4, 4, 4)
         self.ble_packet_log = QTextEdit()
         self.ble_packet_log.setObjectName("dataLog")
         self.ble_packet_log.setReadOnly(True)
-        self.ble_packet_log.setMinimumHeight(100)
+        self.ble_packet_log.setMinimumHeight(50)
         self.ble_packet_log.setPlaceholderText("BLE 二进制包显示为结构化摘要和十六进制预览，不按 UTF-8 文本解码。")
         self.ble_packet_log.document().setMaximumBlockCount(500)
         log_layout.addWidget(self.ble_packet_log)
         self.realtime_tabs.addTab(log_page, "解析日志")
-        packet_layout.addWidget(self.realtime_tabs)
-        right.addWidget(packet_group)
-        right.setStretchFactor(0, 4)
-        right.setStretchFactor(1, 2)
-        right.setSizes([590, 250])
 
-        content.addWidget(left_panel)
-        content.addWidget(right)
+        posture_preview_page = QWidget()
+        posture_preview_layout = QVBoxLayout(posture_preview_page)
+        posture_preview_layout.setContentsMargins(4, 4, 4, 4)
+        posture_preview_layout.setSpacing(4)
+        posture_preview_page.setToolTip("本地摄像头预览 · 画面不保存、不上传")
+        self.posture_preview_label = QLabel("启动坐姿评估后在此预览本地画面")
+        self.posture_preview_label.setObjectName("posturePreview")
+        self.posture_preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.posture_preview_label.setMinimumHeight(55)
+        self.posture_preview_label.setScaledContents(False)
+        posture_preview_layout.addWidget(self.posture_preview_label, 1)
+        self.posture_preview_tab_index = self.realtime_tabs.addTab(
+            posture_preview_page, "坐姿预览"
+        )
+        self.realtime_tabs.setTabToolTip(
+            self.posture_preview_tab_index,
+            "本地摄像头预览；画面不保存、不上传",
+        )
+        self._posture_preview_return_tab = self.realtime_tabs.currentIndex()
+        self.realtime_tabs.currentChanged.connect(self._sync_posture_preview_tab)
+        packet_layout.addWidget(self.realtime_tabs)
+
+        content.addWidget(self.ble_posture_splitter)
+        content.addWidget(self.sensor_metric_scroll)
         content.setStretchFactor(0, 9)
         content.setStretchFactor(1, 11)
         content.setSizes([620, 760])
         layout.addWidget(content, 1)
         return page
+
+    def _apply_initial_workspace_split(self) -> None:
+        """Allocate a compact bottom row without crowding the collection panels."""
+        available = sum(self.workspace_splitter.sizes())
+        if available <= 0:
+            return
+        monitor_height = min(300, max(220, round(available * 0.30)))
+        self.workspace_splitter.setSizes(
+            [max(0, available - monitor_height), monitor_height]
+        )
+        self._apply_initial_monitor_widths()
+
+    def _apply_initial_monitor_widths(self) -> None:
+        available = sum(self.bottom_monitor_splitter.sizes())
+        if available <= 0:
+            return
+        status_width = round(available * 0.45)
+        self.bottom_monitor_splitter.setSizes(
+            [status_width, max(0, available - status_width)]
+        )
 
     def _build_posture_group(self) -> QGroupBox:
         group = QGroupBox("本地坐姿评估")
@@ -577,9 +676,17 @@ class MainWindow(QMainWindow):
         self.posture_recalibrate_button.clicked.connect(
             self.recalibrate_posture_assessment
         )
+        self.posture_preview_toggle = QPushButton("打开坐姿预览")
+        self.posture_preview_toggle.setCheckable(True)
+        self.posture_preview_toggle.setAccessibleName("显示或隐藏坐姿摄像头预览")
+        self.posture_preview_toggle.setToolTip(
+            "在右侧实时数据区打开本地预览；关闭预览不会停止坐姿评分与数据推送"
+        )
+        self.posture_preview_toggle.toggled.connect(self._toggle_posture_preview)
         controls.addWidget(self.posture_start_button)
         controls.addWidget(self.posture_stop_button)
         controls.addWidget(self.posture_recalibrate_button)
+        controls.addWidget(self.posture_preview_toggle)
         controls.addStretch()
         layout.addLayout(controls)
 
@@ -610,19 +717,12 @@ class MainWindow(QMainWindow):
             cards.setColumnStretch(index, 1)
         layout.addLayout(cards)
 
-        self.posture_preview_label = QLabel("本地摄像头预览（画面不保存、不上传）")
-        self.posture_preview_label.setObjectName("posturePreview")
-        self.posture_preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.posture_preview_label.setMinimumHeight(170)
-        self.posture_preview_label.setScaledContents(False)
-        layout.addWidget(self.posture_preview_label, 1)
-
-        privacy = QLabel(
-            "仅保存和推送评分、角度、离屏距离与质量；摄像头帧只在本机内存中预览。"
+        self.posture_privacy_label = QLabel(
+            "预览已移至右侧“实时数据”；仅保存和推送评分、角度、离屏距离与质量。"
         )
-        privacy.setWordWrap(True)
-        privacy.setObjectName("statSuffix")
-        layout.addWidget(privacy)
+        self.posture_privacy_label.setWordWrap(True)
+        self.posture_privacy_label.setObjectName("statSuffix")
+        layout.addWidget(self.posture_privacy_label)
         return group
 
     def _build_file_page(self) -> QWidget:
@@ -908,6 +1008,39 @@ class MainWindow(QMainWindow):
     def _save_posture_config(self) -> None:
         save_config(self.posture_config, self.posture_config_path)
 
+    def _toggle_posture_preview(self, visible: bool) -> None:
+        if visible:
+            current_index = self.realtime_tabs.currentIndex()
+            if current_index != self.posture_preview_tab_index:
+                self._posture_preview_return_tab = current_index
+            target_index = self.posture_preview_tab_index
+        else:
+            target_index = self._posture_preview_return_tab
+        if self.realtime_tabs.currentIndex() != target_index:
+            self.realtime_tabs.setCurrentIndex(target_index)
+            return
+        self._set_posture_preview_active(visible)
+
+    def _sync_posture_preview_tab(self, index: int) -> None:
+        if index != self.posture_preview_tab_index:
+            self._posture_preview_return_tab = index
+        self._set_posture_preview_active(index == self.posture_preview_tab_index)
+
+    def _set_posture_preview_active(self, active: bool) -> None:
+        self.posture_preview_toggle.blockSignals(True)
+        self.posture_preview_toggle.setChecked(active)
+        self.posture_preview_toggle.setText(
+            "关闭坐姿预览" if active else "打开坐姿预览"
+        )
+        self.posture_preview_toggle.blockSignals(False)
+        worker = self.posture_worker
+        if worker is not None:
+            worker.set_preview_enabled(active)
+        if not active:
+            self._posture_preview_pixmap = QPixmap()
+            self.posture_preview_label.setPixmap(QPixmap())
+            self.posture_preview_label.setText("启动坐姿评估后在此预览本地画面")
+
     def start_posture_assessment(self) -> None:
         if self.posture_worker is not None and self.posture_worker.running:
             return
@@ -921,7 +1054,7 @@ class MainWindow(QMainWindow):
         self.posture_config["posture_enabled"] = True
         self._save_posture_config()
         worker = CameraPostureWorker(config, self.posture_event_queue)
-        worker.set_preview_enabled(True)
+        worker.set_preview_enabled(self.posture_preview_toggle.isChecked())
         self.posture_worker = worker
         self.posture_start_button.setEnabled(False)
         self.posture_stop_button.setEnabled(True)
@@ -1086,7 +1219,7 @@ class MainWindow(QMainWindow):
             self.posture_status_label.setText(text)
 
         worker = self.posture_worker
-        if worker is None:
+        if worker is None or not self.posture_preview_toggle.isChecked():
             return
         png = worker.latest_preview_png()
         if not png:
@@ -1129,6 +1262,9 @@ class MainWindow(QMainWindow):
         self.avg30_card.set_value(rounded(trend.avg_hr_30s))
         self.avg60_card.set_value(rounded(trend.avg_hr_60s))
         self.rmssd_card.set_value(rounded(trend.rmssd_ms))
+        rmssd_available = trend.rmssd_ms is not None
+        self.rmssd_card.setVisible(rmssd_available)
+        self.primary_metric_cards.setColumnStretch(4, 1 if rmssd_available else 0)
         self.quality_card.set_value(trend.signal_quality, f"confidence {trend.confidence:.2f}")
         self.rr_card.set_value(trend.rr_count_60s)
         if trend.raw_ppg_available:

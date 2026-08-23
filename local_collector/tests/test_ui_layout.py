@@ -42,7 +42,6 @@ def test_ble_metric_cards_have_stable_non_overlapping_grid(tmp_path):
         window.hr_card,
         window.avg30_card,
         window.avg60_card,
-        window.rmssd_card,
         window.quality_card,
         window.rr_card,
         window.raw_ppg_card,
@@ -50,10 +49,24 @@ def test_ble_metric_cards_have_stable_non_overlapping_grid(tmp_path):
         window.temperature_card,
         window.humidity_card,
     ]
+    assert window.rmssd_card.isVisible() is False
+    assert len(
+        {
+            window.hr_card.y(),
+            window.avg30_card.y(),
+            window.avg60_card.y(),
+            window.quality_card.y(),
+        }
+    ) == 1
     assert all(card.height() >= 70 for card in cards)
     assert len({(card.x(), card.y()) for card in cards}) == len(cards)
     for index, card in enumerate(cards):
         assert all(not card.geometry().intersects(other.geometry()) for other in cards[index + 1 :])
+
+    window._show_trend(VitalTrend(rmssd_ms=32.5, rr_count_60s=8))
+    app.processEvents()
+    assert window.rmssd_card.isVisible() is True
+    assert window.rmssd_card.value_label.text() == "32.5"
 
     window.close()
 
@@ -185,7 +198,90 @@ def test_collector_replaces_gatt_panel_with_posture_assessment(tmp_path):
     assert posture_group.title() == "本地坐姿评估"
     assert window.posture_start_button.text() == "启动坐姿评估"
     assert window.posture_recalibrate_button.text() == "重新校准"
+    assert window.posture_preview_toggle.text() == "打开坐姿预览"
+    assert window.posture_preview_label.isVisible() is False
     assert not hasattr(window, "gatt_table")
+    window.close()
+
+
+def test_ble_list_keeps_four_rows_while_posture_gets_more_space(
+    tmp_path,
+):
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(tmp_path)
+    window.resize(1440, 900)
+    window.show()
+    app.processEvents()
+
+    device_size, posture_size = window.ble_posture_splitter.sizes()
+    row_height = window.ble_device_table.verticalHeader().defaultSectionSize()
+    assert posture_size > device_size
+    assert 220 <= device_size <= 250
+    assert window.ble_device_table.viewport().height() >= row_height * 4
+    assert window.posture_preview_label.isVisible() is False
+
+    window.posture_status_label.setText(
+        "坐姿 54 分 · 颈倾 1.0° · 头倾 1.2° · 肩倾 3.5° · 离屏 58.4 cm\n"
+        "图像源：设备 0 · MSMF · 640×480"
+    )
+    window.ble_posture_splitter.setSizes([1000, 260])
+    app.processEvents()
+    cards_bottom = max(
+        card.geometry().bottom()
+        for card in (
+            window.posture_score_card,
+            window.posture_stage_card,
+            window.posture_quality_card,
+            window.posture_distance_card,
+        )
+    )
+    assert window.posture_group.height() >= 260
+    assert window.posture_privacy_label.geometry().top() > cards_bottom
+
+    device_size, posture_size = window.ble_posture_splitter.sizes()
+    window.posture_preview_toggle.setChecked(True)
+    app.processEvents()
+    assert window.posture_preview_label.isVisible() is True
+    assert window.realtime_tabs.currentIndex() == window.posture_preview_tab_index
+    assert window.posture_preview_toggle.text() == "关闭坐姿预览"
+    assert window.ble_posture_splitter.sizes() == [device_size, posture_size]
+
+    window.posture_preview_toggle.setChecked(False)
+    app.processEvents()
+    assert window.posture_preview_label.isVisible() is False
+    assert window.realtime_tabs.currentIndex() == 0
+    window.close()
+
+
+def test_realtime_preview_uses_space_beside_runtime_status(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(tmp_path)
+    window.resize(1440, 900)
+    window.show()
+    app.processEvents()
+
+    page_height, monitor_height = window.workspace_splitter.sizes()
+    status_width, realtime_width = window.bottom_monitor_splitter.sizes()
+    assert page_height > monitor_height
+    assert 200 <= monitor_height <= 260
+    assert window.sensor_metric_scroll.viewport().height() >= 480
+    assert realtime_width > status_width
+    assert window.global_log.height() >= 100
+    assert window.realtime_group.height() == window.bottom_monitor_splitter.height()
+
+    initial_workspace_sizes = window.workspace_splitter.sizes()
+    initial_monitor_sizes = window.bottom_monitor_splitter.sizes()
+    window.posture_preview_toggle.setChecked(True)
+    app.processEvents()
+    assert window.workspace_splitter.sizes() == initial_workspace_sizes
+    assert window.bottom_monitor_splitter.sizes() == initial_monitor_sizes
+    assert window.posture_preview_label.isVisible() is True
+    assert window.posture_preview_label.height() >= 140
+
+    window.pages_set_index(1)
+    app.processEvents()
+    assert window.realtime_group.isVisible() is False
+    assert window.global_log.width() == window.bottom_monitor_splitter.width()
     window.close()
 
 
@@ -227,8 +323,11 @@ def test_collector_starts_stops_and_persists_posture_session(
     window.start_posture_assessment()
     assert window.posture_worker is not None
     assert window.posture_worker.running is True
-    assert window.posture_worker.preview_enabled is True
+    assert window.posture_worker.preview_enabled is False
     assert window.posture_start_button.isEnabled() is False
+
+    window.posture_preview_toggle.setChecked(True)
+    assert window.posture_worker.preview_enabled is True
     config_path = tmp_path / "desktop_pet" / "config.json"
     assert json.loads(config_path.read_text(encoding="utf-8"))["posture_enabled"] is True
 
