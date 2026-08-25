@@ -9,6 +9,24 @@ from healthdesk_agent.runtime import HealthDeskRuntime
 from healthdesk_agent.schemas import FeatureEnvelope
 
 
+def test_environment_context_budget_is_a_hard_partition(monkeypatch):
+    monkeypatch.setenv("HDA_CONTEXT_TOKEN_BUDGET", "4000")
+
+    budget = ContextBudget.from_environment()
+
+    allocated = (
+        budget.current_request
+        + budget.recent_messages
+        + budget.thread_summary
+        + budget.recalled_memories
+        + budget.tool_observations
+        + budget.rag_visual_evidence
+        + budget.fixed_and_margin
+    )
+    assert budget.total_input == 4000
+    assert allocated == budget.total_input
+
+
 def test_thread_messages_checkpoint_and_cross_session_memory(tmp_path, monkeypatch):
     monkeypatch.setenv("HDA_MEMORY_DENSE", "0")
     repository = AgentRepository(tmp_path / "agent.db")
@@ -147,3 +165,111 @@ def test_conversation_and_memory_api(tmp_path, monkeypatch):
             params={"user_id": "api-user"},
         )
         assert deleted.status_code == 200
+
+
+def test_recent_context_uses_cursor_pages_and_keeps_chronological_order(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("HDA_CONTEXT_PAGE_SIZE", "50")
+    monkeypatch.setenv("HDA_CONTEXT_MAX_RECENT_MESSAGES", "500")
+    repository = AgentRepository(tmp_path / "agent.db")
+    for index in range(200):
+        repository.save_conversation_message(
+            "page-user",
+            "page-thread",
+            "user",
+            f"message-{index:03d}",
+            token_count=1,
+        )
+    memory = ConversationMemoryManager(
+        repository,
+        budget=ContextBudget(recent_messages=55),
+    )
+
+    context = memory.recent_context("page-user", "page-thread")
+
+    assert len(context["recent_messages"]) == 55
+    assert context["recent_message_tokens"] == 55
+    assert context["recent_message_pages_loaded"] == 2
+    assert context["recent_message_rows_loaded"] == 100
+    assert context["recent_message_scan_limit_reached"] is False
+    assert context["recent_messages"][0]["content"] == "message-145"
+    assert context["recent_messages"][-1]["content"] == "message-199"
+
+    repository.close()
+
+
+def test_recent_context_stops_after_first_page_for_typical_message_cost(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("HDA_CONTEXT_PAGE_SIZE", "50")
+    repository = AgentRepository(tmp_path / "agent.db")
+    for index in range(120):
+        repository.save_conversation_message(
+            "bounded-user",
+            "bounded-thread",
+            "user",
+            f"message-{index:03d}",
+            token_count=100,
+        )
+    memory = ConversationMemoryManager(
+        repository,
+        budget=ContextBudget(recent_messages=250),
+    )
+
+    context = memory.recent_context("bounded-user", "bounded-thread")
+
+    assert [item["content"] for item in context["recent_messages"]] == [
+        "message-118",
+        "message-119",
+    ]
+    assert context["recent_message_tokens"] == 200
+    assert context["recent_message_pages_loaded"] == 1
+    assert context["recent_message_rows_loaded"] == 50
+
+    repository.close()
+
+
+def test_compaction_processes_bounded_incremental_batches(tmp_path, monkeypatch):
+    monkeypatch.setenv("HDA_CONTEXT_PAGE_SIZE", "10")
+    monkeypatch.setenv("HDA_CONTEXT_COMPACTION_BATCH_MESSAGES", "25")
+    monkeypatch.setenv("HDA_CONTEXT_COMPACTION_BATCH_TOKENS", "1000")
+    repository = AgentRepository(tmp_path / "agent.db")
+    for index in range(100):
+        repository.save_conversation_message(
+            "compact-user",
+            "compact-thread",
+            "user",
+            f"message-{index:03d}",
+            token_count=50,
+        )
+    memory = ConversationMemoryManager(
+        repository,
+        budget=ContextBudget(recent_messages=100),
+    )
+    summarized_batches: list[list[str]] = []
+
+    def summarizer(previous, messages):
+        summarized_batches.append([str(item["content"]) for item in messages])
+        return memory._local_summary(previous, messages)
+
+    first = memory.compact_thread(
+        "compact-user", "compact-thread", summarizer=summarizer
+    )
+    second = memory.compact_thread(
+        "compact-user", "compact-thread", summarizer=summarizer
+    )
+
+    assert len(summarized_batches) == 2
+    assert summarized_batches[0] == [f"message-{index:03d}" for index in range(20)]
+    assert summarized_batches[1] == [f"message-{index:03d}" for index in range(20, 40)]
+    assert first["_compaction"] == {
+        "messages": 20,
+        "tokens": 1000,
+        "pages_loaded": 3,
+        "remaining_backlog": True,
+    }
+    assert second["through_row_id"] > first["through_row_id"]
+    assert repository.count("conversation_messages") == 100
+
+    repository.close()

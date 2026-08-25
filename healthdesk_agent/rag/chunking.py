@@ -16,6 +16,8 @@ HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 SENTENCE_RE = re.compile(r"(?<=[。！？!?；;])|(?<=[.!?])\s+(?=[A-Z0-9])|\n+")
 LATIN_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.%+/-]*|\d+(?:\.\d+)?(?:%|°C|bpm|ms|Hz)?", re.I)
 CJK_RUN_RE = re.compile(r"[\u3400-\u9fff]+")
+REGION_START_RE = re.compile(r"^\[\[RAG_(TABLE|FIGURE)_START\]\]$")
+REGION_END_RE = re.compile(r"^\[\[RAG_(TABLE|FIGURE)_END\]\]$")
 
 
 @dataclass(slots=True)
@@ -81,6 +83,8 @@ def _page_units(pages: Iterable[ParsedPage], max_tokens: int) -> list[_Unit]:
             continue
         paragraph: list[str] = []
         table: list[str] = []
+        region_kind = ""
+        region_lines: list[str] = []
 
         def flush_paragraph() -> None:
             if paragraph:
@@ -95,8 +99,41 @@ def _page_units(pages: Iterable[ParsedPage], max_tokens: int) -> list[_Unit]:
                     units.append(_Unit(page.page_number, tuple(headings), "table", value))
                 table.clear()
 
+        def flush_region() -> None:
+            nonlocal region_kind
+            if not region_kind:
+                return
+            text = "\n".join(region_lines).strip()
+            if text:
+                region_title = text.splitlines()[0][:140]
+                region_heading = tuple([*headings, region_title])
+                if region_kind == "table":
+                    units.extend(
+                        _Unit(page.page_number, region_heading, "table", value)
+                        for value in _split_table(text.splitlines(), max_tokens)
+                    )
+                else:
+                    units.append(_Unit(page.page_number, region_heading, "figure", text))
+            region_lines.clear()
+            region_kind = ""
+
         for raw_line in page.text.splitlines():
             line = raw_line.strip()
+            start_match = REGION_START_RE.match(line)
+            end_match = REGION_END_RE.match(line)
+            if start_match:
+                flush_table()
+                flush_paragraph()
+                flush_region()
+                region_kind = start_match.group(1).lower()
+                continue
+            if end_match and region_kind == end_match.group(1).lower():
+                flush_region()
+                continue
+            if region_kind:
+                if line:
+                    region_lines.append(line)
+                continue
             if not line:
                 flush_table()
                 flush_paragraph()
@@ -117,6 +154,7 @@ def _page_units(pages: Iterable[ParsedPage], max_tokens: int) -> list[_Unit]:
                 paragraph.append(line)
         flush_table()
         flush_paragraph()
+        flush_region()
     return units
 
 
@@ -158,7 +196,7 @@ def chunk_document(
     raw_units = _page_units(pages, max_tokens)
     units: list[_Unit] = []
     for unit in raw_units:
-        if unit.kind == "table":
+        if unit.kind in {"table", "figure"}:
             units.append(unit)
         else:
             units.extend(
@@ -171,18 +209,26 @@ def chunk_document(
     for unit in units:
         same_heading = not current or current[-1].heading_path == unit.heading_path
         candidate = "\n\n".join(item.text for item in [*current, unit])
-        atomic_table = unit.kind == "table"
-        if current and (not same_heading or atomic_table or estimate_tokens(candidate) > target_tokens):
-            assembled.append((current, "table" if all(item.kind == "table" for item in current) else "text"))
+        atomic_region = unit.kind in {"table", "figure"}
+        if current and (not same_heading or atomic_region or estimate_tokens(candidate) > target_tokens):
+            assembled.append(
+                (
+                    current,
+                    current[0].kind
+                    if current and all(item.kind == current[0].kind for item in current)
+                    and current[0].kind in {"table", "figure"}
+                    else "text",
+                )
+            )
             overlap: list[_Unit] = []
-            if current[-1].kind != "table" and same_heading and not atomic_table:
+            if current[-1].kind not in {"table", "figure"} and same_heading and not atomic_region:
                 tail = _split_long(current[-1].text, overlap_tokens)[-1]
                 if estimate_tokens(tail) <= overlap_tokens * 2:
                     overlap = [_Unit(current[-1].page, current[-1].heading_path, "text", tail)]
             current = overlap
         current.append(unit)
-        if atomic_table:
-            assembled.append((current, "table"))
+        if atomic_region:
+            assembled.append((current, unit.kind))
             current = []
     if current:
         assembled.append((current, "text"))
@@ -229,7 +275,14 @@ def chunk_document(
             return
         text = "\n\n".join(item.text for item in parent_group)
         heading = parent_group[-1].heading_path
-        parent_id = _stable_id(source.source_id, "parent", heading, text)
+        parent_id = _stable_id(
+            source.source_id,
+            "parent",
+            parent_group[0].ordinal,
+            parent_group[-1].ordinal,
+            heading,
+            text,
+        )
         page_values = [
             page
             for item in parent_group

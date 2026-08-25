@@ -52,6 +52,14 @@ _MEMORY_TRIGGERS = (
 )
 
 
+def _bounded_environment_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        value = default
+    return max(minimum, min(value, maximum))
+
+
 def estimate_tokens(value: str) -> int:
     """Cheap, deterministic estimate suitable for mixed Chinese/English text."""
 
@@ -74,18 +82,21 @@ class ContextBudget:
 
     @classmethod
     def from_environment(cls) -> "ContextBudget":
-        total = max(4_000, int(os.getenv("HDA_CONTEXT_TOKEN_BUDGET", "12000")))
-        scale = total / 12_000
-        return cls(
-            total_input=total,
-            current_request=max(500, round(1_000 * scale)),
-            recent_messages=max(1_000, round(2_500 * scale)),
-            thread_summary=max(500, round(1_200 * scale)),
-            recalled_memories=max(400, round(1_200 * scale)),
-            tool_observations=max(400, round(1_000 * scale)),
-            rag_visual_evidence=max(900, round(3_200 * scale)),
-            fixed_and_margin=max(800, round(1_900 * scale)),
+        total = _bounded_environment_int(
+            "HDA_CONTEXT_TOKEN_BUDGET", 12_000, 4_000, 200_000
         )
+        scale = total / 12_000
+        values = {
+            "current_request": max(1, round(1_000 * scale)),
+            "recent_messages": max(1, round(2_500 * scale)),
+            "thread_summary": max(1, round(1_200 * scale)),
+            "recalled_memories": max(1, round(1_200 * scale)),
+            "tool_observations": max(1, round(1_000 * scale)),
+            "rag_visual_evidence": max(1, round(3_200 * scale)),
+            "fixed_and_margin": max(1, round(1_900 * scale)),
+        }
+        values["fixed_and_margin"] += total - sum(values.values())
+        return cls(total_input=total, **values)
 
 
 def _clip_text(value: str, token_limit: int) -> str:
@@ -124,6 +135,18 @@ class ConversationMemoryManager:
         self.budget = budget or ContextBudget.from_environment()
         self._embedder = embedder
         self._embedder_attempted = embedder is not None
+        self._context_page_size = _bounded_environment_int(
+            "HDA_CONTEXT_PAGE_SIZE", 50, 10, 200
+        )
+        self._max_recent_messages = _bounded_environment_int(
+            "HDA_CONTEXT_MAX_RECENT_MESSAGES", 500, 50, 5_000
+        )
+        self._compaction_batch_messages = _bounded_environment_int(
+            "HDA_CONTEXT_COMPACTION_BATCH_MESSAGES", 200, 20, 1_000
+        )
+        self._compaction_batch_tokens = _bounded_environment_int(
+            "HDA_CONTEXT_COMPACTION_BATCH_TOKENS", 6_000, 1_000, 20_000
+        )
         self.log = logging.getLogger(__name__)
 
     def _get_embedder(self) -> Any | None:
@@ -145,27 +168,67 @@ class ConversationMemoryManager:
     def ensure_thread(self, user_id: str, thread_id: str, *, title: str = "") -> None:
         self.repository.ensure_conversation_thread(user_id, thread_id, title=title)
 
-    def recent_context(self, user_id: str, thread_id: str) -> dict[str, Any]:
-        messages = self.repository.conversation_messages(
-            user_id,
-            thread_id,
-            limit=500,
-        )
-        selected: list[dict[str, Any]] = []
+    @staticmethod
+    def _message_token_cost(message: dict[str, Any]) -> int:
+        return int(message.get("token_count") or estimate_tokens(str(message["content"])))
+
+    def _recent_message_window(self, user_id: str, thread_id: str) -> dict[str, Any]:
+        selected_newest_first: list[dict[str, Any]] = []
         used = 0
-        for message in reversed(messages):
-            cost = int(message.get("token_count") or estimate_tokens(message["content"]))
-            if selected and used + cost > self.budget.recent_messages:
+        pages_loaded = 0
+        rows_loaded = 0
+        before_row_id: int | None = None
+        stopped = False
+        reached_scan_limit = False
+        while len(selected_newest_first) < self._max_recent_messages:
+            page_limit = min(
+                self._context_page_size,
+                self._max_recent_messages - len(selected_newest_first),
+            )
+            page = self.repository.conversation_message_page(
+                user_id,
+                thread_id,
+                limit=page_limit,
+                before_row_id=before_row_id,
+                newest_first=True,
+            )
+            pages_loaded += 1
+            rows_loaded += len(page)
+            if not page:
                 break
-            clipped = dict(message)
-            if cost > self.budget.recent_messages:
-                clipped["content"] = _clip_text(
-                    str(clipped["content"]), self.budget.recent_messages
-                )
-                cost = estimate_tokens(str(clipped["content"]))
-            selected.append(clipped)
-            used += cost
-        selected.reverse()
+            for message in page:
+                cost = self._message_token_cost(message)
+                if selected_newest_first and used + cost > self.budget.recent_messages:
+                    stopped = True
+                    break
+                clipped = dict(message)
+                if cost > self.budget.recent_messages:
+                    clipped["content"] = _clip_text(
+                        str(clipped["content"]), self.budget.recent_messages
+                    )
+                    cost = estimate_tokens(str(clipped["content"]))
+                selected_newest_first.append(clipped)
+                used += cost
+                if used >= self.budget.recent_messages:
+                    stopped = True
+                    break
+            if stopped or len(page) < page_limit:
+                break
+            before_row_id = int(page[-1]["row_id"])
+        if len(selected_newest_first) >= self._max_recent_messages and not stopped:
+            reached_scan_limit = True
+        selected = list(reversed(selected_newest_first))
+        return {
+            "messages": selected,
+            "tokens": used,
+            "pages_loaded": pages_loaded,
+            "rows_loaded": rows_loaded,
+            "scan_limit_reached": reached_scan_limit,
+        }
+
+    def recent_context(self, user_id: str, thread_id: str) -> dict[str, Any]:
+        window = self._recent_message_window(user_id, thread_id)
+        selected = list(window["messages"])
         summary = self.repository.get_thread_summary(user_id, thread_id)
         summary_value = dict((summary or {}).get("summary") or {})
         if summary_value:
@@ -183,7 +246,10 @@ class ConversationMemoryManager:
                 for item in selected
             ],
             "thread_summary": summary_value,
-            "recent_message_tokens": used,
+            "recent_message_tokens": int(window["tokens"]),
+            "recent_message_pages_loaded": int(window["pages_loaded"]),
+            "recent_message_rows_loaded": int(window["rows_loaded"]),
+            "recent_message_scan_limit_reached": bool(window["scan_limit_reached"]),
             "summary_tokens": estimate_tokens(json.dumps(summary_value, ensure_ascii=False)),
         }
 
@@ -351,27 +417,50 @@ class ConversationMemoryManager:
         *,
         summarizer: Callable[[dict[str, Any], list[dict[str, Any]]], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        messages = self.repository.conversation_messages(user_id, thread_id, limit=10_000)
         existing = self.repository.get_thread_summary(user_id, thread_id) or {}
         through_row_id = int(existing.get("through_row_id") or 0)
-        used = 0
-        retain_from = len(messages)
-        for index in range(len(messages) - 1, -1, -1):
-            cost = int(messages[index].get("token_count") or 0)
-            if retain_from < len(messages) and used + cost > self.budget.recent_messages:
-                break
-            used += cost
-            retain_from = index
-        if retain_from <= 0:
+        window = self._recent_message_window(user_id, thread_id)
+        retained = list(window["messages"])
+        if not retained:
             return existing
-        cutoff = int(messages[retain_from - 1]["row_id"])
-        pending = [
-            item
-            for item in messages
-            if through_row_id < int(item["row_id"]) <= cutoff
-        ]
+        retain_from_row_id = int(retained[0]["row_id"])
+        pending: list[dict[str, Any]] = []
+        used = 0
+        pages_loaded = 0
+        after_row_id = through_row_id
+        stop = False
+        while len(pending) < self._compaction_batch_messages:
+            page_limit = min(
+                self._context_page_size,
+                self._compaction_batch_messages - len(pending),
+            )
+            page = self.repository.conversation_message_page(
+                user_id,
+                thread_id,
+                limit=page_limit,
+                before_row_id=retain_from_row_id,
+                after_row_id=after_row_id,
+                newest_first=False,
+            )
+            pages_loaded += 1
+            if not page:
+                break
+            for item in page:
+                cost = self._message_token_cost(item)
+                if pending and used + cost > self._compaction_batch_tokens:
+                    stop = True
+                    break
+                pending.append(item)
+                used += cost
+                after_row_id = int(item["row_id"])
+                if used >= self._compaction_batch_tokens:
+                    stop = True
+                    break
+            if stop or len(page) < page_limit:
+                break
         if not pending:
             return existing
+        cutoff = int(pending[-1]["row_id"])
         previous_summary = dict(existing.get("summary") or {})
         try:
             summary = (
@@ -384,16 +473,36 @@ class ConversationMemoryManager:
             summary = self._local_summary(previous_summary, pending)
         encoded = json.dumps(summary, ensure_ascii=False)
         if estimate_tokens(encoded) > self.budget.thread_summary:
+            source_message_ids = [
+                *list(previous_summary.get("source_message_ids") or []),
+                *[item["message_id"] for item in pending],
+            ]
             summary = {
                 "summary": _clip_text(encoded, self.budget.thread_summary),
-                "source_message_ids": [item["message_id"] for item in pending][-40:],
+                "source_message_ids": list(dict.fromkeys(source_message_ids))[-40:],
             }
-        return self.repository.save_thread_summary(
+        remaining = self.repository.conversation_message_page(
+            user_id,
+            thread_id,
+            limit=1,
+            before_row_id=retain_from_row_id,
+            after_row_id=cutoff,
+            newest_first=False,
+        )
+        pages_loaded += 1
+        result = self.repository.save_thread_summary(
             user_id,
             thread_id,
             summary,
             through_row_id=cutoff,
         )
+        result["_compaction"] = {
+            "messages": len(pending),
+            "tokens": used,
+            "pages_loaded": pages_loaded,
+            "remaining_backlog": bool(remaining),
+        }
+        return result
 
     def context_stats(
         self,
@@ -419,6 +528,15 @@ class ConversationMemoryManager:
             "projected_tokens": projected,
             "current_request_tokens": request_tokens,
             "recent_message_tokens": recent_tokens,
+            "recent_message_pages_loaded": int(
+                context.get("recent_message_pages_loaded") or 0
+            ),
+            "recent_message_rows_loaded": int(
+                context.get("recent_message_rows_loaded") or 0
+            ),
+            "recent_message_scan_limit_reached": bool(
+                context.get("recent_message_scan_limit_reached", False)
+            ),
             "thread_summary_tokens": summary_tokens,
             "recalled_memory_tokens": memory_tokens,
             "tool_observation_tokens": 0,

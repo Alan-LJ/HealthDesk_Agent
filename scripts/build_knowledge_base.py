@@ -19,12 +19,19 @@ def main() -> None:
     parser.add_argument("--output", default="data/rag/healthdesk_knowledge.db")
     parser.add_argument("--lexical-only", action="store_true")
     parser.add_argument("--no-ocr", action="store_true")
+    parser.add_argument(
+        "--visual-embeddings",
+        action="store_true",
+        default=None,
+        help="Use the explicitly enabled remote multimodal embedding API for extracted document images.",
+    )
     args = parser.parse_args()
     report = build_knowledge_base(
         args.sources,
         args.output,
         enable_dense=not args.lexical_only,
         enable_ocr=not args.no_ocr,
+        enable_visual_embeddings=args.visual_embeddings,
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -15,10 +16,23 @@ from pathlib import Path
 from typing import Any, TypedDict
 from uuid import uuid4
 
+from .intent import (
+    build_evidence_requirements,
+    history_hours,
+    initial_tool_plan,
+    parse_intent,
+)
 from .memory import ConversationMemoryManager, estimate_tokens
 from .reasoner import OpenAICompatibleReasoner
 from .repository import AgentRepository
-from .schemas import AgentFinalOutput, AgentRunResponse, FeatureEnvelope
+from .schemas import (
+    AgentFinalOutput,
+    AgentRunResponse,
+    EvidenceRequirement,
+    EvidenceReport,
+    IntentBundle,
+    FeatureEnvelope,
+)
 from .tools import HealthDeskTools
 from .user_profile import load_active_profile, personalize_text
 
@@ -40,6 +54,9 @@ class AgentGraphState(TypedDict, total=False):
     user_message_id: str
     knowledge_response_mode: str
     trace_id: str
+    intent_bundle: dict[str, Any]
+    evidence_requirements: list[dict[str, Any]]
+    evidence_report: dict[str, Any]
     selected_tools: list[str]
     tool_plan: list[dict[str, Any]]
     called_tool_specs: list[str]
@@ -68,6 +85,7 @@ class _SequentialFallback:
         current: AgentGraphState = dict(state)
         for node in (
             self.runtime._load_context_node,
+            self.runtime._parse_intent_node,
             self.runtime._recall_memory_node,
             self.runtime._budget_context_node,
             self.runtime._execute_tools_node,
@@ -181,6 +199,7 @@ class HealthDeskRuntime:
             return _SequentialFallback(self)
         builder = StateGraph(AgentGraphState)
         builder.add_node("load_context", self._load_context_node)
+        builder.add_node("parse_intent", self._parse_intent_node)
         builder.add_node("recall_memory", self._recall_memory_node)
         builder.add_node("budget_context", self._budget_context_node)
         builder.add_node("execute_tools", self._execute_tools_node)
@@ -191,7 +210,8 @@ class HealthDeskRuntime:
         builder.add_node("compact_context", self._compact_context_node)
         builder.add_node("persist_trace", self._persist_node)
         builder.add_edge(START, "load_context")
-        builder.add_edge("load_context", "recall_memory")
+        builder.add_edge("load_context", "parse_intent")
+        builder.add_edge("parse_intent", "recall_memory")
         builder.add_edge("recall_memory", "budget_context")
         builder.add_edge("budget_context", "execute_tools")
         builder.add_edge("execute_tools", "assess_evidence")
@@ -212,63 +232,11 @@ class HealthDeskRuntime:
         return {"node": node, "at": datetime.now(timezone.utc).isoformat(), **details}
 
     def _route_tools(self, task: str) -> list[str]:
-        lowered = task.lower()
-        if any(
-            word in lowered
-            for word in ("传感器状态", "设备状态", "连接状态", "离线", "sensor status")
-        ):
-            return ["get_sensor_health", "analyze_current_health"]
-
-        selected = ["get_health_snapshot"]
-        if any(word in lowered for word in ("心率", "ppg", "hrv", "rmssd", "heart rate", "rr")):
-            selected.append("get_ppg_state")
-        if any(
-            word in lowered
-            for word in ("环境", "温度", "湿度", "environment", "temperature", "humidity")
-        ):
-            selected.append("get_environment_state")
-        if any(
-            word in lowered
-            for word in (
-                "坐姿",
-                "体态",
-                "姿势",
-                "离屏",
-                "视距",
-                "屏幕距离",
-                "posture",
-                "slouch",
-                "screen distance",
-            )
-        ):
-            selected.append("get_posture_state")
-        selected.append("analyze_current_health")
-        if (
-            (self.tools.knowledge and self.tools.knowledge.ready)
-            or self._is_knowledge_question(task)
-            or "检索主题：" in task
-        ):
-            selected.append("search_health_knowledge")
-        return list(dict.fromkeys(selected))
+        return [item["name"] for item in initial_tool_plan(parse_intent(task))]
 
     @staticmethod
     def _is_knowledge_question(task: str) -> bool:
-        lowered = task.lower()
-        if any(
-            token in lowered
-            for token in (
-                "当前", "我的", "传感器状态", "检测状态", "立即分析",
-                "趋势", "历史", "过去", "变化", "最近", "last hour", "trend",
-            )
-        ):
-            return False
-        return any(
-            token in lowered
-            for token in (
-                "什么", "为什么", "如何", "多少", "标准", "指南", "依据", "解释",
-                "what", "why", "how", "guideline", "recommend", "?", "？",
-            )
-        )
+        return "knowledge_qa" in parse_intent(task).intents
 
     @classmethod
     def _knowledge_domains(cls, task: str, risk_tags: list[str]) -> list[str]:
@@ -301,11 +269,8 @@ class HealthDeskRuntime:
         return sorted(domains)
 
     def _load_context_node(self, state: AgentGraphState) -> AgentGraphState:
-        selected = self._route_tools(state["task"])
         context = self.memory.recent_context(state["user_id"], state["thread_id"])
         return {
-            "selected_tools": selected,
-            "tool_plan": [{"name": name, "arguments": {}} for name in selected],
             "conversation_context": context,
             "trace": [
                 self._trace(
@@ -313,7 +278,37 @@ class HealthDeskRuntime:
                     user_id=state["user_id"],
                     thread_id=state["thread_id"],
                     recent_messages=len(context.get("recent_messages", [])),
+                    message_pages_loaded=context.get("recent_message_pages_loaded", 0),
+                    message_rows_loaded=context.get("recent_message_rows_loaded", 0),
+                    message_scan_limit_reached=context.get(
+                        "recent_message_scan_limit_reached", False
+                    ),
                     summary_loaded=bool(context.get("thread_summary")),
+                ),
+            ],
+        }
+
+    def _parse_intent_node(self, state: AgentGraphState) -> AgentGraphState:
+        intent = parse_intent(state["task"])
+        requirements = build_evidence_requirements(intent)
+        plan = initial_tool_plan(intent)
+        selected = [str(item["name"]) for item in plan]
+        return {
+            "intent_bundle": intent.model_dump(mode="json"),
+            "evidence_requirements": [
+                requirement.model_dump(mode="json") for requirement in requirements
+            ],
+            "selected_tools": selected,
+            "tool_plan": plan,
+            "trace": [
+                *state.get("trace", []),
+                self._trace(
+                    "parse_intent",
+                    intents=intent.intents,
+                    metrics=intent.metrics,
+                    time_ranges=[item.model_dump(mode="json") for item in intent.time_ranges],
+                    side_effect=intent.side_effect,
+                    confidence=intent.confidence,
                 ),
                 self._trace("route_tools", tools=selected),
             ],
@@ -356,14 +351,7 @@ class HealthDeskRuntime:
 
     @staticmethod
     def _is_context_dependent(task: str) -> bool:
-        lowered = task.lower().strip()
-        return len(lowered) <= 16 or any(
-            token in lowered
-            for token in (
-                "它", "这个", "那个", "继续", "还有", "前面", "刚才", "为什么",
-                "然后呢", "what about", "that", "continue",
-            )
-        )
+        return parse_intent(task).context_dependent
 
     def _contextual_task(self, state: AgentGraphState) -> str:
         task = state["task"]
@@ -392,7 +380,13 @@ class HealthDeskRuntime:
         observations: dict[str, Any],
     ) -> Any:
         if name == "analyze_current_health":
-            return self.tools.call(name, task=state["task"])
+            return self.tools.call(
+                name,
+                task=state["task"],
+                snapshot=observations.get("get_health_snapshot"),
+                sensor_health=observations.get("get_sensor_health"),
+                intent_bundle=state.get("intent_bundle"),
+            )
         if name == "search_health_knowledge":
             analysis = observations.get("analyze_current_health", {})
             risk_tags = list(analysis.get("risk_tags", []))
@@ -404,7 +398,10 @@ class HealthDeskRuntime:
             query = str(arguments.get("query") or "").strip()
             if not query:
                 query = " ".join([state["task"], *risk_terms]).strip()
-            if risk_terms or self._is_knowledge_question(state["task"]):
+            intent = IntentBundle.model_validate(
+                state.get("intent_bundle") or parse_intent(state["task"])
+            )
+            if risk_terms or intent.requires_knowledge or "检索主题：" in state["task"]:
                 return self.tools.call(
                     name,
                     query=query,
@@ -415,6 +412,37 @@ class HealthDeskRuntime:
                     ),
                 )
             return {"query": query, "retrieval_mode": "skipped", "hits": []}
+        if name == "search_visual_knowledge":
+            return self.tools.call(
+                name,
+                query=str(arguments.get("query") or state["task"]).strip(),
+                top_k=int(arguments.get("top_k", 5)),
+                domains=list(
+                    arguments.get("domains")
+                    or self._knowledge_domains(self._contextual_task(state), [])
+                ),
+                minimum_score=float(arguments.get("minimum_score", 0.2)),
+            )
+        if name in {"describe_document_image", "answer_chart_question"}:
+            remote_enabled = os.getenv(
+                "HDA_VISUAL_REMOTE_ENABLED", "0"
+            ).strip().lower() in {"1", "true", "yes", "on"}
+            return self.tools.call(
+                name,
+                asset_ids=list(arguments.get("asset_ids") or [])[:3],
+                question=str(arguments.get("question") or state["task"]),
+                allow_remote_processing=remote_enabled,
+            )
+        if name == "calibrate_chart_coordinates":
+            return self.tools.call(
+                name,
+                asset_id=str(arguments.get("asset_id") or ""),
+                question=str(arguments.get("question") or state["task"]),
+                target_x_values=[
+                    float(value) for value in list(arguments.get("target_x_values") or [])[:40]
+                ],
+                max_points=int(arguments.get("max_points", 80)),
+            )
         return self.tools.call(name, **arguments)
 
     def _execute_tools_node(self, state: AgentGraphState) -> AgentGraphState:
@@ -446,6 +474,36 @@ class HealthDeskRuntime:
             called.append(spec_key)
             if name not in selected:
                 selected.append(name)
+            visual_trace: dict[str, Any] = {}
+            if name in {
+                "describe_document_image",
+                "answer_chart_question",
+                "calibrate_chart_coordinates",
+            }:
+                visual_result = observations.get(name) or {}
+                visual_trace = {
+                    "remote_processing_authorized": (
+                        False
+                        if name == "calibrate_chart_coordinates"
+                        else os.getenv("HDA_VISUAL_REMOTE_ENABLED", "0").strip().lower()
+                        in {"1", "true", "yes", "on"}
+                    ),
+                    "visual_processing_status": (
+                        visual_result.get("status")
+                        if isinstance(visual_result, dict)
+                        else "invalid_result"
+                    ),
+                    "visual_model": (
+                        visual_result.get("model") or visual_result.get("method")
+                        if isinstance(visual_result, dict)
+                        else None
+                    ),
+                    "numeric_values_available": (
+                        bool(visual_result.get("numeric_values_available"))
+                        if isinstance(visual_result, dict)
+                        else False
+                    ),
+                }
             trace.append(
                 self._trace(
                     "tool",
@@ -453,6 +511,7 @@ class HealthDeskRuntime:
                     arguments=arguments,
                     round=round_number,
                     status=status,
+                    **visual_trace,
                 )
             )
         return {
@@ -466,75 +525,415 @@ class HealthDeskRuntime:
 
     @staticmethod
     def _history_metrics(task: str) -> list[str]:
-        lowered = task.lower()
-        metrics: list[str] = []
-        mapping = {
-            "heart_rate_bpm": ("心率", "heart rate", "bpm"),
-            "rmssd_ms": ("rmssd", "hrv"),
-            "temperature_c": ("温度", "temperature"),
-            "humidity_percent": ("湿度", "humidity"),
-            "posture_score": ("坐姿", "体态", "posture"),
-            "screen_distance_cm": ("离屏", "视距", "屏幕距离", "screen distance"),
-        }
-        for metric, tokens in mapping.items():
-            if any(token in lowered for token in tokens):
-                metrics.append(metric)
-        return metrics or ["heart_rate_bpm"]
+        return parse_intent(task).metrics or ["heart_rate_bpm"]
+
+    @staticmethod
+    def _chart_target_x_values(task: str) -> list[float]:
+        """Extract only explicitly x-qualified targets; do not treat every number as an axis value."""
+
+        patterns = (
+            r"(?:x|横轴)\s*(?:=|为|是|值)?\s*(-?\d+(?:\.\d+)?)",
+            r"(-?\d+(?:\.\d+)?)\s*(?:时|处|位置)(?:的|对应)",
+        )
+        values: list[float] = []
+        for pattern in patterns:
+            for match in re.finditer(pattern, task, flags=re.I):
+                value = float(match.group(1))
+                if value not in values:
+                    values.append(value)
+        return values[:40]
+
+    @staticmethod
+    def _chart_calibration_summary(result: dict[str, Any]) -> str:
+        series_values = list(result.get("series") or [])
+        statements: list[str] = []
+        for series in series_values[:4]:
+            name = str(series.get("name") or "series")
+            targets = list(series.get("target_points") or [])
+            points = targets or list(series.get("points") or [])
+            if not points:
+                continue
+            selected = points
+            if not targets and len(points) > 3:
+                selected = [points[0], points[len(points) // 2], points[-1]]
+            values = ", ".join(
+                f"x={float(point['x']):.6g} 时 y={float(point['y']):.6g}"
+                for point in selected[:6]
+                if "x" in point and "y" in point
+            )
+            if values:
+                statements.append(f"{name}：{values}")
+        return (
+            "本地 OCR 与线性坐标标定已通过质量门控。" + "；".join(statements)
+            if statements
+            else "本地 OCR 与线性坐标标定已通过质量门控。"
+        )
 
     def _assess_evidence_node(self, state: AgentGraphState) -> AgentGraphState:
+        intent = IntentBundle.model_validate(
+            state.get("intent_bundle") or parse_intent(state["task"])
+        )
+        observations = state.get("observations", {})
+        requirements = [
+            EvidenceRequirement.model_validate(item)
+            for item in state.get("evidence_requirements", [])
+        ]
+        requirements_by_intent = {item.intent: item for item in requirements}
         plan: list[dict[str, Any]] = []
-        reason = "sufficient"
+        satisfied: list[str] = []
+        missing: list[str] = []
+        ignored: list[str] = []
+        limitations: list[str] = []
         round_number = int(state.get("tool_round", 0))
-        if round_number < int(state.get("max_tool_rounds", self.max_tool_rounds)):
-            lowered = state["task"].lower()
-            trend_intent = any(
-                token in lowered
-                for token in ("趋势", "历史", "过去", "变化", "最近", "trend", "history")
-            )
-            history_called = any(
-                '\"name\":\"query_metric_history\"' in key
-                for key in state.get("called_tool_specs", [])
-            )
-            if trend_intent and not history_called:
-                plan.extend(
-                    {
-                        "name": "query_metric_history",
-                        "arguments": {"metric": metric, "hours": 1.0, "limit": 300},
-                    }
-                    for metric in self._history_metrics(state["task"])
-                )
-                reason = "metric_history_required"
+        max_rounds = int(state.get("max_tool_rounds", self.max_tool_rounds))
+        can_continue = round_number < max_rounds
+        called_specs = state.get("called_tool_specs", [])
 
-            knowledge = state.get("observations", {}).get("search_health_knowledge") or {}
-            contextual = self._contextual_task(state)
-            contextual_key = self._tool_spec_key(
-                "search_health_knowledge",
-                {"query": contextual, "top_k": 5},
-            )
-            if (
-                not plan
-                and self._is_knowledge_question(state["task"])
-                and not list(knowledge.get("hits") or [])
-                and contextual != state["task"]
-                and contextual_key not in state.get("called_tool_specs", [])
-            ):
-                plan.append(
-                    {
-                        "name": "search_health_knowledge",
-                        "arguments": {"query": contextual, "top_k": 5},
-                    }
+        for name, result in observations.items():
+            if isinstance(result, dict) and result.get("error"):
+                ignored.append(f"{name}:tool_error")
+
+        intents = set(intent.intents)
+        if "reminder_policy_write" in intents:
+            result = observations.get("set_reminder_policy")
+            if isinstance(result, dict) and not result.get("error"):
+                satisfied.append("reminder_policy_persisted")
+            else:
+                missing.append("reminder_policy_write_failed")
+        elif "reminder_policy_read" in intents:
+            result = observations.get("get_reminder_policy")
+            if isinstance(result, dict) and not result.get("error"):
+                satisfied.append("reminder_policy_loaded")
+            else:
+                missing.append("reminder_policy_unavailable")
+
+        if "sensor_status" in intents:
+            sensor_health = observations.get("get_sensor_health")
+            if isinstance(sensor_health, dict) and not sensor_health.get("error"):
+                satisfied.append("sensor_health_loaded")
+            else:
+                missing.append("sensor_health_unavailable")
+
+        if intent.requires_current_state or {"metric_trend", "metric_comparison"} & intents:
+            analysis = observations.get("analyze_current_health")
+            if isinstance(analysis, dict) and not analysis.get("error"):
+                satisfied.append("deterministic_analysis_available")
+            else:
+                missing.append("deterministic_analysis_unavailable")
+            snapshot = observations.get("get_health_snapshot")
+            if isinstance(snapshot, dict) and not snapshot.get("error"):
+                satisfied.append("shared_health_snapshot_loaded")
+                current_requirement = requirements_by_intent.get("current_state")
+                minimum_quality = (
+                    current_requirement.minimum_quality
+                    if current_requirement is not None
+                    else "medium"
                 )
-                reason = "contextual_knowledge_retry"
-        sufficient = not plan
+                minimum_confidence = (
+                    current_requirement.minimum_confidence
+                    if current_requirement is not None
+                    else 0.4
+                )
+                freshness_seconds = (
+                    current_requirement.freshness_seconds
+                    if current_requirement is not None
+                    else None
+                )
+                quality_rank = {"unknown": 0, "low": 1, "medium": 2, "high": 3}
+                metric_sensor = {
+                    "heart_rate_bpm": "ppg_vital",
+                    "rmssd_ms": "ppg_vital",
+                    "temperature_c": "environment",
+                    "humidity_percent": "environment",
+                    "posture_score": "posture",
+                    "screen_distance_cm": "posture",
+                }
+                sensor_kinds = {
+                    metric_sensor[metric]
+                    for metric in intent.metrics
+                    if metric in metric_sensor
+                } or {"ppg_vital", "environment", "posture"}
+                for sensor_kind in sorted(sensor_kinds):
+                    feature = snapshot.get(sensor_kind)
+                    if not feature:
+                        limitations.append(f"{sensor_kind}:unavailable")
+                    elif feature.get("stale"):
+                        limitations.append(f"{sensor_kind}:stale")
+                    elif (
+                        freshness_seconds is not None
+                        and float(feature.get("age_seconds") or 0) > freshness_seconds
+                    ):
+                        limitations.append(f"{sensor_kind}:evidence_freshness_insufficient")
+                    elif (
+                        quality_rank.get(str(feature.get("quality") or "unknown"), 0)
+                        < quality_rank[minimum_quality]
+                        or float(feature.get("confidence") or 0) < minimum_confidence
+                    ):
+                        limitations.append(f"{sensor_kind}:quality_insufficient")
+                    else:
+                        satisfied.append(f"{sensor_kind}:fresh_enough")
+            else:
+                missing.append("shared_health_snapshot_unavailable")
+
+        if "wellness_forecast" in intents:
+            forecast = observations.get("get_wellness_forecast")
+            if isinstance(forecast, dict) and not forecast.get("error"):
+                satisfied.append("wellness_forecast_available")
+                if str((forecast.get("break_priority") or {}).get("status")) == "unknown":
+                    limitations.append("wellness_forecast:unknown")
+            else:
+                missing.append("wellness_forecast_unavailable")
+
+        if {"metric_trend", "metric_comparison"} & intents:
+            metrics = intent.metrics or self._history_metrics(state["task"])
+            histories = observations.get("query_metric_history") or {}
+            requested_hours = history_hours(intent)
+            for metric in metrics:
+                history_requirement = requirements_by_intent.get("metric_comparison") or requirements_by_intent.get(
+                    "metric_trend"
+                )
+                minimum_samples = (
+                    history_requirement.minimum_samples
+                    if history_requirement is not None
+                    else 2
+                )
+                points = histories.get(metric) if isinstance(histories, dict) else None
+                history_called = any(
+                    '\"name\":\"query_metric_history\"' in key and f'\"metric\":\"{metric}\"' in key
+                    for key in called_specs
+                )
+                if isinstance(points, list) and len(points) >= minimum_samples:
+                    satisfied.append(f"history:{metric}:{len(points)}_samples")
+                elif not history_called and can_continue:
+                    plan.append(
+                        {
+                            "name": "query_metric_history",
+                            "arguments": {
+                                "metric": metric,
+                                "hours": requested_hours,
+                                "limit": 300,
+                            },
+                        }
+                    )
+                else:
+                    missing.append(f"history:{metric}:insufficient_samples")
+
+        if "visual_qa" in intents:
+            visual = observations.get("search_visual_knowledge") or {}
+            visual_hits = (
+                list(visual.get("hits") or []) if isinstance(visual, dict) else []
+            )
+            exact_values = intent.requires_chart_calibration
+            chart_question = any(
+                cue in state["task"].lower()
+                for cue in (
+                    "图表",
+                    "曲线",
+                    "图例",
+                    "坐标轴",
+                    "趋势",
+                    "chart",
+                    "plot",
+                    "legend",
+                    "axis",
+                )
+            )
+            analysis_tool = (
+                "calibrate_chart_coordinates"
+                if exact_values
+                else "answer_chart_question"
+                if chart_question
+                else "describe_document_image"
+            )
+            visual_analysis = observations.get(analysis_tool) or {}
+            analysis_completed = (
+                isinstance(visual_analysis, dict)
+                and visual_analysis.get("status") == "completed"
+                and (
+                    not exact_values
+                    or bool(visual_analysis.get("numeric_values_available"))
+                )
+            )
+            if analysis_completed:
+                satisfied.append(
+                    "chart_coordinate_calibration_completed"
+                    if exact_values
+                    else "visual_analysis_completed"
+                )
+                limitations.extend(
+                    str(value)
+                    for value in visual_analysis.get("limitations", [])
+                    if str(value)
+                )
+            elif visual_hits:
+                satisfied.append(f"visual_hits:{len(visual_hits)}")
+                if exact_values:
+                    threshold = max(
+                        0.0,
+                        min(
+                            float(os.getenv("HDA_CHART_CALIBRATION_MIN_SCORE", "0.35")),
+                            1.0,
+                        ),
+                    )
+                    eligible = [
+                        hit
+                        for hit in visual_hits
+                        if float(hit.get("score") or 0.0) >= threshold
+                    ][:1]
+                    tool_called = any(
+                        '"name":"calibrate_chart_coordinates"' in key
+                        for key in called_specs
+                    )
+                    if eligible and not tool_called and can_continue:
+                        plan.append(
+                            {
+                                "name": "calibrate_chart_coordinates",
+                                "arguments": {
+                                    "asset_id": eligible[0]["asset_id"],
+                                    "question": state["task"],
+                                    "target_x_values": self._chart_target_x_values(
+                                        state["task"]
+                                    ),
+                                    "max_points": 80,
+                                },
+                            }
+                        )
+                    elif not eligible:
+                        limitations.append("visual_hits_below_calibration_threshold")
+                    elif tool_called:
+                        limitations.extend(
+                            str(value)
+                            for value in visual_analysis.get("limitations", [])
+                            if str(value)
+                        )
+                        missing.append("chart_numeric_values_unavailable")
+                else:
+                    cached = [
+                        hit
+                        for hit in visual_hits
+                        if hit.get("processing_status") == "completed"
+                        and hit.get("visual_description")
+                    ]
+                    if cached:
+                        satisfied.append(f"visual_analysis_cached:{len(cached)}")
+                    else:
+                        threshold = max(
+                            0.0,
+                            min(
+                                float(os.getenv("HDA_VISUAL_VLM_MIN_SCORE", "0.35")),
+                                1.0,
+                            ),
+                        )
+                        eligible = [
+                            hit
+                            for hit in visual_hits
+                            if float(hit.get("score") or 0.0) >= threshold
+                        ][:3]
+                        tool_called = any(
+                            f'"name":"{analysis_tool}"' in key for key in called_specs
+                        )
+                        if (
+                            eligible
+                            and bool(visual.get("vlm_ready"))
+                            and bool(visual.get("remote_processing_enabled"))
+                            and not tool_called
+                            and can_continue
+                        ):
+                            plan.append(
+                                {
+                                    "name": analysis_tool,
+                                    "arguments": {
+                                        "asset_ids": [hit["asset_id"] for hit in eligible],
+                                        "question": state["task"],
+                                    },
+                                }
+                            )
+                        elif not bool(visual.get("vlm_ready")):
+                            limitations.append("visual_vlm_unavailable_metadata_only")
+                        elif not eligible:
+                            limitations.append("visual_hits_below_vlm_threshold")
+                        elif tool_called:
+                            limitations.append(
+                                f"visual_analysis:{visual_analysis.get('status') or 'failed'}"
+                            )
+            else:
+                missing.append("visual_hits:unavailable")
+
+        if intent.requires_knowledge:
+            knowledge = observations.get("search_health_knowledge") or {}
+            hits = list(knowledge.get("hits") or []) if isinstance(knowledge, dict) else []
+            if hits:
+                satisfied.append(f"knowledge_hits:{len(hits)}")
+            else:
+                contextual = self._contextual_task(state)
+                contextual_key = self._tool_spec_key(
+                    "search_health_knowledge",
+                    {"query": contextual, "top_k": 5},
+                )
+                if (
+                    can_continue
+                    and contextual != state["task"]
+                    and contextual_key not in called_specs
+                    and not plan
+                ):
+                    plan.append(
+                        {
+                            "name": "search_health_knowledge",
+                            "arguments": {"query": contextual, "top_k": 5},
+                        }
+                    )
+                else:
+                    missing.append("knowledge_hits:unavailable")
+
+        if "metric_relationship" in intents:
+            limitations.append("metric_relationship_does_not_establish_personal_causality")
+
+        pure_knowledge = intents <= {"knowledge_qa", "explanation", "visual_qa"}
+        fatal = any(
+            item in missing
+            for item in (
+                "reminder_policy_write_failed",
+                "reminder_policy_unavailable",
+                "sensor_health_unavailable",
+                "deterministic_analysis_unavailable",
+            )
+        )
+        if plan:
+            status = "need_more"
+        elif fatal or (
+            pure_knowledge
+            and "knowledge_hits:unavailable" in missing
+            and (
+                "visual_qa" not in intents
+                or "visual_hits:unavailable" in missing
+            )
+        ):
+            status = "unavailable"
+        elif missing or limitations:
+            status = "limited"
+        else:
+            status = "sufficient"
+        report = EvidenceReport(
+            status=status,
+            satisfied=list(dict.fromkeys(satisfied)),
+            missing=list(dict.fromkeys(missing)),
+            ignored=list(dict.fromkeys(ignored)),
+            limitations=list(dict.fromkeys(limitations)),
+            next_tools=plan,
+            assessed_round=round_number,
+        )
         return {
             "tool_plan": plan,
-            "evidence_sufficient": sufficient,
+            "evidence_sufficient": status != "need_more",
+            "evidence_report": report.model_dump(mode="json"),
             "trace": [
                 *state.get("trace", []),
                 self._trace(
                     "assess_evidence",
-                    sufficient=sufficient,
-                    reason=reason,
+                    sufficient=status in {"sufficient", "limited"},
+                    status=status,
+                    missing=report.missing,
+                    limitations=report.limitations,
                     next_tools=[item["name"] for item in plan],
                     round=round_number,
                 ),
@@ -546,7 +945,7 @@ class HealthDeskRuntime:
         return "reason" if state.get("evidence_sufficient", True) else "continue"
 
     @staticmethod
-    def _history_summary(history: dict[str, Any]) -> str:
+    def _history_summary(history: dict[str, Any], hours: float = 1.0) -> str:
         labels = {
             "heart_rate_bpm": ("心率", "BPM"),
             "rmssd_ms": ("RMSSD", "ms"),
@@ -556,6 +955,7 @@ class HealthDeskRuntime:
             "screen_distance_cm": ("屏幕距离", "cm"),
         }
         parts: list[str] = []
+        period = "最近 1 小时" if abs(hours - 1.0) < 0.01 else f"最近 {hours:g} 小时"
         for metric, points in history.items():
             if not isinstance(points, list) or not points:
                 continue
@@ -571,7 +971,7 @@ class HealthDeskRuntime:
             else:
                 direction = f"较最早记录{'上升' if delta > 0 else '下降'} {abs(delta):.1f}"
             parts.append(
-                f"最近 1 小时{label}共 {len(values)} 个有效点，"
+                f"{period}{label}共 {len(values)} 个有效点，"
                 f"范围 {min(values):.1f}～{max(values):.1f} {unit}，"
                 f"最新 {newest:.1f} {unit}，{direction}"
             )
@@ -580,10 +980,16 @@ class HealthDeskRuntime:
     def _budget_knowledge(
         self,
         knowledge: dict[str, Any] | None,
+        token_limit: int | None = None,
     ) -> tuple[dict[str, Any] | None, int]:
         if not knowledge:
             return knowledge, 0
-        remaining = self.memory.budget.rag_visual_evidence
+        maximum = (
+            self.memory.budget.rag_visual_evidence
+            if token_limit is None
+            else max(0, int(token_limit))
+        )
+        remaining = maximum
         hits: list[dict[str, Any]] = []
         for raw in list(knowledge.get("hits") or [])[:5]:
             if remaining <= 0:
@@ -600,51 +1006,278 @@ class HealthDeskRuntime:
             remaining -= cost
         result = dict(knowledge)
         result["hits"] = hits
-        return result, self.memory.budget.rag_visual_evidence - remaining
+        return result, maximum - remaining
+
+    def _budget_visual(
+        self,
+        visual: dict[str, Any] | None,
+        token_limit: int,
+    ) -> tuple[dict[str, Any] | None, int]:
+        if not visual or token_limit <= 0:
+            return visual, 0
+        remaining = token_limit
+        hits: list[dict[str, Any]] = []
+        for raw in list(visual.get("hits") or [])[:5]:
+            hit = dict(raw)
+            for key in ("visual_description", "ocr_text", "caption"):
+                if remaining <= 0:
+                    break
+                value = str(hit.get(key) or "")
+                cost = estimate_tokens(value)
+                if cost > remaining:
+                    approximate_chars = max(
+                        40,
+                        int(len(value) * remaining / max(1, cost)),
+                    )
+                    value = value[:approximate_chars].rstrip() + "…"
+                    cost = estimate_tokens(value)
+                hit[key] = value
+                remaining = max(0, remaining - cost)
+            hits.append(hit)
+            if remaining <= 0:
+                break
+        result = dict(visual)
+        result["hits"] = hits
+        return result, token_limit - remaining
 
     def _reason_node(self, state: AgentGraphState) -> AgentGraphState:
-        analysis = dict(state["observations"]["analyze_current_health"])
+        intent = IntentBundle.model_validate(
+            state.get("intent_bundle") or parse_intent(state["task"])
+        )
+        intents = set(intent.intents)
+        if {"reminder_policy_read", "reminder_policy_write"} & intents:
+            tool_name = (
+                "set_reminder_policy"
+                if "reminder_policy_write" in intents
+                else "get_reminder_policy"
+            )
+            policy = dict(state.get("observations", {}).get(tool_name) or {})
+            failed = bool(policy.get("error") or not policy)
+            if failed:
+                summary = "提醒策略暂时没有更新成功。"
+                recommendations = ["请稍后重试，或在桌宠设置中手动修改活动提醒。"]
+                message = "提醒设置暂时没改好，请稍后再试。"
+            else:
+                enabled = bool(policy.get("enabled", True))
+                interval = int(policy.get("interval_minutes", 45))
+                muted = bool(policy.get("mute_proactive", False))
+                if enabled:
+                    summary = f"工作状态下的定时活动提醒已设置为每 {interval} 分钟一次。"
+                else:
+                    summary = "工作状态下的定时活动提醒已关闭。"
+                if muted:
+                    summary = summary.rstrip("。") + "；传感器主动健康提醒当前已静音。"
+                recommendations = []
+                message = "提醒设置已经生效啦。"
+            analysis = {
+                "task_type": "reminder_policy",
+                "risk_tags": [] if not failed else ["reminder_policy_update_failed"],
+                "summary": summary,
+                "recommendations": recommendations,
+                "confidence": 0.0 if failed else 1.0,
+                "sources": [] if failed else ["settings:reminder_policy"],
+                "pet_action": {
+                    "emotion": "concerned" if failed else "happy",
+                    "animation": "wave",
+                    "message": message,
+                    "priority": 2 if failed else 1,
+                    "interruptible": True,
+                    "reason": "reminder_policy_failed" if failed else "reminder_policy_updated",
+                },
+            }
+            return {
+                "analysis": analysis,
+                "runtime_name": "local_deterministic",
+                "trace": [
+                    *state.get("trace", []),
+                    self._trace("reason", runtime="local_deterministic", intent="reminder_policy"),
+                ],
+            }
+
+        raw_analysis = state.get("observations", {}).get("analyze_current_health")
+        pure_knowledge = intents <= {"knowledge_qa", "explanation", "visual_qa"}
+        analysis = (
+            dict(raw_analysis)
+            if isinstance(raw_analysis, dict) and not raw_analysis.get("error")
+            else {
+                "task_type": "knowledge_qa" if pure_knowledge else "health_snapshot",
+                "risk_tags": [],
+                "summary": "当前没有足够的结构化事实可供分析。",
+                "recommendations": [],
+                "confidence": 0.0,
+                "sources": [],
+                "pet_action": {
+                    "emotion": "concerned",
+                    "animation": "wave",
+                    "message": "这次证据还不够，我先不猜。",
+                    "priority": 1,
+                    "interruptible": True,
+                    "reason": "evidence_unavailable",
+                },
+            }
+        )
         history_summary = self._history_summary(
-            dict(state["observations"].get("query_metric_history") or {})
+            dict(state["observations"].get("query_metric_history") or {}),
+            history_hours(intent),
         )
         if history_summary:
             analysis["summary"] = history_summary + "。"
             analysis["sources"] = list(
                 dict.fromkeys([*analysis.get("sources", []), "local_metric_history:1h"])
             )
+        forecast = state["observations"].get("get_wellness_forecast")
+        if forecast:
+            analysis = self._apply_wellness_forecast(analysis, forecast)
         knowledge, rag_tokens = self._budget_knowledge(
             state["observations"].get("search_health_knowledge")
         )
+        visual, visual_tokens = self._budget_visual(
+            state["observations"].get("search_visual_knowledge"),
+            self.memory.budget.rag_visual_evidence - rag_tokens,
+        )
+        rag_tokens += visual_tokens
         hits = list((knowledge or {}).get("hits") or [])
+        visual_hits = list((visual or {}).get("hits") or [])
         if hits:
             analysis["sources"] = list(
                 dict.fromkeys([*analysis.get("sources", []), *(hit["citation"] for hit in hits)])
             )
-        if hits and self._is_knowledge_question(state["task"]):
+        if "visual_qa" in intents and visual_hits:
+            exact_values = intent.requires_chart_calibration
+            visual_analysis = (
+                state["observations"].get("calibrate_chart_coordinates")
+                if exact_values
+                else state["observations"].get("answer_chart_question")
+                or state["observations"].get("describe_document_image")
+                or {}
+            )
+            cached_visual = bool(
+                not exact_values
+                and
+                visual_hits[0].get("processing_status") == "completed"
+                and visual_hits[0].get("visual_description")
+            )
+            completed = (
+                (
+                    visual_analysis.get("status") == "completed"
+                    and (
+                        not exact_values
+                        or bool(visual_analysis.get("numeric_values_available"))
+                    )
+                )
+                or cached_visual
+            )
+            limitations = list(visual_analysis.get("limitations") or [])
+            if exact_values:
+                summary = (
+                    self._chart_calibration_summary(visual_analysis)
+                    if completed
+                    else "已找到相关图表，但本地 OCR/坐标标定没有通过质量门控，因此没有返回或猜测精确曲线数值。"
+                )
+                recommendations = (
+                    []
+                    if completed
+                    else ["请使用坐标刻度清晰、线性坐标轴且曲线颜色可区分的原图。"]
+                )
+            else:
+                summary = str(
+                    visual_analysis.get("answer")
+                    or visual_analysis.get("visual_description")
+                    or visual_hits[0].get("visual_description")
+                    or visual_hits[0].get("caption")
+                    or "已检索到相关文档图片，但当前只有页码和相邻文本证据。"
+                )
+                if not completed:
+                    summary = (
+                        summary.rstrip("。")
+                        + "；远程视觉精读未启用或不可用，因此没有补猜图片细节。"
+                    )
+                recommendations = (
+                    ["可调用本地坐标标定工具读取线性彩色曲线的数值。"]
+                    if any("coordinate_calibration" in str(value) for value in limitations)
+                    else []
+                )
             analysis.update(
                 {
-                    "task_type": "knowledge_qa",
+                    "task_type": "visual_qa",
                     "risk_tags": [],
-                    "summary": "已从本地知识库检索到相关资料。",
+                    "summary": summary,
+                    "recommendations": recommendations,
+                    "confidence": float(
+                        visual_analysis.get("confidence")
+                        or visual_hits[0].get("confidence")
+                        or min(0.7, float(visual_hits[0].get("score") or 0.0))
+                    ),
+                    "sources": list(
+                        dict.fromkeys(
+                            hit.get("citation")
+                            for hit in visual_hits
+                            if hit.get("citation")
+                        )
+                    ),
+                    "pet_action": {
+                        "emotion": "happy" if completed else "concerned",
+                        "animation": "wave",
+                        "message": "我找到了对应图表和出处。"
+                        if completed
+                        else (
+                            "我找到了图表，但坐标标定质量不够。"
+                            if exact_values
+                            else "我找到了图表，但没有启用远程精读。"
+                        ),
+                        "priority": 1,
+                        "interruptible": True,
+                        "reason": (
+                            "chart_coordinate_calibration"
+                            if exact_values and completed
+                            else "visual_qa"
+                        )
+                        if completed
+                        else (
+                            "chart_calibration_quality_gate"
+                            if exact_values
+                            else "visual_metadata_only"
+                        ),
+                    },
+                }
+            )
+        elif hits and pure_knowledge:
+            analysis.update(
+                {
+                    "task_type": "visual_qa" if "visual_qa" in intents else "knowledge_qa",
+                    "risk_tags": [],
+                    "summary": (
+                        "没有召回足够相关的图片资产，但找到了相邻文本资料。"
+                        if "visual_qa" in intents
+                        else "已从本地知识库检索到相关资料。"
+                    ),
                     "recommendations": [],
                     "confidence": min(0.9, 0.55 + float(hits[0].get("score", 0.0)) / 4),
                     "sources": list(dict.fromkeys(hit["citation"] for hit in hits)),
                     "pet_action": {
                         "emotion": "happy",
                         "animation": "wave",
-                        "message": "我查到有出处的资料啦。",
+                        "message": (
+                            "图片证据不足，我先给你相邻文字出处。"
+                            if "visual_qa" in intents
+                            else "我查到有出处的资料啦。"
+                        ),
                         "priority": 1,
                         "interruptible": True,
                         "reason": "knowledge_qa",
                     },
                 }
             )
-        elif self._is_knowledge_question(state["task"]):
+        elif pure_knowledge:
             analysis.update(
                 {
-                    "task_type": "knowledge_qa",
+                    "task_type": "visual_qa" if "visual_qa" in intents else "knowledge_qa",
                     "risk_tags": [],
-                    "summary": "本地知识库暂未检索到足够相关的资料，我先不凭空回答。",
+                    "summary": (
+                        "本地知识库暂未检索到足够相关的图片或相邻文本，我先不凭空解释图表。"
+                        if "visual_qa" in intents
+                        else "本地知识库暂未检索到足够相关的资料，我先不凭空回答。"
+                    ),
                     "recommendations": [],
                     "confidence": 0.0,
                     "sources": [],
@@ -658,6 +1291,12 @@ class HealthDeskRuntime:
                     },
                 }
             )
+        if "metric_relationship" in intents:
+            relationship_notice = (
+                "目前只能结合分时读数和健康知识描述可能关联，"
+                "不能据此判断两个指标在你个人身上的因果关系。"
+            )
+            analysis["summary"] = str(analysis.get("summary") or "").rstrip("。") + "；" + relationship_notice
         tool_tokens = estimate_tokens(
             json.dumps(
                 {
@@ -717,6 +1356,80 @@ class HealthDeskRuntime:
                 ),
             ],
         }
+
+    @staticmethod
+    def _apply_wellness_forecast(
+        analysis: dict[str, Any],
+        forecast: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Expose the deterministic forecast to the Agent without inventing probability."""
+
+        result = dict(analysis)
+        priority = dict(forecast.get("break_priority") or {})
+        status = str(priority.get("status") or "unknown")
+        label = {
+            "unknown": "未知",
+            "low": "低",
+            "medium": "中",
+            "high": "高",
+        }.get(status, "未知")
+        summary = str(result.get("summary") or "").rstrip("。")
+        explanation = str(priority.get("explanation") or "")
+        result["summary"] = (
+            f"{summary}；未来 {forecast.get('horizon_minutes', 30)} 分钟的"
+            f"综合休息优先级为{label}：{explanation}。"
+        ).lstrip("；")
+
+        risk_tags = list(result.get("risk_tags") or [])
+        for name in ("musculoskeletal", "visual", "thermal", "physiological"):
+            head_status = str((forecast.get(name) or {}).get("status") or "unknown")
+            if head_status in {"medium", "high"}:
+                risk_tags.append(f"wellness_{name}_{head_status}")
+        if status == "unknown":
+            risk_tags.append("wellness_forecast_unknown")
+        result["risk_tags"] = list(dict.fromkeys(risk_tags))
+
+        recommendation = str(forecast.get("recommendation") or "").strip()
+        recommendations = list(result.get("recommendations") or [])
+        if recommendation:
+            recommendations.insert(0, recommendation)
+        result["recommendations"] = list(dict.fromkeys(recommendations))
+
+        sources = list(result.get("sources") or [])
+        window_end = str(forecast.get("window_end") or "")
+        for sensor_kind, sensor_ids in (forecast.get("source_sensor_ids") or {}).items():
+            for sensor_id in sensor_ids:
+                sources.append(f"fusion:{sensor_kind}:{sensor_id}@{window_end}")
+        result["sources"] = list(dict.fromkeys(sources))
+        result["confidence"] = float(priority.get("confidence") or 0.0)
+
+        pet = dict(result.get("pet_action") or {})
+        if status == "high":
+            pet.update(
+                emotion="encouraging",
+                animation="stretch",
+                message="综合状态提示休息优先级较高，五分钟内活动一下吧。",
+                priority=max(3, int(pet.get("priority") or 1)),
+                reason="wellness_break_priority_high",
+            )
+        elif status == "medium":
+            pet.update(
+                emotion="encouraging",
+                animation="stretch",
+                message="可以在十五分钟内安排一次短休息哦。",
+                priority=max(2, int(pet.get("priority") or 1)),
+                reason="wellness_break_priority_medium",
+            )
+        elif status == "unknown":
+            pet.update(
+                emotion="concerned",
+                animation="wave",
+                message="融合数据还不够，我先不猜休息风险。",
+                priority=max(1, int(pet.get("priority") or 1)),
+                reason="wellness_forecast_unknown",
+            )
+        result["pet_action"] = pet
+        return result
 
     def _guardrail(self, value: dict[str, Any], task: str = "") -> dict[str, Any]:
         result = dict(value)
@@ -817,6 +1530,7 @@ class HealthDeskRuntime:
             summarizer=self.reasoner.compress_history if self.reasoner.available else None,
         )
         compressed = bool(summary) and int(summary.get("version", 0)) > int((before or {}).get("version", 0))
+        compaction = dict((summary or {}).get("_compaction") or {})
         stats = dict(state.get("context_stats", {}))
         stats["compressed"] = compressed
         return {
@@ -829,6 +1543,10 @@ class HealthDeskRuntime:
                     compressed=compressed,
                     summary_version=(summary or {}).get("version"),
                     through_row_id=(summary or {}).get("through_row_id"),
+                    compacted_messages=compaction.get("messages", 0),
+                    compacted_tokens=compaction.get("tokens", 0),
+                    compaction_pages_loaded=compaction.get("pages_loaded", 0),
+                    compaction_backlog=compaction.get("remaining_backlog", False),
                 ),
             ],
         }
@@ -876,6 +1594,9 @@ class HealthDeskRuntime:
             "user_message_id": user_message["message_id"],
             "knowledge_response_mode": knowledge_response_mode,
             "trace_id": trace_id,
+            "intent_bundle": {},
+            "evidence_requirements": [],
+            "evidence_report": {},
             "selected_tools": [],
             "tool_plan": [],
             "called_tool_specs": [],
@@ -910,16 +1631,22 @@ class HealthDeskRuntime:
             trace=state["trace"],
             thread_id=thread_id,
             context=context,
+            intent=IntentBundle.model_validate(state.get("intent_bundle") or parse_intent(task)),
+            requirements=[
+                EvidenceRequirement.model_validate(item)
+                for item in state.get("evidence_requirements", [])
+            ],
+            evidence=EvidenceReport.model_validate(state.get("evidence_report") or {}),
         )
 
     def graph_mermaid(self) -> str:
         """Return a lightweight diagram even when LangGraph is not installed."""
         if StateGraph is None:
             return (
-                "graph LR; A[load_context]-->B[recall_memory]-->C[budget_context]"
-                "-->D[execute_tools]-->E{assess_evidence}; E--补充证据-->D;"
-                "E--充分或到达上限-->F[reason]-->G[guardrail]-->H[write_memory]"
-                "-->I[compact_context]-->J[persist_trace]"
+                "graph LR; A[load_context]-->B[parse_intent]-->C[recall_memory]"
+                "-->D[budget_context]-->E[execute_tools]-->F{assess_evidence}; F--补充证据-->E;"
+                "F--充分或到达上限-->G[reason]-->H[guardrail]-->I[write_memory]"
+                "-->J[compact_context]-->K[persist_trace]"
             )
         return self.graph.get_graph().draw_mermaid()
 

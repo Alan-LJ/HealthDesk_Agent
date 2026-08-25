@@ -9,6 +9,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from .intent import parse_intent
 from .user_profile import load_active_profile
 
 
@@ -45,16 +46,8 @@ class OpenAICompatibleReasoner:
 
     @staticmethod
     def _is_knowledge_question(task: str) -> bool:
-        lowered = task.lower()
-        if any(token in lowered for token in ("当前", "我的", "传感器状态", "检测状态", "立即分析")):
-            return False
-        return any(
-            token in lowered
-            for token in (
-                "什么", "为什么", "如何", "多少", "标准", "指南", "依据", "解释",
-                "what", "why", "how", "guideline", "recommend", "?", "？",
-            )
-        )
+        intents = set(parse_intent(task).intents)
+        return bool("knowledge_qa" in intents and intents <= {"knowledge_qa", "explanation"})
 
     @staticmethod
     def _raw_knowledge_answer(

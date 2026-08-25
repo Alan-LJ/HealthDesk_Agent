@@ -20,6 +20,7 @@ def main() -> None:
     parser.add_argument("--db", default="data/rag/healthdesk_knowledge.db")
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--domain", action="append", default=[])
+    parser.add_argument("--source-id", action="append", default=[])
     parser.add_argument("--audience", choices=("health", "developer", "all"), default="health")
     parser.add_argument("--lexical-only", action="store_true")
     parser.add_argument(
@@ -67,6 +68,7 @@ def main() -> None:
                 args.query,
                 top_k=args.top_k,
                 domains=args.domain,
+                source_ids=args.source_id,
                 audience=args.audience,
                 use_dense=not args.lexical_only,
                 lexical_mode=args.lexical_mode,

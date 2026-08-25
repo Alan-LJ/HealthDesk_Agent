@@ -50,10 +50,12 @@ BeautifulSoup 选择 `main/article` 主体，移除脚本、样式、导航、�
 
 - 表格是原子语义单元，优先整体成块；超过最大长度时按行组切分，并重复表头。
 - 会影响产品阈值解释的关键数字表额外生成审校事实卡，仍引用原始来源和页码；`review_status` 明示当前审核程度，正式上线前需由人复核。GB/T 18883 表1的温湿度行已按可视页面交叉检查并写入 `reviewed_facts.json`。
-- PDF 表格所在区域另存 JPEG，并在 `assets` 表记录来源、页码、类型、caption 和 bbox。回答仍以可检索文本为主，图像用于人工核验。
+- PDF 表格所在区域另存 JPEG，并在 `assets` 表记录来源、页码、类型、caption 和 bbox；`asset_analysis` 保存相邻文本、视觉描述、OCR、图表结构、模型版本、处理状态和置信度。
 - 含大量矢量图元或嵌入图像、同时又有有效文字的信息图页保存整页快照；封面和装饰图不做向量索引。
-- 图中关键文字若 PDF 文本层不可用，则由 OCR 进入对应页文本。当前 MVP 不使用通用图像 embedding，避免装饰图片干扰健康语义召回。
-- 未来确有纯图流程图时，可增加“图像说明生成 → 人工审核 → 说明文本入库”，而不是直接让 VLM 结论成为高等级证据。
+- 图中关键文字若 PDF 文本层不可用，则由 OCR 进入对应页文本。`asset_fts` 对 caption、相邻文本、OCR 和视觉描述建立独立词法索引；`asset_embeddings` 区分 `description` 与 `image` 两类向量。
+- 图生文文本向量默认复用本地 FastEmbed。独立图片向量只在 `HDA_VISUAL_EMBEDDING_REMOTE_ENABLED=1` 时通过所配置的多模态 Embedding API 构建；该开关与 VLM 精读开关相互独立。
+- VLM 生成的描述不会自动提升来源证据等级；它仍绑定原始机构、文档和页码。精确曲线数值不采用 VLM 猜测，而由本地 `calibrate_chart_coordinates` 执行带框 OCR、刻度配对、轴线/颜色曲线提取与线性像素坐标映射。
+- 精确值硬门槛为每轴至少 3 个可靠数值刻度、拟合 `R² >= 0.96`、曲线覆盖率和综合置信度达标；否则只返回刻度/限制项，`numeric_values_available=false`。结果独立写入 `chart_calibrations`，不会覆盖语义图表缓存。
 
 ## 5. 父子切块
 
@@ -82,6 +84,8 @@ BeautifulSoup 选择 `main/article` 主体，移除脚本、样式、导航、�
 3. RRF：词法权重 1.0、向量权重 1.15，避免直接比较不同分值体系；
 4. 本地重排：查询覆盖率、标题/标题路径命中、领域意图和证据等级加权；
 5. 来源多样性：最终上下文每个来源最多两块，减少同一长文档霸榜。
+
+视觉查询另行融合 `asset_fts`、图生文文本向量和可选图片向量。纯文本问题不会调用 VLM；视觉意图命中高相关资产后，受控 Agent 才在第二轮选择最多 3 张图片调用 `describe_document_image` 或 `answer_chart_question`。若 `IntentBundle.requires_chart_calibration=true`，第二轮改为只对最高相关的一张资产执行本地 `calibrate_chart_coordinates`，不触发 VLM。
 
 MVP 不默认安装 1 GB 级多语 CrossEncoder。语料扩展到数万块或离线评测显示 Top-5 精度不足时，再把多语 reranker 加在 Top-24 候选之后；不要对全库逐块重排。
 
@@ -131,11 +135,33 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install_rag.ps1
 .\.venv\Scripts\python.exe .\scripts\query_knowledge_base.py --evaluate
 ```
 
+视觉检索 gold set 使用 JSON/JSONL，每条包含 `query` 和 `relevant_asset_ids`。评测不会调用 VLM，也不会上传图片：
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\evaluate_visual_rag.py .\path\to\visual_cases.json --lexical-only
+```
+
+仓库内置 22 条真实文档视觉检索 gold set：
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\evaluate_visual_rag.py .\knowledge_base_sources\visual_evaluation_cases.json --lexical-only
+```
+
+曲线数值 gold set 每条使用 `asset_id`、`target_x_values` 和人工审校的 `expected_points`，通过同一脚本执行本地误差评测：
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\evaluate_visual_rag.py .\path\to\curve_cases.json --mode calibration --y-tolerance 1.0
+```
+
 API：
 
 - `GET /api/v1/knowledge/status`
 - `POST /api/v1/knowledge/search`
-- Agent Tool：`search_health_knowledge`
+- `POST /api/v1/knowledge/visual/search`
+- `POST /api/v1/knowledge/visual/describe`
+- `POST /api/v1/knowledge/visual/chart`
+- `POST /api/v1/knowledge/visual/calibrate`
+- Agent Tool：`search_health_knowledge`、`search_visual_knowledge`、`describe_document_image`、`answer_chart_question`、`calibrate_chart_coordinates`
 
 设置 `HDA_RAG_DB` 可切换数据库路径。聊天窗口提供两种可持久化模式：
 
@@ -152,3 +178,5 @@ API：
 - 新文档先做哈希、版本、权利和适用人群审核，再进入生产索引；
 - 将“运动目标心率”“静息心率”“设备协议字段”设置为不同意图，禁止跨场景套用；
 - LLM 输出不得把相关性写成因果性，也不得根据消费级传感器作医疗诊断。
+- 视觉检索使用 `evaluate_visual_retrieval` 记录 Recall@K、Hit Rate、MRR 和延迟；`score_chart_contract` 只评估标题、类型、坐标轴单位、系列和趋势字段；通过质量门控的精确值另由 `score_curve_calibration` / `evaluate_curve_calibration` 记录绝对误差和容差命中率。
+- VLM Trace 必须记录远程授权、处理状态和模型；API 返回 latency、token usage 与可选成本估算。隐私回归必须验证 `data/rag/assets` 外路径和摄像头帧无法进入视觉调用。

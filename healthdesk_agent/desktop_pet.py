@@ -312,6 +312,27 @@ class LocalAgentClient:
         with urllib.request.urlopen(request, timeout=8) as response:
             return json.loads(response.read().decode("utf-8"))
 
+    def get_reminder_policy(self) -> dict[str, Any]:
+        request = urllib.request.Request(
+            f"{self.base_url}/api/v1/config/reminder-policy",
+            headers={"Accept": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    def put_reminder_policy(self, values: dict[str, Any]) -> dict[str, Any]:
+        request = urllib.request.Request(
+            f"{self.base_url}/api/v1/config/reminder-policy",
+            data=json.dumps(values, ensure_ascii=False).encode("utf-8"),
+            method="PUT",
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "Accept": "application/json",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=8) as response:
+            return json.loads(response.read().decode("utf-8"))
+
     def push_feature(self, feature: dict[str, Any]) -> dict[str, Any]:
         request = urllib.request.Request(
             f"{self.base_url}/api/v1/ingestion/features",
@@ -410,6 +431,7 @@ class HealthDeskPet(CompanionPetBase):
             return
         self._runtime_services_started = True
         self._start_agent_listener()
+        self._sync_reminder_policy()
         self.on_activity_context_updated()
         self.root.after(100, self._poll_agent_events)
         self.root.after(
@@ -551,6 +573,63 @@ class HealthDeskPet(CompanionPetBase):
         self.agent_stop_event = threading.Event()
         self._start_agent_listener()
 
+    def _apply_reminder_policy_response(
+        self,
+        value: Any,
+        error: Exception | None,
+    ) -> None:
+        if error is not None or not isinstance(value, dict):
+            return
+        updated = dict(self.config)
+        updated["reminder_enabled"] = bool(value.get("enabled", True))
+        updated["reminder_interval_minutes"] = max(
+            1, int(value.get("interval_minutes", 45))
+        )
+        updated["reminder_grace_seconds"] = max(
+            1, int(value.get("grace_seconds", 60))
+        )
+        updated["mute_proactive"] = bool(value.get("mute_proactive", False))
+        save_config(updated)
+        self.config = updated
+        self.agent_muted = updated["mute_proactive"]
+        if hasattr(self, "agent_muted_var"):
+            self.agent_muted_var.set(self.agent_muted)
+        self._schedule_next_reminder()
+
+    def _sync_reminder_policy(self) -> None:
+        def work() -> None:
+            try:
+                policy = self.agent_client.get_reminder_policy()
+                if policy.get("source") == "default":
+                    policy.update(
+                        {
+                            "enabled": bool(self.config.get("reminder_enabled", True)),
+                            "interval_minutes": max(
+                                1, int(self.config.get("reminder_interval_minutes", 45))
+                            ),
+                            "grace_seconds": max(
+                                1, int(self.config.get("reminder_grace_seconds", 60))
+                            ),
+                            "mute_proactive": bool(
+                                self.config.get("mute_proactive", False)
+                            ),
+                        }
+                    )
+                    policy = self.agent_client.put_reminder_policy(policy)
+                self.agent_ui_callbacks.put(
+                    (self._apply_reminder_policy_response, policy, None)
+                )
+            except Exception as exc:
+                self.agent_ui_callbacks.put(
+                    (self._apply_reminder_policy_response, None, exc)
+                )
+
+        threading.Thread(
+            target=work,
+            name="reminder-policy-sync",
+            daemon=True,
+        ).start()
+
     def _toggle_agent_mute(self) -> None:
         self.agent_muted = bool(self.agent_muted_var.get())
         self.config["mute_proactive"] = self.agent_muted
@@ -565,6 +644,10 @@ class HealthDeskPet(CompanionPetBase):
     def _receive_agent_event(self, event_type: str, data: dict[str, Any]) -> None:
         if event_type == "pet_action" and not self.agent_muted:
             self.agent_actions.put((PetAction.from_dict(data), False))
+        elif event_type == "reminder_policy":
+            self.agent_ui_callbacks.put(
+                (self._apply_reminder_policy_response, data, None)
+            )
 
     def _request_healthdesk(
         self,
@@ -1561,28 +1644,38 @@ class HealthDeskPet(CompanionPetBase):
         add_entry(base_tab, 1, "活动提醒间隔（分钟）", "reminder_interval_minutes", 45)
         add_entry(base_tab, 2, "提醒确认宽限（秒）", "reminder_grace_seconds", 60)
         add_entry(base_tab, 3, "桌宠自动隐身延迟（秒）", "auto_hide_delay_seconds", 5)
+        reminder_enabled_var = tk.BooleanVar(
+            value=bool(self.config.get("reminder_enabled", True))
+        )
         mute_var = tk.BooleanVar(value=bool(self.config.get("mute_proactive", False)))
         reduced_var = tk.BooleanVar(value=bool(self.config.get("reduced_motion", False)))
         auto_hide_var = tk.BooleanVar(value=bool(self.config.get("auto_hide_enabled", True)))
-        ttk.Checkbutton(base_tab, text="静音主动健康提醒", variable=mute_var).grid(
+        ttk.Checkbutton(
+            base_tab,
+            text="启用工作状态定时活动提醒",
+            variable=reminder_enabled_var,
+        ).grid(
             row=4, column=0, columnspan=2, sticky="w", pady=(14, 5)
         )
-        ttk.Checkbutton(base_tab, text="减少桌宠动画", variable=reduced_var).grid(
+        ttk.Checkbutton(base_tab, text="静音主动健康提醒", variable=mute_var).grid(
             row=5, column=0, columnspan=2, sticky="w", pady=5
+        )
+        ttk.Checkbutton(base_tab, text="减少桌宠动画", variable=reduced_var).grid(
+            row=6, column=0, columnspan=2, sticky="w", pady=5
         )
         ttk.Checkbutton(
             base_tab,
             text="闲置后贴边隐身，鼠标移入唤醒",
             variable=auto_hide_var,
         ).grid(
-            row=6, column=0, columnspan=2, sticky="w", pady=5
+            row=7, column=0, columnspan=2, sticky="w", pady=5
         )
         ttk.Label(
             base_tab,
             text=f"隐身后仅保留屏幕边缘的细条热区；提醒出现时会自动唤醒{self.pet_name}。",
             foreground="#475569",
             wraplength=500,
-        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        ).grid(row=8, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         environment_defaults = {
             "environment_temperature_low_c": 22.0,
@@ -1752,6 +1845,7 @@ class HealthDeskPet(CompanionPetBase):
                 )
                 return
             updated["chat_provider"] = provider_var.get()
+            updated["reminder_enabled"] = reminder_enabled_var.get()
             updated["mute_proactive"] = mute_var.get()
             updated["reduced_motion"] = reduced_var.get()
             updated["auto_hide_enabled"] = auto_hide_var.get()
@@ -1763,7 +1857,7 @@ class HealthDeskPet(CompanionPetBase):
             self.agent_muted = bool(mute_var.get())
             self.agent_muted_var.set(mute_var.get())
             self.apply_auto_hide_preferences()
-            if self.activity_mode == "work" and self.reminder_window is None:
+            if self.activity_mode == "work":
                 self._schedule_next_reminder()
 
             threshold_updates = {
@@ -1792,6 +1886,27 @@ class HealthDeskPet(CompanionPetBase):
                     self.agent_ui_callbacks.put((threshold_saved, None, exc))
 
             threading.Thread(target=push_thresholds, name="settings-threshold-save", daemon=True).start()
+
+            def push_reminder_policy() -> None:
+                try:
+                    values = self.agent_client.get_reminder_policy()
+                    values.update(
+                        {
+                            "enabled": updated["reminder_enabled"],
+                            "interval_minutes": updated["reminder_interval_minutes"],
+                            "grace_seconds": updated["reminder_grace_seconds"],
+                            "mute_proactive": updated["mute_proactive"],
+                        }
+                    )
+                    self.agent_client.put_reminder_policy(values)
+                except Exception:
+                    pass
+
+            threading.Thread(
+                target=push_reminder_policy,
+                name="settings-reminder-policy-save",
+                daemon=True,
+            ).start()
             window.destroy()
 
         footer = ttk.Frame(shell)

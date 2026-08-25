@@ -30,6 +30,20 @@
       "recommended_indexing": true,
       "evidence_tier": 1,
       "audience": "health"
+    },
+    "office_health/CDC_MMWR_Mammography_SDOH_2024.pdf": {
+      "id": "cdc_mmwr_mammography_sdoh_2024",
+      "title": "Vital Signs: Mammography Use and Association with Social Determinants of Health and Health-Related Social Needs Among Women - United States, 2022",
+      "authority": "U.S. Centers for Disease Control and Prevention",
+      "version": "MMWR 2024;73(15):351-357",
+      "language": "en",
+      "source_url": "https://www.cdc.gov/mmwr/volumes/73/wr/mm7315e1.htm",
+      "status": "official_cdc_stacks_page_extract_for_layout_evaluation",
+      "recommended_indexing": true,
+      "evidence_tier": 1,
+      "audience": "health",
+      "rights_note": "CDC public-domain publication; pages 351-357 extracted from official CDC Stacks issue cdc:154201.",
+      "notes": "Seven-page two-column layout evaluation source with text, three tables, a statistical figure, summary box, and references."
     }
   },
   "domain_defaults": {

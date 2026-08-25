@@ -1,0 +1,143 @@
+[
+  {
+    "case_id": "bluetooth-hrs-gatt-conformance-table",
+    "query": "Heart Rate Service Table 1.1 additional GATT sub-procedure requirements",
+    "audience": "developer",
+    "domains": ["device_protocols"],
+    "relevant_asset_ids": ["a8ce9210c2c51c1ff0e3"]
+  },
+  {
+    "case_id": "bluetooth-hrs-error-code-table",
+    "query": "Heart Rate Service Control Point Not Supported error code 0x80 table",
+    "audience": "developer",
+    "domains": ["device_protocols"],
+    "relevant_asset_ids": ["39cccf6d9ae453eaec33"]
+  },
+  {
+    "case_id": "bluetooth-hrs-acronyms-table",
+    "query": "Heart Rate Service acronyms BR EDR ECG GATT UUID table",
+    "audience": "developer",
+    "domains": ["device_protocols"],
+    "relevant_asset_ids": ["4eaec62223c2a71210a4"]
+  },
+  {
+    "case_id": "gbt-indoor-air-quality-table",
+    "query": "GB/T 18883-2022 室内空气质量指标及要求 表1 温度 相对湿度",
+    "domains": ["environment"],
+    "relevant_asset_ids": ["f2307b34909a3d55fef7", "56de386880059fd646c0"]
+  },
+  {
+    "case_id": "who-pregnancy-sedentary-recommendation",
+    "query": "孕妇和产后妇女应该限制久坐时间 建议概述",
+    "domains": ["office_health"],
+    "relevant_asset_ids": ["addca31f2a2ae6852fd4"]
+  },
+  {
+    "case_id": "who-disabled-youth-60-minutes",
+    "query": "残疾儿童和青少年每天至少60分钟中等到剧烈强度身体活动",
+    "domains": ["office_health"],
+    "relevant_asset_ids": ["790ae2bb8e192fe0929b"]
+  },
+  {
+    "case_id": "who-disabled-youth-screen-time",
+    "query": "残疾儿童和青少年限制久坐尤其屏幕娱乐时间",
+    "domains": ["office_health"],
+    "relevant_asset_ids": ["fc72c112d135c467868c"]
+  },
+  {
+    "case_id": "who-adult-sitting-cvd-risk",
+    "query": "成年人每天坐姿8小时以上 心血管疾病死亡率风险高32%",
+    "domains": ["office_health"],
+    "relevant_asset_ids": ["356e5dfa7c3dff8e4352"]
+  },
+  {
+    "case_id": "who-mental-health-recommendations",
+    "query": "WHO mental health at work recommendations certainty of evidence evidence-to-decision",
+    "domains": ["wellbeing"],
+    "relevant_asset_ids": ["dd329d038ec9d5535ae3"]
+  },
+  {
+    "case_id": "who-workplace-mental-health-grade",
+    "query": "世卫组织 职场精神卫生 指南 GRADE 证据系统审查 建议",
+    "domains": ["wellbeing"],
+    "relevant_asset_ids": ["78906831cbdc2158aa08"]
+  },
+  {
+    "case_id": "nhc-health-food-not-medicine",
+    "query": "保健食品不是药物不能替代药物治疗疾病 标志 注册备案",
+    "domains": ["office_health"],
+    "relevant_asset_ids": ["e42eb70c04a55bdcf465"]
+  },
+  {
+    "case_id": "bluetooth-errata-formatting-conventions",
+    "query": "Errata Correction 23224 formatting and color conventions Table 1.1",
+    "audience": "developer",
+    "domains": ["device_protocols"],
+    "relevant_asset_ids": ["d90f4fbb5be489d982ad"]
+  },
+  {
+    "case_id": "bluetooth-errata-basic-audio-profile",
+    "query": "Errata 23224 Basic Audio Profile impacted section 1.2 table",
+    "audience": "developer",
+    "domains": ["device_protocols"],
+    "relevant_asset_ids": ["8d28ac671065b4e4fbc8"]
+  },
+  {
+    "case_id": "bluetooth-errata-device-information-service",
+    "query": "Errata 23224 Device Information Service 1.1 impacted section table",
+    "audience": "developer",
+    "domains": ["device_protocols"],
+    "relevant_asset_ids": ["c21c20e008ca7dd21ca2"]
+  },
+  {
+    "case_id": "bluetooth-errata-hid-over-gatt",
+    "query": "Errata 23224 HID over GATT Profile impacted section",
+    "audience": "developer",
+    "domains": ["device_protocols"],
+    "relevant_asset_ids": ["cda4adf854dc9d2270fd"]
+  },
+  {
+    "case_id": "bluetooth-errata-media-control-service",
+    "query": "Errata 23224 Media Control Service 1.0 Section 1.1",
+    "audience": "developer",
+    "domains": ["device_protocols"],
+    "relevant_asset_ids": ["af2875f0f24feaae131a"]
+  },
+  {
+    "case_id": "bluetooth-errata-weight-scale-service",
+    "query": "Errata 23224 Weight Scale Service 1.0 conformance section",
+    "audience": "developer",
+    "domains": ["device_protocols"],
+    "relevant_asset_ids": ["8403853616c885f21e02"]
+  },
+  {
+    "case_id": "who-guideline-development-group-mirai",
+    "query": "WHO mental health at work Guideline Development Group Mirai Chatterjee affiliation",
+    "domains": ["wellbeing"],
+    "relevant_asset_ids": ["7513ba7d010fa46285cd"]
+  },
+  {
+    "case_id": "who-external-review-group-shuang-li",
+    "query": "WHO mental health at work External Review Group Shuang Li Western Pacific",
+    "domains": ["wellbeing"],
+    "relevant_asset_ids": ["03da23f3aa46273dd615"]
+  },
+  {
+    "case_id": "who-evidence-review-manager-training",
+    "query": "WHO mental health at work evidence review manager and worker training Taylor Braund",
+    "domains": ["wellbeing"],
+    "relevant_asset_ids": ["3a2fe2de4f0487b13a3f", "9aeffabb6187ee46f9c5", "5ebaaafe5cb3d2c495c6"]
+  },
+  {
+    "case_id": "who-implementation-review-team",
+    "query": "WHO mental health at work implementation review Rachel Lewis Alice Sinclair Jo Yarker",
+    "domains": ["wellbeing"],
+    "relevant_asset_ids": ["0f8892433104fee742f9", "092d5efd55b55f37d1ac"]
+  },
+  {
+    "case_id": "who-conflict-of-interest-table",
+    "query": "WHO mental health at work Capucine de Fouchier declaration of interest",
+    "domains": ["wellbeing"],
+    "relevant_asset_ids": ["4ebc02962bcefaf4d3a2"]
+  }
+]

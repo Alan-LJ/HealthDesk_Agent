@@ -1,0 +1,30 @@
+[
+  {
+    "case_id": "cdc-mmwr-visual-table1-rhode-island",
+    "query": "Table 1 jurisdiction Rhode Island 85.5 percent mammography age 50 to 74",
+    "audience": "health",
+    "domains": ["office_health"],
+    "relevant_asset_ids": ["8bc3b02409bc838feff1"]
+  },
+  {
+    "case_id": "cdc-mmwr-visual-table2-uninsured",
+    "query": "Table 2 no health insurance 32.7 and 37.4 mammography age groups",
+    "audience": "health",
+    "domains": ["office_health"],
+    "relevant_asset_ids": ["db37c379f1823c0e2d70"]
+  },
+  {
+    "case_id": "cdc-mmwr-visual-figure-sdoh-count",
+    "query": "Figure median prevalence by 0 1 2 and 3 to 11 adverse social determinants health-related social needs",
+    "audience": "health",
+    "domains": ["office_health"],
+    "relevant_asset_ids": ["125111c66cf951b4eddc"]
+  },
+  {
+    "case_id": "cdc-mmwr-visual-table3-cost-barrier",
+    "query": "Table 3 cost is barrier to health care access odds ratios 1.96 and 2.11",
+    "audience": "health",
+    "domains": ["office_health"],
+    "relevant_asset_ids": ["3d6bd9272720a55ecbf1"]
+  }
+]

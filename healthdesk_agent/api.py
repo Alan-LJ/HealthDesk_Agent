@@ -15,9 +15,18 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
 from .events import EventBroker
-from .fusion import FusionWindowService
+from .fusion import FusionWindowService, WellnessForecastService
 from .repository import AgentRepository
-from .rag.models import KnowledgeSearchRequest, KnowledgeSearchResponse
+from .rag.models import (
+    ChartCalibrationRequest,
+    ChartCalibrationResponse,
+    KnowledgeSearchRequest,
+    KnowledgeSearchResponse,
+    VisualAnalysisResponse,
+    VisualAssetRequest,
+    VisualSearchRequest,
+    VisualSearchResponse,
+)
 from .rag.service import HealthKnowledgeService
 from .reminders import PostureReminderMonitor, compact_posture_message
 from .runtime import HealthDeskRuntime
@@ -28,6 +37,8 @@ from .schemas import (
     FeatureEnvelope,
     FusionWindow,
     IngestionResponse,
+    ReminderPolicy,
+    RiskForecast,
     UserFeedback,
 )
 from .tools import HealthDeskTools
@@ -40,8 +51,13 @@ class HealthDeskService:
         self.knowledge = HealthKnowledgeService(
             os.getenv("HDA_RAG_DB", "data/rag/healthdesk_knowledge.db")
         )
-        self.tools = HealthDeskTools(self.repository, self.knowledge)
         self.fusion = FusionWindowService(self.repository)
+        self.forecast = WellnessForecastService(self.repository, fusion=self.fusion)
+        self.tools = HealthDeskTools(
+            self.repository,
+            self.knowledge,
+            wellness=self.forecast,
+        )
         self.runtime = HealthDeskRuntime(self.repository, self.tools)
         self.events = EventBroker()
         self.posture_reminders = PostureReminderMonitor()
@@ -93,6 +109,7 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
                 "local_posture_assessment",
                 "local_screen_distance",
                 "time_aligned_fusion_windows",
+                "explainable_wellness_forecast",
                 "declared_activity_context",
                 "langgraph_bounded_agent_loop",
                 "thread_scoped_checkpoints",
@@ -100,6 +117,7 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
                 "token_budget_context_compression",
                 "desktop_pet_sse",
                 "local_health_rag",
+                "privacy_gated_visual_rag",
             ],
         }
 
@@ -235,6 +253,22 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/v1/wellness/forecast/latest", response_model=RiskForecast)
+    async def latest_wellness_forecast(
+        minutes: int = Query(default=15, ge=1, le=120),
+    ) -> RiskForecast:
+        """Read the latest rule result without consuming reminder cooldown."""
+
+        return service.forecast.latest(minutes)
+
+    @app.post("/api/v1/wellness/forecast/alert", response_model=RiskForecast)
+    async def consume_wellness_alert(
+        minutes: int = Query(default=15, ge=1, le=120),
+    ) -> RiskForecast:
+        """Record an eligible high-priority reminder and start its cooldown."""
+
+        return service.forecast.latest(minutes, consume_alert=True)
+
     @app.post("/api/v1/feedback", status_code=201)
     async def save_feedback(feedback: UserFeedback) -> dict[str, Any]:
         if feedback.observed_at > datetime.now(timezone.utc) + timedelta(minutes=5):
@@ -288,12 +322,98 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
             request.query,
             top_k=request.top_k,
             domains=request.domains,
+            source_ids=request.source_ids,
             audience=request.audience,
             use_dense=request.use_dense,
             lexical_mode=request.lexical_mode,
             expand_synonyms=request.expand_synonyms,
         )
         return KnowledgeSearchResponse.model_validate(result)
+
+    @app.post(
+        "/api/v1/knowledge/visual/search",
+        response_model=VisualSearchResponse,
+    )
+    async def visual_knowledge_search(
+        request: VisualSearchRequest,
+    ) -> VisualSearchResponse:
+        if not service.knowledge.ready:
+            raise HTTPException(
+                status_code=503,
+                detail="Local knowledge database has not been built",
+            )
+        result = await asyncio.to_thread(
+            service.knowledge.search_visual,
+            request.query,
+            top_k=request.top_k,
+            domains=request.domains,
+            source_ids=request.source_ids,
+            audience=request.audience,
+            use_dense=request.use_dense,
+            minimum_score=request.minimum_score,
+        )
+        return VisualSearchResponse.model_validate(result)
+
+    @app.post(
+        "/api/v1/knowledge/visual/describe",
+        response_model=VisualAnalysisResponse,
+    )
+    async def describe_visual_asset(
+        request: VisualAssetRequest,
+    ) -> VisualAnalysisResponse:
+        if not service.knowledge.ready:
+            raise HTTPException(
+                status_code=503,
+                detail="Local knowledge database has not been built",
+            )
+        result = await asyncio.to_thread(
+            service.knowledge.describe_document_image,
+            request.asset_ids,
+            request.question,
+            request.allow_remote_processing,
+        )
+        return VisualAnalysisResponse.model_validate(result)
+
+    @app.post(
+        "/api/v1/knowledge/visual/chart",
+        response_model=VisualAnalysisResponse,
+    )
+    async def answer_visual_chart(
+        request: VisualAssetRequest,
+    ) -> VisualAnalysisResponse:
+        if not service.knowledge.ready:
+            raise HTTPException(
+                status_code=503,
+                detail="Local knowledge database has not been built",
+            )
+        result = await asyncio.to_thread(
+            service.knowledge.answer_chart_question,
+            request.asset_ids,
+            request.question,
+            request.allow_remote_processing,
+        )
+        return VisualAnalysisResponse.model_validate(result)
+
+    @app.post(
+        "/api/v1/knowledge/visual/calibrate",
+        response_model=ChartCalibrationResponse,
+    )
+    async def calibrate_visual_chart(
+        request: ChartCalibrationRequest,
+    ) -> ChartCalibrationResponse:
+        if not service.knowledge.ready:
+            raise HTTPException(
+                status_code=503,
+                detail="Local knowledge database has not been built",
+            )
+        result = await asyncio.to_thread(
+            service.knowledge.calibrate_chart_coordinates,
+            request.asset_id,
+            request.question,
+            request.target_x_values,
+            request.max_points,
+        )
+        return ChartCalibrationResponse.model_validate(result)
 
     @app.get("/api/v1/agent/graph")
     async def agent_graph() -> dict[str, str]:
@@ -314,6 +434,11 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
             request.thread_id,
         )
         service.events.publish("agent_result", response.output.model_dump(mode="json"))
+        if "set_reminder_policy" in response.output.tools_used:
+            service.events.publish(
+                "reminder_policy",
+                service.repository.get_reminder_policy().model_dump(mode="json"),
+            )
         service.events.publish("pet_action", response.output.pet_action.model_dump(mode="json"))
         return response
 
@@ -382,6 +507,19 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
         service.repository.set_thresholds(settings)
         service.events.publish("configuration", {"thresholds": settings.model_dump(mode="json")})
         return settings
+
+    @app.get("/api/v1/config/reminder-policy", response_model=ReminderPolicy)
+    async def get_reminder_policy() -> ReminderPolicy:
+        return service.repository.get_reminder_policy()
+
+    @app.put("/api/v1/config/reminder-policy", response_model=ReminderPolicy)
+    async def put_reminder_policy(policy: ReminderPolicy) -> ReminderPolicy:
+        updated = policy.model_copy(
+            update={"source": "api", "updated_at": datetime.now(timezone.utc)}
+        )
+        service.repository.set_reminder_policy(updated)
+        service.events.publish("reminder_policy", updated.model_dump(mode="json"))
+        return updated
 
     @app.get("/api/v1/events/stream")
     async def event_stream() -> StreamingResponse:

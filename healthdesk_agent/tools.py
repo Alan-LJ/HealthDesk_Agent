@@ -11,7 +11,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable
 
+from .fusion import WellnessForecastService
+from .intent import analysis_task_type, parse_intent
 from .repository import AgentRepository
+from .schemas import IntentBundle, ReminderPolicy
 
 if TYPE_CHECKING:
     from .rag.service import HealthKnowledgeService
@@ -71,11 +74,13 @@ class HealthDeskTools:
         repository: AgentRepository,
         knowledge: "HealthKnowledgeService | None" = None,
         registry: ToolRegistry | None = None,
+        wellness: WellnessForecastService | None = None,
         *,
         install_defaults: bool = True,
     ) -> None:
         self.repository = repository
         self.knowledge = knowledge
+        self.wellness = wellness or WellnessForecastService(repository)
         self.registry = registry or ToolRegistry()
         self._registration_disposers: list[Callable[[], None]] = []
         defaults = {
@@ -104,6 +109,21 @@ class HealthDeskTools:
                 "检查 Polar、温湿度和坐姿数据源的在线状态、新鲜度与质量。",
                 self.get_sensor_health,
             ),
+            "get_wellness_forecast": ToolDefinition(
+                "get_wellness_forecast",
+                "基于最近融合窗口返回肌肉骨骼、视觉、热舒适、生理负荷和综合休息优先级；数据不足时明确返回 unknown。",
+                self.get_wellness_forecast,
+            ),
+            "get_reminder_policy": ToolDefinition(
+                "get_reminder_policy",
+                "读取当前工作状态下的定时活动提醒间隔、启用状态和主动提醒静音状态。",
+                self.get_reminder_policy,
+            ),
+            "set_reminder_policy": ToolDefinition(
+                "set_reminder_policy",
+                "以结构化参数更新工作状态定时活动提醒；修改会持久化并同步到桌宠。",
+                self.set_reminder_policy,
+            ),
             "query_metric_history": ToolDefinition(
                 "query_metric_history",
                 "查询心率、RMSSD、温度、湿度、坐姿评分或离屏距离的短期结构化历史。",
@@ -118,6 +138,26 @@ class HealthDeskTools:
                 "search_health_knowledge",
                 "检索本地权威健康、环境、身体活动、心理健康和 Polar/BLE 协议资料，返回带页码的证据。",
                 self.search_health_knowledge,
+            ),
+            "search_visual_knowledge": ToolDefinition(
+                "search_visual_knowledge",
+                "独立检索知识库构建期提取的图片、表格和图表资产，返回页码、相邻文本和处理状态；不读取摄像头帧。",
+                self.search_visual_knowledge,
+            ),
+            "describe_document_image": ToolDefinition(
+                "describe_document_image",
+                "对已检索到的 1～3 张文档图片做隐私门控的视觉描述；仅在明确启用远程视觉处理时调用模型 API。",
+                self.describe_document_image,
+            ),
+            "answer_chart_question": ToolDefinition(
+                "answer_chart_question",
+                "对已检索到的图表识别标题、图例、坐标轴、单位、系列和趋势；精确曲线数值仍要求 OCR 与坐标标定。",
+                self.answer_chart_question,
+            ),
+            "calibrate_chart_coordinates": ToolDefinition(
+                "calibrate_chart_coordinates",
+                "对已检索到的单张文档折线图做本地带框 OCR、线性坐标轴标定和 OpenCV 曲线取点；质量门控不通过时不返回数值。",
+                self.calibrate_chart_coordinates,
             ),
         }
         if install_defaults:
@@ -203,6 +243,7 @@ class HealthDeskTools:
                 "posture_assessment": True,
                 "declared_activity_context": True,
                 "continuous_work_duration": True,
+                "explainable_wellness_forecast": True,
                 "presence": False,
                 "sitting_duration": False,
                 "hydration": False,
@@ -325,6 +366,43 @@ class HealthDeskTools:
             "all_fresh": all(item["connected"] for item in sensors),
         }
 
+    def get_wellness_forecast(
+        self,
+        minutes: int = 15,
+        consume_alert: bool = False,
+    ) -> dict[str, Any]:
+        """Return explainable rules only; no trained probability is claimed."""
+
+        return self.wellness.latest(
+            minutes,
+            consume_alert=consume_alert,
+        ).model_dump(mode="json")
+
+    def get_reminder_policy(self) -> dict[str, Any]:
+        return self.repository.get_reminder_policy().model_dump(mode="json")
+
+    def set_reminder_policy(
+        self,
+        interval_minutes: int | None = None,
+        enabled: bool | None = None,
+        grace_seconds: int | None = None,
+        mute_proactive: bool | None = None,
+    ) -> dict[str, Any]:
+        current = self.repository.get_reminder_policy()
+        values = current.model_dump()
+        updates = {
+            "interval_minutes": interval_minutes,
+            "enabled": enabled,
+            "grace_seconds": grace_seconds,
+            "mute_proactive": mute_proactive,
+        }
+        values.update({key: value for key, value in updates.items() if value is not None})
+        values["source"] = "agent"
+        values["updated_at"] = datetime.now(timezone.utc)
+        policy = ReminderPolicy.model_validate(values)
+        self.repository.set_reminder_policy(policy)
+        return policy.model_dump(mode="json")
+
     def query_metric_history(
         self, metric: str, hours: float = 1.0, limit: int = 300
     ) -> list[dict[str, Any]]:
@@ -335,6 +413,7 @@ class HealthDeskTools:
         query: str,
         top_k: int = 5,
         domains: list[str] | None = None,
+        source_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         if not self.knowledge or not self.knowledge.ready:
             return {
@@ -362,49 +441,104 @@ class HealthDeskTools:
             query,
             top_k=top_k,
             domains=domains,
+            source_ids=source_ids,
             audience="developer" if device_query else "health",
+        )
+
+    def search_visual_knowledge(
+        self,
+        query: str,
+        top_k: int = 5,
+        domains: list[str] | None = None,
+        source_ids: list[str] | None = None,
+        minimum_score: float = 0.2,
+    ) -> dict[str, Any]:
+        if not self.knowledge or not self.knowledge.ready:
+            return {
+                "query": query,
+                "retrieval_mode": "unavailable",
+                "hits": [],
+                "vlm_ready": False,
+                "remote_processing_enabled": False,
+                "privacy_notice": "本地知识库尚未构建。",
+            }
+        return self.knowledge.search_visual(
+            query,
+            top_k=top_k,
+            domains=domains,
+            source_ids=source_ids,
+            minimum_score=minimum_score,
+        )
+
+    def describe_document_image(
+        self,
+        asset_ids: list[str],
+        question: str = "",
+        allow_remote_processing: bool = False,
+    ) -> dict[str, Any]:
+        if not self.knowledge or not self.knowledge.ready:
+            return {
+                "status": "asset_unavailable",
+                "mode": "describe",
+                "asset_ids": asset_ids,
+                "limitations": ["knowledge_database_unavailable"],
+            }
+        return self.knowledge.describe_document_image(
+            asset_ids,
+            question,
+            allow_remote_processing,
+        )
+
+    def answer_chart_question(
+        self,
+        asset_ids: list[str],
+        question: str,
+        allow_remote_processing: bool = False,
+    ) -> dict[str, Any]:
+        if not self.knowledge or not self.knowledge.ready:
+            return {
+                "status": "asset_unavailable",
+                "mode": "chart",
+                "asset_ids": asset_ids,
+                "limitations": ["knowledge_database_unavailable"],
+            }
+        return self.knowledge.answer_chart_question(
+            asset_ids,
+            question,
+            allow_remote_processing,
+        )
+
+    def calibrate_chart_coordinates(
+        self,
+        asset_id: str,
+        question: str = "",
+        target_x_values: list[float] | None = None,
+        max_points: int = 80,
+    ) -> dict[str, Any]:
+        if not self.knowledge or not self.knowledge.ready:
+            return {
+                "status": "unavailable",
+                "mode": "coordinate_calibration",
+                "asset_id": asset_id,
+                "numeric_values_available": False,
+                "limitations": ["knowledge_database_unavailable"],
+            }
+        return self.knowledge.calibrate_chart_coordinates(
+            asset_id,
+            question,
+            target_x_values,
+            max_points,
         )
 
     @staticmethod
     def _task_type(task: str) -> str:
-        lowered = task.lower()
-        if any(
-            word in lowered
-            for word in ("传感器状态", "设备状态", "连接状态", "离线", "sensor status")
-        ):
-            return "sensor_status"
-        wants_ppg = any(
-            word in lowered for word in ("心率", "ppg", "hrv", "rmssd", "heart rate", "rr")
-        )
-        wants_environment = any(
-            word in lowered
-            for word in ("温度", "湿度", "环境", "temperature", "humidity", "environment")
-        )
-        wants_posture = any(
-            word in lowered
-            for word in (
-                "坐姿",
-                "体态",
-                "姿势",
-                "离屏",
-                "视距",
-                "屏幕距离",
-                "posture",
-                "slouch",
-                "screen distance",
-            )
-        )
-        count = sum((wants_ppg, wants_environment, wants_posture))
-        if count != 1:
-            return "health_snapshot"
-        if wants_ppg:
-            return "ppg_analysis"
-        if wants_environment:
-            return "environment_analysis"
-        return "posture_analysis"
+        return analysis_task_type(parse_intent(task))
 
-    def _analyze_sensor_status(self) -> dict[str, Any]:
-        status = self.get_sensor_health()
+    def _analyze_sensor_status(
+        self,
+        status: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        status = status or self.get_sensor_health()
         lines: list[str] = []
         recommendations: list[str] = []
         risk_tags: list[str] = []
@@ -438,17 +572,31 @@ class HealthDeskTools:
             "sources": ["sensor_health"],
         }
 
-    def analyze_current_health(self, task: str = "") -> dict[str, Any]:
-        task_type = self._task_type(task)
+    def analyze_current_health(
+        self,
+        task: str = "",
+        snapshot: dict[str, Any] | None = None,
+        sensor_health: dict[str, Any] | None = None,
+        intent_bundle: dict[str, Any] | IntentBundle | None = None,
+    ) -> dict[str, Any]:
+        intent = (
+            intent_bundle
+            if isinstance(intent_bundle, IntentBundle)
+            else IntentBundle.model_validate(intent_bundle)
+            if intent_bundle is not None
+            else parse_intent(task)
+        )
+        task_type = analysis_task_type(intent)
         if task_type == "sensor_status":
-            return self._analyze_sensor_status()
+            return self._analyze_sensor_status(sensor_health)
 
-        snapshot = self.get_health_snapshot()
+        snapshot = snapshot or self.get_health_snapshot()
         thresholds = self.repository.get_thresholds()
         selected = {
             "ppg_analysis": ("ppg_vital",),
             "environment_analysis": ("environment",),
             "posture_analysis": ("posture",),
+            "wellness_forecast": ("ppg_vital", "environment", "posture"),
             "health_snapshot": ("ppg_vital", "environment", "posture"),
         }[task_type]
         risk_tags: list[str] = []

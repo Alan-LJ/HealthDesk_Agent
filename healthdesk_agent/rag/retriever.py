@@ -9,6 +9,7 @@ import sqlite3
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -16,7 +17,8 @@ import numpy as np
 
 from .chunking import lexicalize
 from .embeddings import FastEmbedder
-from .models import SearchHit
+from .models import SearchHit, VisualSearchHit
+from .visual_embeddings import OpenAICompatibleMultimodalEmbedder
 
 
 QUERY_DOMAIN_HINTS = {
@@ -74,7 +76,21 @@ EXACT_NUMBER_UNIT_RE = re.compile(
     r"(?<![\w.])\d+(?:\.\d+)?\s*(?:%|°\s*C|℃|bpm|ms|hz|cm|mmhg)(?!\w)",
     re.I,
 )
+EXACT_BARE_NUMBER_RE = re.compile(
+    r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?(?![A-Za-z0-9.])"
+)
 QUOTED_PHRASE_RE = re.compile(r"[\"“](.+?)[\"”]")
+LEXICAL_GUARD_RE = re.compile(
+    r"\d|[\"“”]|标准|阈值|范围|多少|原则|标识|标志|包括|分别|"
+    r"requirement|threshold|range|how many|principle|symbol",
+    re.I,
+)
+CONTENT_REQUEST_PATTERNS = (
+    ("table", re.compile(r"\btable\s*(\d+)?\b", re.I)),
+    ("figure", re.compile(r"\b(?:figure|fig\.)\s*(\d+)?\b", re.I)),
+    ("table", re.compile(r"表\s*(\d+)?")),
+    ("figure", re.compile(r"图\s*(\d+)?")),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +102,39 @@ class LexicalQueryPlan:
     exact_phrases: tuple[str, ...]
     semantic_terms: tuple[str, ...]
     expanded_synonyms: tuple[str, ...]
+
+
+def _requested_content(query: str) -> tuple[str, str]:
+    """Return an explicit table/figure request and its optional number."""
+
+    normalized = unicodedata.normalize("NFKC", query)
+    for kind, pattern in CONTENT_REQUEST_PATTERNS:
+        match = pattern.search(normalized)
+        if match:
+            return kind, str(match.group(1) or "")
+    return "", ""
+
+
+def _content_request_matches(
+    requested_kind: str,
+    requested_number: str,
+    *,
+    content_type: str,
+    label: str,
+) -> tuple[bool, bool]:
+    """Match structured query intent without treating any bare digit as a label."""
+
+    if not requested_kind:
+        return False, False
+    actual_kind = "figure" if content_type in {"figure", "figure-page"} else content_type
+    kind_matches = actual_kind == requested_kind
+    if not kind_matches or not requested_number:
+        return kind_matches, False
+    if requested_kind == "table":
+        pattern = rf"(?:\btable|表)\s*{re.escape(requested_number)}(?:\D|$)"
+    else:
+        pattern = rf"(?:\b(?:figure|fig\.)|图)\s*{re.escape(requested_number)}(?:\D|$)"
+    return True, bool(re.search(pattern, label, re.I))
 
 
 def _unique(values: list[str]) -> list[str]:
@@ -157,6 +206,7 @@ def build_lexical_query_plan(
         [
             *EXACT_ABBREVIATION_RE.findall(query),
             *EXACT_NUMBER_UNIT_RE.findall(query),
+            *EXACT_BARE_NUMBER_RE.findall(query),
             *QUOTED_PHRASE_RE.findall(query),
         ]
     )
@@ -220,15 +270,36 @@ class HybridRetriever:
             for row in self.connection.execute("SELECT key, value FROM build_metadata")
         }
         self._embedder: FastEmbedder | None = None
+        self._visual_embedder: OpenAICompatibleMultimodalEmbedder | None = None
+        self._visual_embedder_attempted = False
 
     def close(self) -> None:
         self.connection.close()
+
+    def _table_exists(self, name: str) -> bool:
+        row = self.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name=? LIMIT 1", (name,)
+        ).fetchone()
+        return row is not None
+
+    def _count(self, table: str, *, where: str = "") -> int:
+        if not self._table_exists(table):
+            return 0
+        clause = f" WHERE {where}" if where else ""
+        return int(self.connection.execute(f"SELECT count(*) FROM {table}{clause}").fetchone()[0])
 
     def status(self) -> dict[str, Any]:
         source_count = self.connection.execute("SELECT count(*) FROM sources WHERE indexed=1").fetchone()[0]
         chunk_count = self.connection.execute("SELECT count(*) FROM chunks").fetchone()[0]
         vector_count = self.connection.execute("SELECT count(*) FROM embeddings").fetchone()[0]
-        asset_count = self.connection.execute("SELECT count(*) FROM assets").fetchone()[0]
+        asset_count = self._count("assets")
+        asset_vector_count = self._count("asset_embeddings")
+        analyzed_asset_count = self._count(
+            "asset_analysis", where="processing_status='completed'"
+        )
+        calibrated_asset_count = self._count(
+            "chart_calibrations", where="status='completed'"
+        )
         return {
             "ready": chunk_count > 0,
             "database": str(self.db_path),
@@ -236,6 +307,16 @@ class HybridRetriever:
             "chunks": chunk_count,
             "vectors": vector_count,
             "assets": asset_count,
+            "asset_vectors": asset_vector_count,
+            "visual_embedding_model": self.metadata.get("visual_embedding_model")
+            or None,
+            "visual_image_vectors": self.metadata.get("visual_image_vector_count")
+            or 0,
+            "analyzed_assets": analyzed_asset_count,
+            "calibrated_charts": calibrated_asset_count,
+            "visual_index_ready": bool(
+                asset_count and self._table_exists("asset_fts")
+            ),
             "schema_version": self.metadata.get("schema_version") or "1.0",
             "embedding_model": self.metadata.get("embedding_model") or None,
             "lexical_backend": self.metadata.get("lexical_backend")
@@ -248,7 +329,13 @@ class HybridRetriever:
         }
 
     @staticmethod
-    def _filter_sql(domains: list[str], audience: str, alias: str = "s") -> tuple[str, list[Any]]:
+    def _filter_sql(
+        domains: list[str],
+        audience: str,
+        *,
+        source_ids: list[str] | None = None,
+        alias: str = "s",
+    ) -> tuple[str, list[Any]]:
         clauses = [f"{alias}.indexed=1"]
         parameters: list[Any] = []
         if domains:
@@ -258,6 +345,10 @@ class HybridRetriever:
         if audience != "all":
             clauses.append(f"{alias}.audience=?")
             parameters.append(audience)
+        if source_ids:
+            placeholders = ",".join("?" for _ in source_ids)
+            clauses.append(f"{alias}.source_id IN ({placeholders})")
+            parameters.extend(source_ids)
         return " AND ".join(clauses), parameters
 
     def _execute_fts(
@@ -266,10 +357,15 @@ class HybridRetriever:
         limit: int,
         domains: list[str],
         audience: str,
+        source_ids: list[str] | None = None,
     ) -> list[str]:
         if not match:
             return []
-        filters, parameters = self._filter_sql(domains, audience)
+        filters, parameters = self._filter_sql(
+            domains,
+            audience,
+            source_ids=source_ids,
+        )
         sql = f"""
             SELECT c.chunk_id,
                    bm25(chunk_fts, {FTS_FIELD_WEIGHTS[0]}, {FTS_FIELD_WEIGHTS[1]},
@@ -294,6 +390,7 @@ class HybridRetriever:
         domains: list[str],
         audience: str,
         *,
+        source_ids: list[str] | None = None,
         lexical_mode: str = DEFAULT_LEXICAL_QUERY_MODE,
         expand_synonyms: bool = True,
     ) -> list[str]:
@@ -307,6 +404,7 @@ class HybridRetriever:
             limit,
             domains,
             audience,
+            source_ids,
         )
         if plan.mode in {"all_or", "core_required"} or len(strict) >= limit:
             return strict
@@ -318,6 +416,7 @@ class HybridRetriever:
             limit,
             domains,
             audience,
+            source_ids,
         )
         return _unique([*strict, *broad])[:limit]
 
@@ -335,11 +434,16 @@ class HybridRetriever:
         limit: int,
         domains: list[str],
         audience: str,
+        source_ids: list[str] | None = None,
     ) -> list[str]:
         embedder = self._get_embedder()
         if embedder is None:
             return []
-        filters, parameters = self._filter_sql(domains, audience)
+        filters, parameters = self._filter_sql(
+            domains,
+            audience,
+            source_ids=source_ids,
+        )
         rows = self.connection.execute(
             f"""
             SELECT e.chunk_id, e.vector, e.dimensions
@@ -361,6 +465,484 @@ class HybridRetriever:
             scored.append((float(np.dot(query_vector, vector) / denominator), str(row["chunk_id"])))
         scored.sort(reverse=True)
         return [chunk_id for _score, chunk_id in scored[:limit]]
+
+    def _visual_lexical(
+        self,
+        query: str,
+        limit: int,
+        domains: list[str],
+        audience: str,
+        source_ids: list[str] | None = None,
+    ) -> list[str]:
+        if not self._table_exists("asset_fts"):
+            return []
+        plan = build_lexical_query_plan(query, mode="balanced", expand_synonyms=True)
+        filters, parameters = self._filter_sql(
+            domains,
+            audience,
+            source_ids=source_ids,
+        )
+
+        def execute(match: str) -> list[str]:
+            if not match:
+                return []
+            try:
+                rows = self.connection.execute(
+                    f"""SELECT af.asset_id,
+                               bm25(asset_fts, 0.0, 2.0, 1.5, 1.3, 1.0) AS rank_score
+                        FROM asset_fts af
+                        JOIN assets a ON a.asset_id=af.asset_id
+                        JOIN sources s ON s.source_id=a.source_id
+                        WHERE asset_fts MATCH ? AND {filters}
+                        ORDER BY rank_score LIMIT ?""",
+                    [match, *parameters, limit],
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return []
+            return [str(row["asset_id"]) for row in rows]
+
+        strict = execute(plan.strict_match)
+        if len(strict) >= limit:
+            return strict
+        return _unique([*strict, *execute(plan.broad_match)])[:limit]
+
+    def _get_visual_embedder(self) -> OpenAICompatibleMultimodalEmbedder | None:
+        model = str(self.metadata.get("visual_embedding_model") or "")
+        if not model:
+            return None
+        if not self._visual_embedder_attempted:
+            self._visual_embedder_attempted = True
+            candidate = OpenAICompatibleMultimodalEmbedder()
+            if candidate.available and candidate.model_name == model:
+                self._visual_embedder = candidate
+        return self._visual_embedder
+
+    def _visual_dense(
+        self,
+        query: str,
+        limit: int,
+        domains: list[str],
+        audience: str,
+        source_ids: list[str] | None = None,
+    ) -> list[str]:
+        if not self._table_exists("asset_embeddings"):
+            return []
+        filters, parameters = self._filter_sql(
+            domains,
+            audience,
+            source_ids=source_ids,
+        )
+        scored: dict[str, float] = {}
+
+        description_model = str(
+            self.metadata.get("visual_description_embedding_model")
+            or self.metadata.get("embedding_model")
+            or ""
+        )
+        text_embedder = self._get_embedder() if description_model else None
+        if text_embedder is not None:
+            rows = self.connection.execute(
+                f"""SELECT ae.asset_id, ae.vector, ae.dimensions
+                    FROM asset_embeddings ae
+                    JOIN assets a ON a.asset_id=ae.asset_id
+                    JOIN sources s ON s.source_id=a.source_id
+                    WHERE ae.embedding_type='description' AND ae.model=? AND {filters}""",
+                [description_model, *parameters],
+            ).fetchall()
+            if rows:
+                query_vector = text_embedder.query(query)
+                query_norm = float(np.linalg.norm(query_vector)) or 1.0
+                for row in rows:
+                    vector = np.frombuffer(
+                        row["vector"],
+                        dtype=np.float32,
+                        count=int(row["dimensions"]),
+                    )
+                    denominator = query_norm * (float(np.linalg.norm(vector)) or 1.0)
+                    asset_id = str(row["asset_id"])
+                    scored[asset_id] = max(
+                        scored.get(asset_id, -1.0),
+                        float(np.dot(query_vector, vector) / denominator),
+                    )
+
+        visual_embedder = self._get_visual_embedder()
+        visual_model = str(self.metadata.get("visual_embedding_model") or "")
+        if visual_embedder is not None and visual_model:
+            rows = self.connection.execute(
+                f"""SELECT ae.asset_id, ae.vector, ae.dimensions
+                    FROM asset_embeddings ae
+                    JOIN assets a ON a.asset_id=ae.asset_id
+                    JOIN sources s ON s.source_id=a.source_id
+                    WHERE ae.embedding_type='image' AND ae.model=? AND {filters}""",
+                [visual_model, *parameters],
+            ).fetchall()
+            if rows:
+                try:
+                    query_vector = visual_embedder.query(query)
+                    query_norm = float(np.linalg.norm(query_vector)) or 1.0
+                    for row in rows:
+                        vector = np.frombuffer(
+                            row["vector"],
+                            dtype=np.float32,
+                            count=int(row["dimensions"]),
+                        )
+                        denominator = query_norm * (
+                            float(np.linalg.norm(vector)) or 1.0
+                        )
+                        asset_id = str(row["asset_id"])
+                        scored[asset_id] = max(
+                            scored.get(asset_id, -1.0),
+                            float(np.dot(query_vector, vector) / denominator),
+                        )
+                except Exception:
+                    pass
+
+        ranked = sorted(
+            ((score, asset_id) for asset_id, score in scored.items()), reverse=True
+        )
+        return [asset_id for _score, asset_id in ranked[:limit]]
+
+    def _load_visual_rows(self, asset_ids: list[str]) -> dict[str, sqlite3.Row]:
+        if not asset_ids or not self._table_exists("asset_analysis"):
+            return {}
+        placeholders = ",".join("?" for _ in asset_ids)
+        rows = self.connection.execute(
+            f"""SELECT a.*, aa.visual_description, aa.ocr_text, aa.chart_json,
+                       aa.adjacent_text, aa.processing_status, aa.analysis_model,
+                       aa.confidence, s.title, s.authority, s.domain, s.language,
+                       s.source_url, s.relative_path AS source_relative_path,
+                       s.evidence_tier, s.audience
+                FROM assets a
+                JOIN asset_analysis aa ON aa.asset_id=a.asset_id
+                JOIN sources s ON s.source_id=a.source_id
+                WHERE a.asset_id IN ({placeholders})""",
+            asset_ids,
+        ).fetchall()
+        return {str(row["asset_id"]): row for row in rows}
+
+    def _adjacent_chunk_ids(self, source_id: str, page_number: int | None) -> list[str]:
+        if page_number is None:
+            return []
+        rows = self.connection.execute(
+            """SELECT chunk_id FROM chunks
+               WHERE source_id=? AND page_start<=? AND page_end>=?
+               ORDER BY ordinal LIMIT 4""",
+            (source_id, page_number, page_number),
+        ).fetchall()
+        return [str(row["chunk_id"]) for row in rows]
+
+    @staticmethod
+    def _visual_citation(row: sqlite3.Row) -> str:
+        location = f"p.{row['page_number']}" if row["page_number"] is not None else "全文"
+        return f"{row['authority']}，《{row['title']}》，{location}，{row['kind']}"
+
+    def search_visual(
+        self,
+        query: str,
+        *,
+        top_k: int = 5,
+        domains: list[str] | None = None,
+        source_ids: list[str] | None = None,
+        audience: str = "health",
+        use_dense: bool = True,
+        minimum_score: float = 0.2,
+    ) -> tuple[list[VisualSearchHit], str]:
+        domains = domains or []
+        recall_limit = max(24, top_k * 8)
+        lexical = self._visual_lexical(
+            query,
+            recall_limit,
+            domains,
+            audience,
+            source_ids,
+        )
+        dense = (
+            self._visual_dense(
+                query,
+                recall_limit,
+                domains,
+                audience,
+                source_ids,
+            )
+            if use_dense
+            else []
+        )
+        lexical_ranks = {asset_id: rank for rank, asset_id in enumerate(lexical, 1)}
+        dense_ranks = {asset_id: rank for rank, asset_id in enumerate(dense, 1)}
+        fused: defaultdict[str, float] = defaultdict(float)
+        for asset_id, rank in lexical_ranks.items():
+            fused[asset_id] += 1.0 / (60 + rank)
+        for asset_id, rank in dense_ranks.items():
+            fused[asset_id] += 1.15 / (60 + rank)
+        if not fused:
+            return [], "none"
+        rows = self._load_visual_rows(list(fused))
+        query_terms = self._query_terms(query)
+        requested_kind, requested_number = _requested_content(query)
+        ranked: list[tuple[float, str]] = []
+        for asset_id, rrf in fused.items():
+            row = rows.get(asset_id)
+            if row is None:
+                continue
+            haystack = " ".join(
+                str(row[key] or "")
+                for key in (
+                    "caption",
+                    "visual_description",
+                    "ocr_text",
+                    "adjacent_text",
+                    "title",
+                )
+            ).lower()
+            coverage = sum(term in haystack for term in query_terms) / max(
+                1, len(query_terms)
+            )
+            caption_bonus = 0.08 if any(
+                term in str(row["caption"] or "").lower() for term in query_terms
+            ) else 0.0
+            kind_matches, number_matches = _content_request_matches(
+                requested_kind,
+                requested_number,
+                content_type=str(row["kind"] or ""),
+                label=str(row["caption"] or ""),
+            )
+            intent_bonus = 0.0
+            if requested_kind:
+                intent_bonus += 0.16 if kind_matches else -0.10
+            if requested_number and kind_matches:
+                intent_bonus += 0.24 if number_matches else -0.12
+            tier_bonus = max(0.0, (4 - int(row["evidence_tier"])) * 0.02)
+            # This is an RRF/rerank score, not a probability.  Do not clamp it:
+            # clamping creates artificial ties and can erase an exact "Table 3"
+            # identifier advantage over a generic table candidate.
+            score = (
+                rrf * 20
+                + coverage * 0.25
+                + caption_bonus
+                + intent_bonus
+                + tier_bonus
+            )
+            if score >= max(0.0, min(float(minimum_score), 1.0)):
+                ranked.append((score, asset_id))
+        ranked.sort(reverse=True)
+
+        hits: list[VisualSearchHit] = []
+        per_source: defaultdict[str, int] = defaultdict(int)
+        for score, asset_id in ranked:
+            row = rows[asset_id]
+            source_id = str(row["source_id"])
+            if per_source[source_id] >= 2:
+                continue
+            per_source[source_id] += 1
+            hits.append(
+                VisualSearchHit(
+                    asset_id=asset_id,
+                    source_id=source_id,
+                    title=str(row["title"]),
+                    authority=str(row["authority"]),
+                    domain=str(row["domain"]),
+                    language=str(row["language"]),
+                    source_url=str(row["source_url"]),
+                    source_relative_path=str(row["source_relative_path"]),
+                    page_number=row["page_number"],
+                    kind=str(row["kind"]),
+                    asset_relative_path=str(row["relative_path"]),
+                    caption=str(row["caption"]),
+                    visual_description=str(row["visual_description"]),
+                    ocr_text=str(row["ocr_text"]),
+                    chart_json=str(row["chart_json"]),
+                    processing_status=str(row["processing_status"]),
+                    analysis_model=str(row["analysis_model"]),
+                    confidence=float(row["confidence"]),
+                    adjacent_chunk_ids=self._adjacent_chunk_ids(
+                        source_id, row["page_number"]
+                    ),
+                    score=score,
+                    lexical_rank=lexical_ranks.get(asset_id),
+                    dense_rank=dense_ranks.get(asset_id),
+                    citation=self._visual_citation(row),
+                )
+            )
+            if len(hits) >= top_k:
+                break
+        if len(hits) < top_k:
+            selected_ids = {hit.asset_id for hit in hits}
+            for score, asset_id in ranked:
+                if asset_id in selected_ids:
+                    continue
+                row = rows[asset_id]
+                source_id = str(row["source_id"])
+                hits.append(
+                    VisualSearchHit(
+                        asset_id=asset_id,
+                        source_id=source_id,
+                        title=str(row["title"]),
+                        authority=str(row["authority"]),
+                        domain=str(row["domain"]),
+                        language=str(row["language"]),
+                        source_url=str(row["source_url"]),
+                        source_relative_path=str(row["source_relative_path"]),
+                        page_number=row["page_number"],
+                        kind=str(row["kind"]),
+                        asset_relative_path=str(row["relative_path"]),
+                        caption=str(row["caption"]),
+                        visual_description=str(row["visual_description"]),
+                        ocr_text=str(row["ocr_text"]),
+                        chart_json=str(row["chart_json"]),
+                        processing_status=str(row["processing_status"]),
+                        analysis_model=str(row["analysis_model"]),
+                        confidence=float(row["confidence"]),
+                        adjacent_chunk_ids=self._adjacent_chunk_ids(
+                            source_id, row["page_number"]
+                        ),
+                        score=score,
+                        lexical_rank=lexical_ranks.get(asset_id),
+                        dense_rank=dense_ranks.get(asset_id),
+                        citation=self._visual_citation(row),
+                    )
+                )
+                selected_ids.add(asset_id)
+                if len(hits) >= top_k:
+                    break
+        mode = "visual_hybrid_rrf" if lexical and dense else "visual_dense" if dense else "visual_fts5"
+        return hits, mode
+
+    def visual_asset(self, asset_id: str) -> dict[str, Any] | None:
+        rows = self._load_visual_rows([asset_id])
+        row = rows.get(asset_id)
+        return dict(row) if row is not None else None
+
+    def update_visual_analysis(
+        self,
+        asset_id: str,
+        *,
+        visual_description: str,
+        ocr_text: str,
+        chart_json: str,
+        processing_status: str,
+        analysis_model: str,
+        confidence: float,
+    ) -> None:
+        row = self.visual_asset(asset_id)
+        if row is None:
+            raise KeyError(asset_id)
+        now = datetime.now(timezone.utc).isoformat()
+        self.connection.execute(
+            """UPDATE asset_analysis SET visual_description=?, ocr_text=?, chart_json=?,
+                      processing_status=?, analysis_model=?, confidence=?, updated_at=?
+               WHERE asset_id=?""",
+            (
+                visual_description,
+                ocr_text,
+                chart_json,
+                processing_status,
+                analysis_model,
+                max(0.0, min(float(confidence), 1.0)),
+                now,
+                asset_id,
+            ),
+        )
+        self.connection.execute("DELETE FROM asset_fts WHERE asset_id=?", (asset_id,))
+        self.connection.execute(
+            """INSERT INTO asset_fts(asset_id, caption, description, ocr, adjacent_text)
+               VALUES (?, ?, ?, ?, ?)""",
+            (
+                asset_id,
+                lexicalize(str(row.get("caption") or "")),
+                lexicalize(visual_description),
+                lexicalize(ocr_text),
+                lexicalize(str(row.get("adjacent_text") or "")),
+            ),
+        )
+        embedder = self._get_embedder()
+        model = str(self.metadata.get("embedding_model") or "")
+        if embedder is not None and model:
+            passage = "\n".join(
+                value
+                for value in (
+                    str(row.get("title") or ""),
+                    str(row.get("caption") or ""),
+                    visual_description,
+                    ocr_text,
+                    str(row.get("adjacent_text") or ""),
+                )
+                if value
+            )
+            try:
+                vector = embedder.passages([passage])[0]
+                self.connection.execute(
+                    """INSERT OR REPLACE INTO asset_embeddings(
+                           asset_id, embedding_type, model, dimensions, vector
+                       ) VALUES (?, 'description', ?, ?, ?)""",
+                    (
+                        asset_id,
+                        model,
+                        int(vector.size),
+                        np.asarray(vector, dtype=np.float32).tobytes(),
+                    ),
+                )
+            except Exception:
+                pass
+        self.connection.commit()
+
+    def _ensure_chart_calibration_table(self) -> None:
+        """Allow calibration caching against knowledge DBs built before schema 3.1."""
+
+        self.connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS chart_calibrations (
+                asset_id TEXT NOT NULL REFERENCES assets(asset_id) ON DELETE CASCADE,
+                request_hash TEXT NOT NULL,
+                method TEXT NOT NULL,
+                status TEXT NOT NULL,
+                confidence REAL NOT NULL DEFAULT 0.0,
+                result_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(asset_id, request_hash)
+            );
+            CREATE INDEX IF NOT EXISTS idx_chart_calibrations_status
+                ON chart_calibrations(status);
+            """
+        )
+
+    def chart_calibration(self, asset_id: str, request_hash: str) -> dict[str, Any] | None:
+        self._ensure_chart_calibration_table()
+        row = self.connection.execute(
+            """SELECT result_json FROM chart_calibrations
+               WHERE asset_id=? AND request_hash=?""",
+            (asset_id, request_hash),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            value = json.loads(str(row["result_json"]))
+        except (TypeError, ValueError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    def update_chart_calibration(
+        self,
+        asset_id: str,
+        request_hash: str,
+        result: dict[str, Any],
+    ) -> None:
+        self._ensure_chart_calibration_table()
+        self.connection.execute(
+            """INSERT OR REPLACE INTO chart_calibrations(
+                   asset_id, request_hash, method, status, confidence,
+                   result_json, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                asset_id,
+                request_hash,
+                str(result.get("method") or ""),
+                str(result.get("status") or "unavailable"),
+                max(0.0, min(float(result.get("confidence") or 0.0), 1.0)),
+                json.dumps(result, ensure_ascii=False, separators=(",", ":")),
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+        self.connection.commit()
 
     def _load_hits(self, chunk_ids: list[str]) -> dict[str, sqlite3.Row]:
         if not chunk_ids:
@@ -411,22 +993,29 @@ class HybridRetriever:
         *,
         top_k: int = 5,
         domains: list[str] | None = None,
+        source_ids: list[str] | None = None,
         audience: str = "health",
         use_dense: bool = True,
         lexical_mode: str = DEFAULT_LEXICAL_QUERY_MODE,
         expand_synonyms: bool = True,
     ) -> tuple[list[SearchHit], str]:
         domains = domains or []
+        source_ids = _unique(source_ids or [])[:20]
         recall_limit = max(24, top_k * 8)
         lexical = self._lexical(
             query,
             recall_limit,
             domains,
             audience,
+            source_ids=source_ids,
             lexical_mode=lexical_mode,
             expand_synonyms=expand_synonyms,
         )
-        dense = self._dense(query, recall_limit, domains, audience) if use_dense else []
+        dense = (
+            self._dense(query, recall_limit, domains, audience, source_ids)
+            if use_dense
+            else []
+        )
         fused: defaultdict[str, float] = defaultdict(float)
         lexical_ranks = {chunk_id: rank for rank, chunk_id in enumerate(lexical, start=1)}
         dense_ranks = {chunk_id: rank for rank, chunk_id in enumerate(dense, start=1)}
@@ -440,6 +1029,7 @@ class HybridRetriever:
         rows = self._load_hits(list(fused))
         query_terms = self._query_terms(query)
         hinted_domains = self._hinted_domains(query)
+        requested_kind, requested_number = _requested_content(query)
         asks_for_requirement = any(
             token in query.lower()
             for token in ("要求", "标准", "阈值", "范围", "多少", "requirement", "range", "limit")
@@ -456,6 +1046,17 @@ class HybridRetriever:
             domain_bonus = 0.06 if row["domain"] in hinted_domains else 0.0
             heading_bonus = 0.03 if any(term in str(row["heading_path"]).lower() for term in query_terms) else 0.0
             table_bonus = 0.1 if asks_for_requirement and row["content_type"] == "table" else 0.0
+            kind_matches, number_matches = _content_request_matches(
+                requested_kind,
+                requested_number,
+                content_type=str(row["content_type"] or ""),
+                label=f"{row['heading_path']}\n{str(row['text'])[:500]}",
+            )
+            intent_bonus = 0.0
+            if requested_kind:
+                intent_bonus += 0.16 if kind_matches else -0.06
+            if requested_number and kind_matches:
+                intent_bonus += 0.20 if number_matches else -0.10
             reviewed_bonus = 0.18 if row["content_type"] == "reviewed_fact" else 0.0
             final_score = (
                 rrf * 20
@@ -464,6 +1065,7 @@ class HybridRetriever:
                 + domain_bonus
                 + heading_bonus
                 + table_bonus
+                + intent_bonus
                 + reviewed_bonus
             )
             ranked.append((final_score, chunk_id))
@@ -472,7 +1074,46 @@ class HybridRetriever:
         selected: list[tuple[float, str]] = []
         selected_ids: set[str] = set()
         per_source: defaultdict[str, int] = defaultdict(int)
+        # Precision-sensitive queries keep deterministic lexical anchors.
+        # One exact table/figure identity is sufficient.  Other numeric or
+        # quoted queries retain the first two lexical candidates so semantic
+        # broadening cannot erase a strong runner-up before the local reranker.
+        ranked_scores = {chunk_id: score for score, chunk_id in ranked}
+        if top_k > 0 and lexical and (requested_kind or LEXICAL_GUARD_RE.search(query)):
+            protected_ids = lexical[: min(2, top_k)]
+            if requested_kind:
+                protected_ids = [
+                    next(
+                        (
+                            chunk_id
+                            for chunk_id in lexical
+                            if chunk_id in rows
+                            and _content_request_matches(
+                                requested_kind,
+                                requested_number,
+                                content_type=str(rows[chunk_id]["content_type"] or ""),
+                                label=(
+                                    f"{rows[chunk_id]['heading_path']}\n"
+                                    f"{str(rows[chunk_id]['text'])[:500]}"
+                                ),
+                            )
+                            == (True, bool(requested_number))
+                        ),
+                        lexical[0],
+                    )
+                ]
+            for protected_id in protected_ids:
+                protected_row = rows.get(protected_id)
+                if protected_row is None or protected_id not in ranked_scores:
+                    continue
+                selected.append((ranked_scores[protected_id], protected_id))
+                selected_ids.add(protected_id)
+                per_source[str(protected_row["source_id"])] += 1
         for score, chunk_id in ranked:
+            if len(selected) >= top_k:
+                break
+            if chunk_id in selected_ids:
+                continue
             row = rows[chunk_id]
             source_id = str(row["source_id"])
             if per_source[source_id] >= 2:

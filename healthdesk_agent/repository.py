@@ -13,7 +13,14 @@ from uuid import uuid4
 
 import numpy as np
 
-from .schemas import AgentFinalOutput, AgentThresholds, FeatureEnvelope, UserFeedback
+from .schemas import (
+    AgentFinalOutput,
+    AgentThresholds,
+    FeatureEnvelope,
+    ReminderPolicy,
+    RiskForecast,
+    UserFeedback,
+)
 
 
 SCHEMA = """
@@ -125,6 +132,13 @@ CREATE INDEX IF NOT EXISTS idx_messages_thread_time ON conversation_messages(thr
 CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_trace_role
     ON conversation_messages(trace_id, role) WHERE trace_id <> '';
 CREATE INDEX IF NOT EXISTS idx_memories_user_time ON memory_items(user_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS wellness_alerts (
+    forecast_id TEXT PRIMARY KEY,
+    emitted_at TEXT NOT NULL,
+    break_priority TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wellness_alert_time ON wellness_alerts(emitted_at);
 """
 
 
@@ -272,6 +286,42 @@ class AgentRepository:
                        WHERE thread_key=? ORDER BY row_id DESC LIMIT ?
                    ) ORDER BY row_id ASC""",
                 (thread_key, safe_limit),
+            ).fetchall()
+        return [self._conversation_row(row) for row in rows]
+
+    def conversation_message_page(
+        self,
+        user_id: str,
+        thread_id: str,
+        *,
+        limit: int = 50,
+        before_row_id: int | None = None,
+        after_row_id: int | None = None,
+        newest_first: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Read one cursor-bounded page without materializing the whole thread.
+
+        Both row bounds are exclusive.  ``row_id`` is used instead of timestamps
+        so messages with the same creation time cannot be skipped or duplicated.
+        """
+
+        safe_limit = max(1, min(int(limit), 500))
+        clauses = ["thread_key=?"]
+        parameters: list[Any] = [self._thread_key(user_id, thread_id)]
+        if before_row_id is not None:
+            clauses.append("row_id<?")
+            parameters.append(max(1, int(before_row_id)))
+        if after_row_id is not None:
+            clauses.append("row_id>?")
+            parameters.append(max(0, int(after_row_id)))
+        parameters.append(safe_limit)
+        direction = "DESC" if newest_first else "ASC"
+        with self._lock:
+            rows = self._connection.execute(
+                f"""SELECT * FROM conversation_messages
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY row_id {direction} LIMIT ?""",
+                tuple(parameters),
             ).fetchall()
         return [self._conversation_row(row) for row in rows]
 
@@ -630,6 +680,28 @@ class AgentRepository:
             )
             self._connection.commit()
 
+    def get_reminder_policy(self) -> ReminderPolicy:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT value_json FROM settings WHERE key='reminder_policy'"
+            ).fetchone()
+        if not row:
+            return ReminderPolicy()
+        return ReminderPolicy.model_validate_json(row["value_json"])
+
+    def set_reminder_policy(self, policy: ReminderPolicy) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._connection.execute(
+                """INSERT INTO settings(key, value_json, updated_at)
+                   VALUES ('reminder_policy', ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET
+                       value_json=excluded.value_json,
+                       updated_at=excluded.updated_at""",
+                (policy.model_dump_json(), now),
+            )
+            self._connection.commit()
+
     def save_user_feedback(self, feedback: UserFeedback) -> str:
         observed_at = self._utc_iso(feedback.observed_at)
         payload = feedback.model_dump(mode="json")
@@ -673,6 +745,38 @@ class AgentRepository:
             ).fetchall()
         return [json.loads(row["payload_json"]) for row in rows]
 
+    def save_wellness_alert(self, forecast: RiskForecast) -> str:
+        """Persist an emitted high-priority decision so cooldown survives restarts."""
+
+        emitted_at = self._utc_iso(forecast.window_end)
+        payload = forecast.model_dump(mode="json")
+        with self._lock:
+            self._connection.execute(
+                """INSERT INTO wellness_alerts(
+                    forecast_id, emitted_at, break_priority, payload_json
+                ) VALUES (?, ?, ?, ?)""",
+                (
+                    forecast.forecast_id,
+                    emitted_at,
+                    forecast.break_priority.status,
+                    json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                ),
+            )
+            self._connection.commit()
+        return forecast.forecast_id
+
+    def last_wellness_alert(self) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                """SELECT forecast_id, emitted_at, break_priority, payload_json
+                   FROM wellness_alerts ORDER BY emitted_at DESC LIMIT 1"""
+            ).fetchone()
+        if row is None:
+            return None
+        value = dict(row)
+        value["payload"] = json.loads(value.pop("payload_json"))
+        return value
+
     def save_run(self, task: str, output: AgentFinalOutput, trace: list[dict[str, Any]]) -> None:
         with self._lock:
             self._connection.execute(
@@ -699,6 +803,7 @@ class AgentRepository:
             "thread_summaries",
             "memory_items",
             "memory_embeddings",
+            "wellness_alerts",
         }:
             raise ValueError(f"Unsupported table: {table}")
         with self._lock:

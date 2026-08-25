@@ -18,6 +18,28 @@ SensorKind = Literal[
     "sensor_health",
 ]
 ActivityState = Literal["work", "rest", "exercise", "meal"]
+AgentIntent = Literal[
+    "current_state",
+    "wellness_forecast",
+    "metric_trend",
+    "metric_comparison",
+    "metric_relationship",
+    "explanation",
+    "sensor_status",
+    "knowledge_qa",
+    "visual_qa",
+    "reminder_policy_read",
+    "reminder_policy_write",
+]
+MetricName = Literal[
+    "heart_rate_bpm",
+    "rmssd_ms",
+    "temperature_c",
+    "humidity_percent",
+    "posture_score",
+    "screen_distance_cm",
+]
+EvidenceStatus = Literal["sufficient", "limited", "need_more", "unavailable"]
 
 
 def utc_now() -> datetime:
@@ -32,6 +54,76 @@ def as_utc(value: datetime) -> datetime:
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+class IntentTimeRange(StrictModel):
+    """Normalized time scope used to parameterize deterministic history tools."""
+
+    label: Literal[
+        "current",
+        "last_hour",
+        "recent",
+        "this_morning",
+        "today",
+        "yesterday",
+        "last_7_days",
+    ] = "current"
+    hours: float = Field(default=1.0, gt=0.0, le=168.0)
+
+
+class ReminderPolicyChange(StrictModel):
+    enabled: bool | None = None
+    interval_minutes: int | None = Field(default=None, ge=1, le=480)
+    grace_seconds: int | None = Field(default=None, ge=1, le=600)
+    mute_proactive: bool | None = None
+
+
+class IntentBundle(StrictModel):
+    """Validated semantic interpretation; it never grants arbitrary tool access."""
+
+    raw_task: str = Field(default="", max_length=1000)
+    intents: list[AgentIntent] = Field(default_factory=lambda: ["current_state"], max_length=10)
+    metrics: list[MetricName] = Field(default_factory=list, max_length=6)
+    time_ranges: list[IntentTimeRange] = Field(default_factory=list, max_length=4)
+    requires_current_state: bool = True
+    requires_knowledge: bool = False
+    requires_chart_calibration: bool = False
+    context_dependent: bool = False
+    side_effect: Literal["set_reminder_policy"] | None = None
+    reminder_change: ReminderPolicyChange | None = None
+    matched_cues: list[str] = Field(default_factory=list, max_length=20)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+
+
+class ToolCallRequest(StrictModel):
+    name: str = Field(min_length=1, max_length=100)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+class EvidenceRequirement(StrictModel):
+    """Evidence contract for one normalized intent."""
+
+    intent: AgentIntent
+    required_tools: list[str] = Field(default_factory=list, max_length=12)
+    optional_tools: list[str] = Field(default_factory=list, max_length=12)
+    required_metrics: list[MetricName] = Field(default_factory=list, max_length=6)
+    minimum_quality: QualityLevel = "unknown"
+    minimum_confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    freshness_seconds: int | None = Field(default=None, ge=1, le=604800)
+    minimum_samples: int = Field(default=0, ge=0, le=10000)
+    allow_limited_answer: bool = True
+
+
+class EvidenceReport(StrictModel):
+    """Auditable result of checking observations against evidence contracts."""
+
+    status: EvidenceStatus = "sufficient"
+    satisfied: list[str] = Field(default_factory=list, max_length=40)
+    missing: list[str] = Field(default_factory=list, max_length=40)
+    ignored: list[str] = Field(default_factory=list, max_length=40)
+    limitations: list[str] = Field(default_factory=list, max_length=40)
+    next_tools: list[ToolCallRequest] = Field(default_factory=list, max_length=12)
+    assessed_round: int = Field(default=0, ge=0, le=10)
 
 
 class PpgVitalPayload(StrictModel):
@@ -222,6 +314,24 @@ class AgentThresholds(StrictModel):
         return self
 
 
+class ReminderPolicy(StrictModel):
+    """Persisted local desktop reminder policy controlled by settings or Agent tools."""
+
+    schema_version: Literal["1.0"] = "1.0"
+    enabled: bool = True
+    activity_state: Literal["work"] = "work"
+    interval_minutes: int = Field(default=45, ge=1, le=480)
+    grace_seconds: int = Field(default=60, ge=1, le=600)
+    mute_proactive: bool = False
+    source: Literal["default", "agent", "api", "desktop_settings"] = "default"
+    updated_at: datetime = Field(default_factory=utc_now)
+
+    @model_validator(mode="after")
+    def normalize_updated_at(self) -> "ReminderPolicy":
+        self.updated_at = as_utc(self.updated_at)
+        return self
+
+
 class FusionMetricSummary(StrictModel):
     """One numeric metric summarized over a time-aligned fusion window."""
 
@@ -269,16 +379,21 @@ class RiskHead(StrictModel):
     probability: float | None = Field(default=None, ge=0.0, le=1.0)
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     factors: list[str] = Field(default_factory=list, max_length=12)
+    unknown_reasons: list[str] = Field(default_factory=list, max_length=12)
+    evidence_minutes: int = Field(default=0, ge=0, le=1440)
+    required_minutes: int = Field(default=0, ge=0, le=1440)
     explanation: str = Field(default="", max_length=500)
 
 
 class RiskForecast(StrictModel):
-    """Stable output contract for the rule/model stages implemented later."""
+    """Explainable office-wellness forecast; probabilities stay empty for rules."""
 
     schema_version: Literal["1.0"] = "1.0"
     forecast_id: str = Field(default_factory=lambda: str(uuid4()))
     generated_at: datetime = Field(default_factory=utc_now)
+    window_start: datetime | None = None
     window_end: datetime
+    window_minutes: int = Field(default=15, ge=1, le=120)
     horizon_minutes: int = Field(default=30, ge=1, le=240)
     model_version: str = Field(default="unimplemented", min_length=1, max_length=100)
     musculoskeletal: RiskHead = Field(default_factory=RiskHead)
@@ -286,6 +401,14 @@ class RiskForecast(StrictModel):
     thermal: RiskHead = Field(default_factory=RiskHead)
     physiological: RiskHead = Field(default_factory=RiskHead)
     break_priority: RiskHead = Field(default_factory=RiskHead)
+    input_quality: QualityLevel = "unknown"
+    input_coverage_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    missing_sensor_kinds: list[SensorKind] = Field(default_factory=list)
+    source_sensor_ids: dict[str, list[str]] = Field(default_factory=dict)
+    alert_eligible: bool = False
+    cooldown_active: bool = False
+    cooldown_remaining_sec: int = Field(default=0, ge=0, le=86400)
+    recommendation: str = Field(default="", max_length=500)
     guardrail_notice: str = "仅用于办公健康趋势参考，不用于医疗诊断。"
 
 
@@ -336,11 +459,14 @@ class PetActionOutput(StrictModel):
 class AgentFinalOutput(StrictModel):
     task_type: Literal[
         "health_snapshot",
+        "wellness_forecast",
         "ppg_analysis",
         "environment_analysis",
         "posture_analysis",
         "sensor_status",
         "knowledge_qa",
+        "visual_qa",
+        "reminder_policy",
     ]
     risk_tags: list[str] = Field(default_factory=list)
     summary: str
@@ -368,6 +494,9 @@ class AgentContextStats(StrictModel):
     projected_tokens: int = Field(default=0, ge=0)
     current_request_tokens: int = Field(default=0, ge=0)
     recent_message_tokens: int = Field(default=0, ge=0)
+    recent_message_pages_loaded: int = Field(default=0, ge=0)
+    recent_message_rows_loaded: int = Field(default=0, ge=0)
+    recent_message_scan_limit_reached: bool = False
     thread_summary_tokens: int = Field(default=0, ge=0)
     recalled_memory_tokens: int = Field(default=0, ge=0)
     tool_observation_tokens: int = Field(default=0, ge=0)
@@ -384,6 +513,9 @@ class AgentRunResponse(StrictModel):
     trace: list[dict[str, Any]]
     thread_id: str = "default"
     context: AgentContextStats = Field(default_factory=AgentContextStats)
+    intent: IntentBundle = Field(default_factory=IntentBundle)
+    requirements: list[EvidenceRequirement] = Field(default_factory=list, max_length=12)
+    evidence: EvidenceReport = Field(default_factory=EvidenceReport)
 
 
 class IngestionResponse(StrictModel):

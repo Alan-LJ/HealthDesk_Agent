@@ -173,6 +173,22 @@
       "rights_note": "仅用于与正式版核对，默认不进入生产知识库。"
     },
     {
+      "id": "cdc_mmwr_mammography_sdoh_2024",
+      "title": "Vital Signs: Mammography Use and Association with Social Determinants of Health and Health-Related Social Needs Among Women - United States, 2022",
+      "authority": "U.S. Centers for Disease Control and Prevention",
+      "category": "office_health",
+      "version": "MMWR 2024;73(15):351-357",
+      "language": "en",
+      "local_path": "office_health/CDC_MMWR_Mammography_SDOH_2024.pdf",
+      "source_url": "https://www.cdc.gov/mmwr/volumes/73/wr/mm7315e1.htm",
+      "status": "official_cdc_stacks_page_extract_for_layout_evaluation",
+      "pages": 7,
+      "bytes": 182630,
+      "sha256": "58dd2f1514e6075367b460898724296c3456ef0a6359cb2166326e85c5713617",
+      "recommended_indexing": true,
+      "rights_note": "CDC public-domain publication; pages 351-357 extracted from the official CDC Stacks issue cdc:154201."
+    },
+    {
       "id": "who_physical_activity_sedentary_2020_zh",
       "title": "世卫组织关于身体活动和久坐行为的指南",
       "authority": "World Health Organization",

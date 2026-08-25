@@ -740,7 +740,9 @@ class CompanionPetBase:
                 self.root.after_cancel(self.reminder_after_id)
             except tk.TclError:
                 pass
-        if self.activity_mode != "work":
+        if self.activity_mode != "work" or not bool(
+            self.config.get("reminder_enabled", True)
+        ):
             self.reminder_after_id = None
             return
         minutes = max(1, int(self.config.get("reminder_interval_minutes", 45)))
@@ -748,7 +750,11 @@ class CompanionPetBase:
 
     def _reminder_tick(self) -> None:
         self.reminder_after_id = None
-        if not self._exiting and self.activity_mode == "work":
+        if (
+            not self._exiting
+            and self.activity_mode == "work"
+            and bool(self.config.get("reminder_enabled", True))
+        ):
             self.study_reminder()
             self._schedule_next_reminder()
 
