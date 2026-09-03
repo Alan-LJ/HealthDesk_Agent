@@ -10,6 +10,31 @@ from healthdesk_agent.posture import PostureSnapshot
 from local_collector.storage.models import VitalTrend
 from local_collector.storage.db import SQLiteStorage
 from local_collector.ui.main_window import MainWindow
+from local_collector.ui.widgets import FunctionWorker
+
+
+def test_function_worker_emits_finished_after_error():
+    events = []
+
+    def fail():
+        raise RuntimeError("expected")
+
+    worker = FunctionWorker(fail)
+    worker.signals.error.connect(lambda _detail: events.append("error"))
+    worker.signals.finished.connect(lambda: events.append("finished"))
+
+    worker.run()
+
+    assert events == ["error", "finished"]
+
+
+def test_collector_configures_environment_polling_for_ten_minutes(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(tmp_path, environment_refresh_sec=600)
+
+    assert window.ble.environment_poll_sec == 600
+    assert window.environment_aggregator.refresh_interval_sec == 600
+    window.close()
 
 
 def test_ble_metric_cards_have_stable_non_overlapping_grid(tmp_path):

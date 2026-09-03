@@ -1,6 +1,9 @@
 import sys
 from types import SimpleNamespace
 
+import pytest
+
+from local_collector.transports import ble_transport as ble_transport_module
 from local_collector.services.vital_aggregator import VitalAggregator
 from local_collector.storage.db import SQLiteStorage
 from local_collector.parsers.polar_verity_parser import (
@@ -18,6 +21,7 @@ from local_collector.transports.ble_transport import (
     _BleConnection,
     decode_ble_payload_text,
     device_info_from_scan,
+    requires_windows_repair,
 )
 
 
@@ -47,9 +51,17 @@ def test_ble_transport_keeps_multiple_connections(tmp_path, monkeypatch):
     class FakeBleakClient:
         instances = []
 
-        def __init__(self, address, disconnected_callback=None):
+        def __init__(
+            self,
+            address,
+            disconnected_callback=None,
+            timeout=10.0,
+            pair=False,
+        ):
             self.address = address
             self.disconnected_callback = disconnected_callback
+            self.timeout = timeout
+            self.pair = pair
             self.is_connected = False
             characteristic = SimpleNamespace(
                 uuid="00002a00-0000-1000-8000-00805f9b34fb",
@@ -83,6 +95,7 @@ def test_ble_transport_keeps_multiple_connections(tmp_path, monkeypatch):
     transport.connect("AA:02", "ESS")
     assert {item["address"] for item in transport.connected_devices} == {"AA:01", "AA:02"}
     assert all(client.is_connected for client in FakeBleakClient.instances)
+    assert all(client.pair is False for client in FakeBleakClient.instances)
     assert FakeBleakScanner.calls == 2
 
     transport.disconnect(address="AA:01")
@@ -90,6 +103,153 @@ def test_ble_transport_keeps_multiple_connections(tmp_path, monkeypatch):
 
     assert FakeBleakScanner.calls == 2
     assert {item["address"] for item in transport.connected_devices} == {"AA:01", "AA:02"}
+    transport.stop()
+    storage.close()
+
+
+def test_polar_connection_rebuilds_windows_pairing(tmp_path, monkeypatch):
+    address = "AA:POLAR"
+
+    class FakeBleakScanner:
+        calls = 0
+
+        @classmethod
+        async def find_device_by_address(cls, requested_address, timeout=5.0):
+            cls.calls += 1
+            return SimpleNamespace(address=requested_address, name="Polar Sense TEST")
+
+    class FakeBleakClient:
+        instances = []
+
+        def __init__(
+            self,
+            target,
+            disconnected_callback=None,
+            timeout=10.0,
+            pair=False,
+        ):
+            self.address = target.address
+            self.disconnected_callback = disconnected_callback
+            self.timeout = timeout
+            self.pair = pair
+            self.is_connected = False
+            self.unpair_calls = 0
+            self.start_notify_calls = []
+            characteristic = SimpleNamespace(
+                uuid=HEART_RATE_MEASUREMENT_UUID,
+                description="Heart Rate Measurement",
+                properties=["notify"],
+            )
+            self.services = [
+                SimpleNamespace(
+                    uuid="0000180d-0000-1000-8000-00805f9b34fb",
+                    characteristics=[characteristic],
+                )
+            ]
+            self.instances.append(self)
+
+        async def unpair(self):
+            self.unpair_calls += 1
+
+        async def connect(self):
+            self.is_connected = True
+
+        async def start_notify(self, uuid, _callback):
+            self.start_notify_calls.append(uuid.lower())
+
+        async def disconnect(self):
+            self.is_connected = False
+            if self.disconnected_callback:
+                self.disconnected_callback(self)
+
+    monkeypatch.setattr(ble_transport_module, "WINDOWS_PLATFORM", True)
+    monkeypatch.setitem(
+        sys.modules,
+        "bleak",
+        SimpleNamespace(BleakClient=FakeBleakClient, BleakScanner=FakeBleakScanner),
+    )
+    storage = SQLiteStorage(tmp_path / "collector.db")
+    transport = BLETransport(storage, VitalAggregator())
+
+    transport.connect(address, "Polar Sense TEST")
+
+    assert requires_windows_repair("Polar Sense TEST") is True
+    assert FakeBleakScanner.calls == 2
+    assert len(FakeBleakClient.instances) == 2
+    assert FakeBleakClient.instances[0].unpair_calls == 1
+    assert FakeBleakClient.instances[1].pair is True
+    assert FakeBleakClient.instances[1].timeout == 60.0
+    assert FakeBleakClient.instances[1].start_notify_calls == [
+        HEART_RATE_MEASUREMENT_UUID
+    ]
+    assert transport.connected_devices == [
+        {"name": "Polar Sense TEST", "address": address}
+    ]
+    transport.stop()
+    storage.close()
+
+
+def test_polar_disconnect_during_subscription_is_not_reported_connected(
+    tmp_path, monkeypatch
+):
+    address = "AA:POLAR"
+
+    class FakeBleakScanner:
+        @classmethod
+        async def find_device_by_address(cls, requested_address, timeout=5.0):
+            return SimpleNamespace(address=requested_address, name="Polar Sense TEST")
+
+    class FakeBleakClient:
+        def __init__(
+            self,
+            target,
+            disconnected_callback=None,
+            timeout=10.0,
+            pair=False,
+        ):
+            self.address = target.address
+            self.disconnected_callback = disconnected_callback
+            self.is_connected = False
+            characteristic = SimpleNamespace(
+                uuid=HEART_RATE_MEASUREMENT_UUID,
+                description="Heart Rate Measurement",
+                properties=["notify"],
+            )
+            self.services = [
+                SimpleNamespace(
+                    uuid="0000180d-0000-1000-8000-00805f9b34fb",
+                    characteristics=[characteristic],
+                )
+            ]
+
+        async def unpair(self):
+            return None
+
+        async def connect(self):
+            self.is_connected = True
+
+        async def start_notify(self, _uuid, _callback):
+            self.is_connected = False
+            if self.disconnected_callback:
+                self.disconnected_callback(self)
+            raise RuntimeError("Unreachable")
+
+        async def disconnect(self):
+            self.is_connected = False
+
+    monkeypatch.setattr(ble_transport_module, "WINDOWS_PLATFORM", True)
+    monkeypatch.setitem(
+        sys.modules,
+        "bleak",
+        SimpleNamespace(BleakClient=FakeBleakClient, BleakScanner=FakeBleakScanner),
+    )
+    storage = SQLiteStorage(tmp_path / "collector.db")
+    transport = BLETransport(storage, VitalAggregator())
+
+    with pytest.raises(RuntimeError, match="订阅 GATT 通知时断开"):
+        transport.connect(address, "Polar Sense TEST")
+
+    assert transport.connected_devices == []
     transport.stop()
     storage.close()
 

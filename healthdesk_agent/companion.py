@@ -755,8 +755,14 @@ class CompanionPetBase:
             and self.activity_mode == "work"
             and bool(self.config.get("reminder_enabled", True))
         ):
-            self.study_reminder()
+            if not self.on_scheduled_reminder():
+                self.study_reminder()
             self._schedule_next_reminder()
+
+    def on_scheduled_reminder(self) -> bool:
+        """Return true when an edition handles the reminder asynchronously."""
+
+        return False
 
     def study_reminder(self) -> None:
         if self.activity_mode != "work":
@@ -956,6 +962,9 @@ class CompanionPetBase:
             self.messages = [self.messages[0], *self.messages[-16:]]
 
     def _enable_chat_input(self) -> None:
+        status_var = getattr(self, "chat_status_var", None)
+        if status_var is not None:
+            status_var.set("输入消息")
         if self.chat_entry is not None and self.chat_entry.winfo_exists():
             self.chat_entry.configure(state="normal")
             self.chat_entry.focus_set()

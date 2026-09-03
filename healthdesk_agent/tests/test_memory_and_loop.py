@@ -1,9 +1,11 @@
 from datetime import datetime, timedelta, timezone
 
+import numpy as np
 from fastapi.testclient import TestClient
 
 from healthdesk_agent.api import create_app
 from healthdesk_agent.memory import ContextBudget, ConversationMemoryManager
+from healthdesk_agent.rag.embeddings import MEMORY_DEFAULT_EMBEDDING_MODEL
 from healthdesk_agent.repository import AgentRepository
 from healthdesk_agent.runtime import HealthDeskRuntime
 from healthdesk_agent.schemas import FeatureEnvelope
@@ -25,6 +27,73 @@ def test_environment_context_budget_is_a_hard_partition(monkeypatch):
     )
     assert budget.total_input == 4000
     assert allocated == budget.total_input
+
+
+def test_memory_dense_requires_exact_model_and_dimensions_without_rewriting(tmp_path):
+    repository = AgentRepository(tmp_path / "agent.db")
+    records = []
+    for key, content in (
+        ("compatible", "蓝色主题设置"),
+        ("wrong-model", "与查询无关的另一条记录"),
+        ("wrong-dimension", "请查看记忆中的设备偏好"),
+    ):
+        records.append(
+            repository.upsert_memory(
+                user_id="memory-user",
+                memory_type="semantic",
+                canonical_key=key,
+                content=content,
+                importance=1.0,
+                confidence=1.0,
+                source_thread_id="thread",
+                source_message_id=f"message-{key}",
+            )
+        )
+    compatible = np.zeros(384, dtype=np.float32)
+    compatible[0] = 1.0
+    wrong_model = compatible.copy()
+    wrong_dimension = np.zeros(1024, dtype=np.float32)
+    wrong_dimension[0] = 1.0
+    repository.save_memory_embedding(
+        records[0]["memory_id"], MEMORY_DEFAULT_EMBEDDING_MODEL, compatible
+    )
+    repository.save_memory_embedding(
+        records[1]["memory_id"], "different-memory-model", wrong_model
+    )
+    repository.save_memory_embedding(
+        records[2]["memory_id"], MEMORY_DEFAULT_EMBEDDING_MODEL, wrong_dimension
+    )
+    before = [
+        tuple(row)
+        for row in repository._connection.execute(
+            "SELECT memory_id, model, dimensions, hex(vector) FROM memory_embeddings ORDER BY memory_id"
+        ).fetchall()
+    ]
+
+    class _MemoryEmbedder:
+        model_name = MEMORY_DEFAULT_EMBEDDING_MODEL
+
+        @staticmethod
+        def query(_text):
+            return compatible.copy()
+
+    memory = ConversationMemoryManager(repository, embedder=_MemoryEmbedder())
+    result = memory.search_memories(
+        "memory-user", "请查看记忆中的设备偏好", limit=5
+    )
+    after = [
+        tuple(row)
+        for row in repository._connection.execute(
+            "SELECT memory_id, model, dimensions, hex(vector) FROM memory_embeddings ORDER BY memory_id"
+        ).fetchall()
+    ]
+    by_key = {item["canonical_key"]: item for item in result}
+
+    assert set(by_key) == {"compatible", "wrong-model", "wrong-dimension"}
+    assert by_key["compatible"]["score"] - by_key["wrong-model"]["score"] >= 0.4
+    assert by_key["wrong-dimension"]["score"] > 0.18
+    assert after == before
+    repository.close()
 
 
 def test_thread_messages_checkpoint_and_cross_session_memory(tmp_path, monkeypatch):

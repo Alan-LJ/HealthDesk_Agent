@@ -185,7 +185,7 @@ def test_health_question_reuses_rag_and_keeps_citation(tmp_path, monkeypatch):
     result = runtime.run("久坐行为对健康有什么影响，应该如何减少久坐？")
 
     assert result.output.task_type == "knowledge_qa"
-    assert result.output.runtime == "rag_raw_chunks_no_llm"
+    assert result.output.runtime == "workflow_fallback:rag_raw_chunks_no_llm"
     assert "【K1｜score=" in result.output.summary
     assert "【K5｜score=" in result.output.summary
     assert "**成年人应限制久坐时间**" in result.output.summary
@@ -211,7 +211,7 @@ def test_explicit_raw_mode_never_calls_llm(tmp_path, monkeypatch):
         knowledge_response_mode="raw_chunks",
     )
 
-    assert result.output.runtime == "rag_raw_chunks"
+    assert result.output.runtime == "workflow_fallback:rag_raw_chunks"
     assert result.output.pet_action.reason == "knowledge_raw_chunks"
     assert result.output.summary.count("【K") == 5
     repository.close()
@@ -233,7 +233,7 @@ def test_llm_failure_falls_back_to_raw_top_five(tmp_path, monkeypatch):
         knowledge_response_mode="llm_refine",
     )
 
-    assert result.output.runtime == "rag_raw_chunks_after_llm_error"
+    assert result.output.runtime == "workflow_fallback:rag_raw_chunks_after_llm_error"
     assert result.output.summary.count("【K") == 5
     repository.close()
 
@@ -242,6 +242,7 @@ def test_llm_mode_sends_top_five_evidence_for_refinement(tmp_path, monkeypatch):
     monkeypatch.setenv("HDA_LLM_API_KEY", "test-key")
     monkeypatch.setenv("HDA_LLM_BASE_URL", "https://llm.example/v1")
     monkeypatch.setenv("HDA_LLM_MODEL", "test-model")
+    monkeypatch.setenv("HDA_LLM_THINKING_MODE", "disabled")
     captured: dict = {}
 
     class _Response:
@@ -282,7 +283,9 @@ def test_llm_mode_sends_top_five_evidence_for_refinement(tmp_path, monkeypatch):
     evidence = json.loads(captured["messages"][1]["content"])["knowledge_evidence"]
     assert len(evidence) == 5
     assert [item["id"] for item in evidence] == ["K1", "K2", "K3", "K4", "K5"]
-    assert result.output.runtime == "openai_compatible:test-model"
+    assert captured["thinking"] == {"type": "disabled"}
+    assert captured["max_tokens"] == 1200
+    assert result.output.runtime == "workflow_fallback:openai_compatible:test-model"
     assert result.output.summary.startswith("久坐时间过长")
     assert "原始切块 1" not in result.output.summary
     repository.close()
@@ -294,8 +297,37 @@ def test_reasoner_accepts_standard_deepseek_environment(monkeypatch):
 
     assert reasoner.available is True
     assert reasoner.base_url == "https://api.deepseek.com"
-    assert reasoner.model == "deepseek-chat"
+    assert reasoner.model == "deepseek-v4-flash"
     assert reasoner.status()["mode"] == "llm_refinement"
+    assert reasoner.status()["thinking_mode"] == "disabled"
+
+
+def test_reasoner_accepts_persisted_windows_environment(monkeypatch):
+    values = {
+        "HDA_LLM_API_KEY": "persisted-key",
+        "HDA_LLM_BASE_URL": "https://llm.example/v1",
+        "HDA_LLM_MODEL": "persisted-model",
+    }
+
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("HDA_LLM_API_KEY", raising=False)
+    monkeypatch.delenv("HDA_LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("HDA_LLM_MODEL", raising=False)
+    monkeypatch.setattr(
+        "healthdesk_agent.pet_environment.read_environment_variable",
+        lambda name: values.get(name, ""),
+    )
+    monkeypatch.setattr(
+        "healthdesk_agent.reasoner.read_environment_variable",
+        lambda name: values.get(name, ""),
+    )
+
+    reasoner = OpenAICompatibleReasoner()
+
+    assert reasoner.available is True
+    assert reasoner.api_key == "persisted-key"
+    assert reasoner.base_url == "https://llm.example/v1"
+    assert reasoner.model == "persisted-model"
 
 
 def test_reasoner_reports_raw_fallback_without_credentials(monkeypatch):

@@ -9,7 +9,12 @@ from ..storage.models import EnvironmentReading
 
 
 class EnvironmentAggregator:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        measurement_mode: str = "point_measurement",
+        refresh_interval_sec: int | None = None,
+    ) -> None:
         self._temperature_c: float | None = None
         self._humidity_percent: float | None = None
         self._last_update: float | None = None
@@ -17,7 +22,17 @@ class EnvironmentAggregator:
         self._device_address: str | None = None
         self._measurement_session_id: str | None = None
         self._point_measurement_complete = False
+        self._measurement_mode = measurement_mode
+        self._refresh_interval_sec = refresh_interval_sec
         self._lock = threading.RLock()
+
+    @property
+    def measurement_mode(self) -> str:
+        return self._measurement_mode
+
+    @property
+    def refresh_interval_sec(self) -> int | None:
+        return self._refresh_interval_sec
 
     def begin_point_measurement(
         self,
@@ -98,6 +113,8 @@ class EnvironmentAggregator:
             device_address=self._device_address,
             measurement_session_id=self._measurement_session_id,
             point_measurement_complete=self._point_measurement_complete,
+            measurement_mode=self._measurement_mode,
+            refresh_interval_sec=self._refresh_interval_sec,
             temperature_c=self._temperature_c,
             humidity_percent=self._humidity_percent,
             signal_quality=quality,

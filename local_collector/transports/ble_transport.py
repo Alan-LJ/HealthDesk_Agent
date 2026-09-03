@@ -73,6 +73,7 @@ BINARY_CHARACTERISTICS = {
     PMD_CONTROL_POINT_UUID,
     PMD_DATA_UUID,
 }
+WINDOWS_PLATFORM = os.name == "nt"
 
 
 def decode_ble_payload_text(characteristic_uuid: str, payload: bytes) -> str | None:
@@ -170,6 +171,13 @@ def classify_heart_rate_source(device_name: str | None) -> tuple[str, str]:
     if "h10" in name:
         return "polar_h10", "ecg_chest_strap"
     return "ble_heart_rate", "ppg_or_ecg_derived_heart_rate"
+
+
+def requires_windows_repair(device_name: str | None) -> bool:
+    """Return whether a Polar connection should rebuild its Windows bond."""
+
+    normalized = str(device_name or "").casefold()
+    return WINDOWS_PLATFORM and ("polar" in normalized or "verity" in normalized)
 
 
 class BLETransport(BaseTransport):
@@ -412,9 +420,14 @@ class BLETransport(BaseTransport):
         self,
         address: str,
         device_name: str | None = None,
-        timeout: float = 20.0,
+        timeout: float | None = None,
     ) -> list[GattCharacteristicInfo]:
-        return self._submit(self._connect(address, device_name)).result(timeout=timeout)
+        wait_timeout = timeout
+        if wait_timeout is None:
+            wait_timeout = 120.0 if requires_windows_repair(device_name) else 20.0
+        return self._submit(self._connect(address, device_name)).result(
+            timeout=float(wait_timeout)
+        )
 
     async def _connect(self, address: str, device_name: str | None) -> list[GattCharacteristicInfo]:
         try:
@@ -427,6 +440,8 @@ class BLETransport(BaseTransport):
             self._active_address = address
             self.events.emit("gatt", [asdict(item) for item in existing.characteristics])
             return existing.characteristics
+        if existing:
+            self._finalize_connection(address, "stale")
 
         target = self._scan_devices.get(address)
         if target is None:
@@ -436,12 +451,48 @@ class BLETransport(BaseTransport):
                 raise RuntimeError(f"5 秒内未发现 {device_name or address}，请确认设备已开机并靠近电脑")
             self._scan_devices[address] = target
         device_name = device_name or getattr(target, "name", None)
-        self._status("connecting", f"正在连接 {device_name or address}")
+        force_windows_repair = requires_windows_repair(device_name)
+        if force_windows_repair:
+            self._status(
+                "unpairing",
+                f"正在清除 {device_name or address} 的旧 Windows 配对记录",
+            )
+            unpair_client = BleakClient(target, timeout=60.0)
+            try:
+                await unpair_client.unpair()
+            except Exception as exc:
+                raise RuntimeError(
+                    f"无法清除 {device_name or address} 的 Windows 配对记录：{exc}"
+                ) from exc
+
+            self._scan_devices.pop(address, None)
+            await asyncio.sleep(1.0)
+            self._status(
+                "locating",
+                f"正在重新发现 {device_name or address}，准备请求 Windows 配对",
+            )
+            target = await BleakScanner.find_device_by_address(address, timeout=15.0)
+            if target is None:
+                raise RuntimeError(
+                    f"解除旧配对后未发现 {device_name or address}，请确认设备仍处于心率模式"
+                )
+            self._scan_devices[address] = target
+            self._status(
+                "pairing",
+                f"正在请求 Windows 配对 {device_name or address}，请在系统弹窗中确认",
+            )
+        else:
+            self._status("connecting", f"正在连接 {device_name or address}")
+
         client = BleakClient(
             target,
             disconnected_callback=lambda disconnected, target=address: self._on_disconnected(target, disconnected),
+            timeout=60.0 if force_windows_repair else 10.0,
+            pair=force_windows_repair,
         )
         await client.connect()
+        if not client.is_connected:
+            raise RuntimeError(f"{device_name or address} 的 BLE/GATT 连接未建立")
         session_id = self.storage.create_session("ble", {"address": address, "name": device_name})
         connection = _BleConnection(client=client, name=device_name, address=address, session_id=session_id)
         with self._connections_lock:
@@ -481,6 +532,13 @@ class BLETransport(BaseTransport):
             )
 
         for item in connection.characteristics:
+            if (
+                not client.is_connected
+                or self._connections.get(address) is not connection
+            ):
+                raise RuntimeError(
+                    f"{device_name or address} 在 Windows 配对后的 GATT 初始化阶段断开"
+                )
             if item.uuid not in self.auto_characteristics:
                 continue
             can_notify = "notify" in item.properties or "indicate" in item.properties
@@ -493,6 +551,13 @@ class BLETransport(BaseTransport):
                         "subscription_warning",
                         f"{device_name or address} 的 {item.uuid} 自动订阅失败，可在 GATT 列表中手动重试",
                     )
+                    if (
+                        not client.is_connected
+                        or self._connections.get(address) is not connection
+                    ):
+                        raise RuntimeError(
+                            f"{device_name or address} 在订阅 GATT 通知时断开：{exc}"
+                        ) from exc
             if item.uuid in {TEMPERATURE_UUID, HUMIDITY_UUID} and "read" in item.properties:
                 try:
                     await self._read(item.uuid, address)
@@ -502,6 +567,31 @@ class BLETransport(BaseTransport):
                     connection.poll_tasks[item.uuid] = asyncio.create_task(
                         self._poll_characteristic(address, item.uuid)
                     )
+
+        if not client.is_connected or self._connections.get(address) is not connection:
+            raise RuntimeError(
+                f"{device_name or address} 在 GATT 初始化完成前断开"
+            )
+        if force_windows_repair:
+            heart_rate_characteristic = next(
+                (
+                    item
+                    for item in connection.characteristics
+                    if item.uuid == HEART_RATE_MEASUREMENT_UUID
+                    and ("notify" in item.properties or "indicate" in item.properties)
+                ),
+                None,
+            )
+            if heart_rate_characteristic is None:
+                await client.disconnect()
+                raise RuntimeError(
+                    f"{device_name or address} 配对成功，但未发现可订阅的标准心率特征"
+                )
+            if HEART_RATE_MEASUREMENT_UUID not in connection.subscriptions:
+                await client.disconnect()
+                raise RuntimeError(
+                    f"{device_name or address} 配对成功，但标准心率通知订阅失败"
+                )
 
         self._status("connected", f"已连接 {device_name or address}；当前共 {len(self.connected_devices)} 个 BLE 设备")
         return connection.characteristics

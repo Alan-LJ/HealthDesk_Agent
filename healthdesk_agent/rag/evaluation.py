@@ -25,6 +25,65 @@ from .service import HealthKnowledgeService
 
 SCHEMA_VERSION = "2.0"
 DEFAULT_KS = (1, 3, 5, 10, 20)
+RETRIEVAL_ACCEPTANCE_THRESHOLDS = {
+    "source_hit_rate": 1.0,
+    "source_recall": 1.0,
+    "source_mrr": 0.90,
+    "chunk_recall": 0.6833,
+    "chunk_mrr": 0.6333,
+    "duplicate_source_rate_max": 0.40,
+    "abstention_f1": 0.80,
+}
+
+
+def check_retrieval_thresholds(
+    reports: dict[str, dict[str, Any]],
+    *,
+    top_k: int = 5,
+) -> dict[str, Any]:
+    """Check the frozen-test Hybrid acceptance contract used by CI."""
+
+    report = reports.get("hybrid")
+    if report is None:
+        return {
+            "passed": False,
+            "failures": ["hybrid_report_required"],
+            "thresholds": RETRIEVAL_ACCEPTANCE_THRESHOLDS,
+        }
+    metrics = report["metrics_by_k"][str(top_k)]
+    actual = {
+        "source_hit_rate": metrics["source_hit_rate"],
+        "source_recall": metrics.get("source_recall", metrics["source_hit_rate"]),
+        "source_mrr": metrics["source_mrr"],
+        "chunk_recall": metrics["chunk_recall"],
+        "chunk_mrr": metrics.get("chunk_mrr", metrics["chunk_recall"]),
+        "duplicate_source_rate": metrics["duplicate_source_rate"],
+        "abstention_f1": report["answerability"]["abstention"]["f1"],
+    }
+    failures: list[str] = []
+    for key in (
+        "source_hit_rate",
+        "source_recall",
+        "source_mrr",
+        "chunk_recall",
+        "chunk_mrr",
+        "abstention_f1",
+    ):
+        threshold = RETRIEVAL_ACCEPTANCE_THRESHOLDS[key]
+        value = actual[key]
+        if value is None or float(value) + 1e-9 < threshold:
+            failures.append(f"{key}:{value}<{threshold}")
+    maximum = RETRIEVAL_ACCEPTANCE_THRESHOLDS["duplicate_source_rate_max"]
+    duplicate = actual["duplicate_source_rate"]
+    if duplicate is None or float(duplicate) - 1e-9 > maximum:
+        failures.append(f"duplicate_source_rate:{duplicate}>{maximum}")
+    return {
+        "passed": not failures,
+        "failures": failures,
+        "actual": actual,
+        "thresholds": RETRIEVAL_ACCEPTANCE_THRESHOLDS,
+        "required_split": "test",
+    }
 
 
 def _sha256(path: Path) -> str:
@@ -87,6 +146,7 @@ def load_evaluation_cases(
     *,
     include_drafts: bool = False,
     split: str | None = None,
+    chunk_label_profile: str = "",
 ) -> list[dict[str, Any]]:
     """Load and validate v2 JSONL cases, with compatibility for legacy JSON."""
 
@@ -129,9 +189,20 @@ def load_evaluation_cases(
             str(key): int(value)
             for key, value in dict(raw.get("chunk_relevance") or {}).items()
         }
+        profile_labels = dict(raw.get("chunk_relevance_by_profile") or {})
+        selected_profile_labels = profile_labels.get(chunk_label_profile)
+        if isinstance(selected_profile_labels, dict):
+            chunk_relevance = {
+                str(key): int(value)
+                for key, value in selected_profile_labels.items()
+            }
         chunk_ids = [
             str(value)
-            for value in (raw.get("relevant_chunk_ids") or chunk_relevance.keys())
+            for value in (
+                chunk_relevance.keys()
+                if isinstance(selected_profile_labels, dict)
+                else raw.get("relevant_chunk_ids") or chunk_relevance.keys()
+            )
         ]
         if not chunk_relevance:
             chunk_relevance = {chunk_id: 1 for chunk_id in chunk_ids}
@@ -420,6 +491,10 @@ def evaluate_retrieval(
     """Evaluate one retrieval mode against a corpus-specific Gold Set."""
 
     query_path = Path(query_file).resolve()
+    knowledge_status = service.status()
+    chunk_label_profile = str(knowledge_status.get("embedding_profile_id") or "")
+    if not chunk_label_profile and int(knowledge_status.get("embedding_dimensions") or 0) == 384:
+        chunk_label_profile = "legacy-minilm-l12-v1"
     requested_ks = sorted({int(value) for value in (ks or DEFAULT_KS) if int(value) > 0})
     requested_ks = sorted(set([*requested_ks, int(top_k)]))
     max_k = max(requested_ks)
@@ -427,10 +502,13 @@ def evaluate_retrieval(
         query_path,
         include_drafts=include_drafts,
         split=split,
+        chunk_label_profile=chunk_label_profile,
     )
     results: list[dict[str, Any]] = []
     latencies_ms: list[float] = []
     retrieval_modes: defaultdict[str, int] = defaultdict(int)
+    dense_limitations: defaultdict[str, int] = defaultdict(int)
+    query_token_counts: list[int] = []
     warmup_latency_ms = None
     if warmup and cases:
         warmup_started = time.perf_counter()
@@ -459,6 +537,11 @@ def evaluate_retrieval(
         latency_ms = (time.perf_counter() - started) * 1000
         latencies_ms.append(latency_ms)
         retrieval_modes[str(response["retrieval_mode"])] += 1
+        embedding_status = response.get("embedding") or {}
+        limitation = str(embedding_status.get("dense_limitation") or "")
+        if limitation:
+            dense_limitations[limitation] += 1
+        query_token_counts.append(int(embedding_status.get("query_token_count") or 0))
         raw_hits = list(response["hits"])
         raw_top_score = float(raw_hits[0]["score"]) if raw_hits else None
         hits = raw_hits
@@ -517,17 +600,23 @@ def evaluate_retrieval(
             "verified_cases": len(cases),
             "include_drafts": include_drafts,
             "split_filter": split or "all",
+            "chunk_label_profile": chunk_label_profile or "default",
         },
         "system": {
             "python": sys.version.split()[0],
             "platform": platform.platform(),
             "database": str(database),
             "database_sha256": _sha256(database) if database.exists() else None,
-            "knowledge_status": service.status(),
+            "knowledge_status": knowledge_status,
             "requested_use_dense": use_dense,
             "lexical_mode": lexical_mode,
             "expand_synonyms": expand_synonyms,
             "retrieval_modes": dict(retrieval_modes),
+            "dense_limitations": dict(dense_limitations),
+            "query_token_count": {
+                "max": max(query_token_counts) if query_token_counts else 0,
+                "over_limit": int(dense_limitations.get("query_token_limit_exceeded", 0)),
+            },
             "min_score": min_score,
             "warmup": warmup,
             "warmup_latency_ms": warmup_latency_ms,
@@ -590,6 +679,10 @@ def retrieval_report_markdown(reports: dict[str, dict[str, Any]]) -> str:
         f"- 知识库：`{first['system']['database']}`",
         f"- 知识库 SHA-256：`{first['system']['database_sha256']}`",
         f"- Embedding：`{first['system']['knowledge_status'].get('embedding_model')}`",
+        f"- Embedding 维度：`{first['system']['knowledge_status'].get('embedding_dimensions')}`",
+        f"- Embedding Profile：`{first['system']['knowledge_status'].get('embedding_profile_id')}`",
+        f"- 构建指纹：`{first['system']['knowledge_status'].get('embedding_fingerprint')}`",
+        f"- Dense 限制：`{first['system'].get('dense_limitations')}`",
         "",
         "## 总体指标",
         "",

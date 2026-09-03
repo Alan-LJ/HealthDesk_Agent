@@ -6,25 +6,122 @@ their local acquisition processes and are never forwarded to an LLM.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
+from datetime import date
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
+from pydantic import Field
+
+from .environment_policy import describe_environment_freshness
 from .fusion import WellnessForecastService
+from .health_summary import HealthSummaryQuery, HealthSummaryService
 from .intent import analysis_task_type, parse_intent
 from .repository import AgentRepository
-from .schemas import IntentBundle, ReminderPolicy
+from .profile_graph import ProfileGraphProjector, ProfileGraphQueryService
+from .schemas import (
+    IntentBundle,
+    AgentInput,
+    MetricName,
+    PlannedToolCall,
+    ReminderPolicy,
+    StrictModel,
+    ToolObservation,
+)
 
 if TYPE_CHECKING:
+    from .mcp.privacy import ExternalToolPrivacyGuard
     from .rag.service import HealthKnowledgeService
+
+
+class NoToolArguments(StrictModel):
+    pass
+
+
+class WellnessForecastArguments(StrictModel):
+    minutes: int = Field(default=15, ge=1, le=120)
+    consume_alert: Literal[False] = False
+
+
+class ReminderPolicyArguments(StrictModel):
+    interval_minutes: int | None = Field(default=None, ge=1, le=480)
+    enabled: bool | None = None
+    grace_seconds: int | None = Field(default=None, ge=1, le=600)
+    mute_proactive: bool | None = None
+
+
+class MetricHistoryArguments(StrictModel):
+    metric: MetricName
+    hours: float = Field(default=1.0, gt=0, le=168)
+    limit: int = Field(default=300, ge=1, le=2000)
+
+
+class HealthSummaryArguments(StrictModel):
+    period: Literal["day", "week", "month"] = "day"
+    anchor_date: date | None = None
+    metrics: list[MetricName] = Field(default_factory=list, max_length=6)
+
+
+class KnowledgeSearchArguments(StrictModel):
+    query: str = Field(min_length=1, max_length=1000)
+    top_k: int = Field(default=5, ge=1, le=10)
+    domains: list[str] | None = Field(default=None, max_length=8)
+    source_ids: list[str] | None = Field(default=None, max_length=20)
+
+
+class VisualSearchArguments(KnowledgeSearchArguments):
+    minimum_score: float = Field(default=0.2, ge=0.0, le=1.0)
+
+
+class VisualDescribeArguments(StrictModel):
+    asset_ids: list[str] = Field(min_length=1, max_length=3)
+    question: str = Field(default="", max_length=1000)
+    allow_remote_processing: bool = False
+
+
+class ChartQuestionArguments(VisualDescribeArguments):
+    question: str = Field(min_length=1, max_length=1000)
+
+
+class ChartCalibrationArguments(StrictModel):
+    asset_id: str = Field(min_length=1, max_length=200)
+    question: str = Field(default="", max_length=1000)
+    target_x_values: list[float] | None = Field(default=None, max_length=80)
+    max_points: int = Field(default=80, ge=1, le=200)
+
+
+class CurrentHealthArguments(StrictModel):
+    task: str = Field(default="", max_length=1000)
+
+
+class ProfileGraphQueryArguments(StrictModel):
+    query: str = Field(min_length=1, max_length=1000)
+    depth: int = Field(default=2, ge=1, le=3)
+    node_limit: int = Field(default=80, ge=1, le=200)
+    edge_limit: int = Field(default=160, ge=1, le=400)
 
 
 @dataclass(frozen=True, slots=True)
 class ToolDefinition:
     name: str
     description: str
-    handler: Callable[..., dict[str, Any] | list[dict[str, Any]]]
+    handler: Callable[..., Any]
+    arguments_model: type[StrictModel] = NoToolArguments
+    effect: Literal["read_only", "side_effect"] = "read_only"
+    timeout_seconds: float = 8.0
+    privacy: Literal[
+        "structured_local", "knowledge_asset", "external_public"
+    ] = "structured_local"
+    planner_enabled: bool = True
+    origin: Literal["local", "mcp"] = "local"
+    capability: str | None = None
+    arguments_schema: dict[str, Any] | None = None
+    argument_validator: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+    metadata: dict[str, str] = field(default_factory=dict)
 
 
 class ToolRegistry:
@@ -49,10 +146,31 @@ class ToolRegistry:
 
         return dispose
 
-    def definitions(self) -> list[dict[str, str]]:
+    def definitions(self) -> list[dict[str, Any]]:
         with self._lock:
             values = tuple(self._definitions.values())
         return [{"name": item.name, "description": item.description} for item in values]
+
+    def manifests(self) -> list[dict[str, Any]]:
+        with self._lock:
+            values = tuple(self._definitions.values())
+        return [
+            {
+                "name": item.name,
+                "description": item.description,
+                "arguments_schema": (
+                    item.arguments_schema or item.arguments_model.model_json_schema()
+                ),
+                "effect": item.effect,
+                "timeout_seconds": item.timeout_seconds,
+                "privacy": item.privacy,
+                "planner_enabled": item.planner_enabled,
+                "origin": item.origin,
+                "capability": item.capability,
+                "metadata": dict(item.metadata),
+            }
+            for item in values
+        ]
 
     def call(self, name: str, **arguments: Any) -> Any:
         with self._lock:
@@ -64,6 +182,213 @@ class ToolRegistry:
     def names(self) -> tuple[str, ...]:
         with self._lock:
             return tuple(self._definitions)
+
+    def definition(self, name: str) -> ToolDefinition | None:
+        with self._lock:
+            return self._definitions.get(name)
+
+    def definitions_for_capability(self, capability: str) -> tuple[ToolDefinition, ...]:
+        with self._lock:
+            return tuple(
+                item
+                for item in self._definitions.values()
+                if item.capability == capability and item.planner_enabled
+            )
+
+
+class ToolExecutor:
+    """Validate and execute allowlisted read-only semantic tools."""
+
+    _PRIVATE_KEYS = {
+        "raw_payload_hex",
+        "raw_bytes",
+        "channels",
+        "ambient",
+        "camera_path",
+        "frame_path",
+        "image_path",
+    }
+
+    def __init__(self, registry: ToolRegistry) -> None:
+        self.registry = registry
+
+    @classmethod
+    def _sanitize(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                str(key): cls._sanitize(item)
+                for key, item in value.items()
+                if str(key).lower() not in cls._PRIVATE_KEYS
+            }
+        if isinstance(value, list):
+            return [cls._sanitize(item) for item in value[:500]]
+        return value
+
+    @staticmethod
+    def fingerprint(name: str, arguments: dict[str, Any]) -> str:
+        serialized = json.dumps(
+            {"name": name, "arguments": arguments},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+        return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _evidence_id(name: str, digest: str, result: Any) -> str:
+        serialized = json.dumps(result, ensure_ascii=False, sort_keys=True, default=str)
+        result_digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16]
+        return f"{name}:{digest[:12]}:{result_digest}"
+
+    def execute(
+        self,
+        calls: list[PlannedToolCall],
+        *,
+        agent_input: AgentInput | None = None,
+        intent: IntentBundle | None = None,
+        privacy_guard: "ExternalToolPrivacyGuard | None" = None,
+    ) -> list[ToolObservation]:
+        observations: list[ToolObservation] = []
+        for call in calls:
+            definition = self.registry.definition(call.name)
+            digest = self.fingerprint(call.name, call.arguments)
+            if definition is None or not definition.planner_enabled:
+                observations.append(
+                    ToolObservation(
+                        call_id=call.call_id,
+                        tool_name=call.name,
+                        arguments_digest=digest,
+                        status="blocked",
+                        error_type="unknown_tool",
+                        limitations=["tool_not_allowlisted"],
+                    )
+                )
+                continue
+            if definition.effect != "read_only":
+                observations.append(
+                    ToolObservation(
+                        call_id=call.call_id,
+                        tool_name=call.name,
+                        arguments_digest=digest,
+                        status="blocked",
+                        error_type="side_effect_requires_authorization",
+                        limitations=["side_effect_not_executable_as_tool"],
+                        origin=definition.origin,
+                        server_id=definition.metadata.get("server_id"),
+                        remote_tool_name=definition.metadata.get("remote_name"),
+                    )
+                )
+                continue
+            try:
+                if definition.argument_validator is not None:
+                    arguments = definition.argument_validator(dict(call.arguments))
+                else:
+                    arguments = definition.arguments_model.model_validate(
+                        call.arguments
+                    ).model_dump(exclude_none=True)
+            except Exception as exc:
+                observations.append(
+                    ToolObservation(
+                        call_id=call.call_id,
+                        tool_name=call.name,
+                        arguments_digest=digest,
+                        status="blocked",
+                        error_type="invalid_arguments",
+                        limitations=[str(exc)[:300]],
+                        origin=definition.origin,
+                        server_id=definition.metadata.get("server_id"),
+                        remote_tool_name=definition.metadata.get("remote_name"),
+                    )
+                )
+                continue
+            audit_tags: list[str] = []
+            if definition.privacy == "external_public":
+                if agent_input is None or intent is None or privacy_guard is None:
+                    observations.append(
+                        ToolObservation(
+                            call_id=call.call_id,
+                            tool_name=call.name,
+                            arguments_digest=digest,
+                            status="blocked",
+                            error_type="external_privacy_context_missing",
+                            limitations=["external_privacy_gate_unavailable"],
+                            origin=definition.origin,
+                            server_id=definition.metadata.get("server_id"),
+                            remote_tool_name=definition.metadata.get("remote_name"),
+                        )
+                    )
+                    continue
+                decision = privacy_guard.authorize(
+                    capability=definition.capability,
+                    arguments=arguments,
+                    agent_input=agent_input,
+                    intent=intent,
+                )
+                audit_tags = decision.audit_tags
+                if not decision.allowed:
+                    observations.append(
+                        ToolObservation(
+                            call_id=call.call_id,
+                            tool_name=call.name,
+                            arguments_digest=digest,
+                            status="blocked",
+                            error_type="privacy_blocked",
+                            limitations=["external_query_blocked_by_privacy_policy"],
+                            origin=definition.origin,
+                            server_id=definition.metadata.get("server_id"),
+                            remote_tool_name=definition.metadata.get("remote_name"),
+                            audit_tags=audit_tags,
+                        )
+                    )
+                    continue
+                arguments = decision.arguments
+            started = time.perf_counter()
+            try:
+                result = self._sanitize(definition.handler(**arguments))
+                elapsed = round((time.perf_counter() - started) * 1000)
+                status = "timeout" if elapsed > definition.timeout_seconds * 1000 else "ok"
+                observation = ToolObservation(
+                    call_id=call.call_id,
+                    tool_name=call.name,
+                    arguments_digest=digest,
+                    status=status,
+                    result=result,
+                    evidence_ids=[self._evidence_id(call.name, digest, result)],
+                    fresh=(not bool(result.get("stale"))) if isinstance(result, dict) and "stale" in result else None,
+                    limitations=["tool_timeout_budget_exceeded"] if status == "timeout" else [],
+                    elapsed_ms=elapsed,
+                    origin=definition.origin,
+                    server_id=definition.metadata.get("server_id"),
+                    remote_tool_name=definition.metadata.get("remote_name"),
+                    audit_tags=audit_tags,
+                )
+            except Exception as exc:
+                elapsed = round((time.perf_counter() - started) * 1000)
+                stable_error = str(
+                    getattr(exc, "kind", None)
+                    or ("timeout" if isinstance(exc, TimeoutError) else type(exc).__name__)
+                )
+                timed_out = stable_error == "timeout"
+                if definition.privacy == "external_public":
+                    limitation = f"external_tool_failure:{stable_error}"
+                else:
+                    limitation = str(exc)[:300]
+                observation = ToolObservation(
+                    call_id=call.call_id,
+                    tool_name=call.name,
+                    arguments_digest=digest,
+                    status="timeout" if timed_out else "error",
+                    error_type=stable_error,
+                    limitations=[limitation],
+                    elapsed_ms=elapsed,
+                    origin=definition.origin,
+                    server_id=definition.metadata.get("server_id"),
+                    remote_tool_name=definition.metadata.get("remote_name"),
+                    audit_tags=audit_tags,
+                )
+            observations.append(observation)
+        return observations
 
 
 class HealthDeskTools:
@@ -81,6 +406,12 @@ class HealthDeskTools:
         self.repository = repository
         self.knowledge = knowledge
         self.wellness = wellness or WellnessForecastService(repository)
+        self.health_summary = HealthSummaryService(repository)
+        self.profile_graph_projector = ProfileGraphProjector(repository)
+        self.profile_graph_query = ProfileGraphQueryService(
+            repository, self.profile_graph_projector
+        )
+        self._agent_context = threading.local()
         self.registry = registry or ToolRegistry()
         self._registration_disposers: list[Callable[[], None]] = []
         defaults = {
@@ -113,6 +444,7 @@ class HealthDeskTools:
                 "get_wellness_forecast",
                 "基于最近融合窗口返回肌肉骨骼、视觉、热舒适、生理负荷和综合休息优先级；数据不足时明确返回 unknown。",
                 self.get_wellness_forecast,
+                WellnessForecastArguments,
             ),
             "get_reminder_policy": ToolDefinition(
                 "get_reminder_policy",
@@ -123,41 +455,77 @@ class HealthDeskTools:
                 "set_reminder_policy",
                 "以结构化参数更新工作状态定时活动提醒；修改会持久化并同步到桌宠。",
                 self.set_reminder_policy,
+                ReminderPolicyArguments,
+                "side_effect",
             ),
             "query_metric_history": ToolDefinition(
                 "query_metric_history",
                 "查询心率、RMSSD、温度、湿度、坐姿评分或离屏距离的短期结构化历史。",
                 self.query_metric_history,
+                MetricHistoryArguments,
+            ),
+            "query_health_summary": ToolDefinition(
+                "query_health_summary",
+                "按日、周或月读取有界健康趋势、数据覆盖率、质量和提醒记录；不返回完整原始事件。",
+                self.query_health_summary,
+                HealthSummaryArguments,
+            ),
+            "query_profile_graph": ToolDefinition(
+                "query_profile_graph",
+                "按需查询当前用户已确认的偏好、经历、健康约束及其有限关系路径。",
+                self.query_profile_graph,
+                ProfileGraphQueryArguments,
+                "read_only",
+                8.0,
+                "structured_local",
             ),
             "analyze_current_health": ToolDefinition(
                 "analyze_current_health",
                 "基于本地阈值汇总当前办公健康状态，并生成安全的小灵动作。",
                 self.analyze_current_health,
+                CurrentHealthArguments,
             ),
             "search_health_knowledge": ToolDefinition(
                 "search_health_knowledge",
                 "检索本地权威健康、环境、身体活动、心理健康和 Polar/BLE 协议资料，返回带页码的证据。",
                 self.search_health_knowledge,
+                KnowledgeSearchArguments,
             ),
             "search_visual_knowledge": ToolDefinition(
                 "search_visual_knowledge",
                 "独立检索知识库构建期提取的图片、表格和图表资产，返回页码、相邻文本和处理状态；不读取摄像头帧。",
                 self.search_visual_knowledge,
+                VisualSearchArguments,
+                "read_only",
+                12.0,
+                "knowledge_asset",
             ),
             "describe_document_image": ToolDefinition(
                 "describe_document_image",
                 "对已检索到的 1～3 张文档图片做隐私门控的视觉描述；仅在明确启用远程视觉处理时调用模型 API。",
                 self.describe_document_image,
+                VisualDescribeArguments,
+                "read_only",
+                20.0,
+                "knowledge_asset",
             ),
             "answer_chart_question": ToolDefinition(
                 "answer_chart_question",
                 "对已检索到的图表识别标题、图例、坐标轴、单位、系列和趋势；精确曲线数值仍要求 OCR 与坐标标定。",
                 self.answer_chart_question,
+                ChartQuestionArguments,
+                "read_only",
+                20.0,
+                "knowledge_asset",
             ),
             "calibrate_chart_coordinates": ToolDefinition(
                 "calibrate_chart_coordinates",
                 "对已检索到的单张文档折线图做本地带框 OCR、线性坐标轴标定和 OpenCV 曲线取点；质量门控不通过时不返回数值。",
                 self.calibrate_chart_coordinates,
+                ChartCalibrationArguments,
+                "read_only",
+                20.0,
+                "knowledge_asset",
             ),
         }
         if install_defaults:
@@ -169,8 +537,11 @@ class HealthDeskTools:
                     self._registration_disposers.pop()()
                 raise
 
-    def definitions(self) -> list[dict[str, str]]:
+    def definitions(self) -> list[dict[str, Any]]:
         return self.registry.definitions()
+
+    def planner_definitions(self) -> list[dict[str, Any]]:
+        return self.registry.manifests()
 
     def call(self, name: str, **arguments: Any) -> Any:
         return self.registry.call(name, **arguments)
@@ -180,6 +551,28 @@ class HealthDeskTools:
 
         while self._registration_disposers:
             self._registration_disposers.pop()()
+
+    def query_profile_graph(
+        self,
+        query: str,
+        depth: int = 2,
+        node_limit: int = 80,
+        edge_limit: int = 160,
+    ) -> dict[str, Any]:
+        user_id = str(getattr(self._agent_context, "user_id", "local-user"))
+        return self.profile_graph_query.query(
+            user_id,
+            query,
+            depth=depth,
+            node_limit=node_limit,
+            edge_limit=edge_limit,
+        ).model_dump(mode="json")
+
+    def set_active_user(self, user_id: str | None) -> None:
+        if user_id:
+            self._agent_context.user_id = str(user_id)
+        elif hasattr(self._agent_context, "user_id"):
+            del self._agent_context.user_id
 
     @staticmethod
     def _age_seconds(feature: dict[str, Any] | None) -> float | None:
@@ -205,8 +598,8 @@ class HealthDeskTools:
         ppg = self._decorate(
             self.repository.latest("ppg_vital"), thresholds.ppg_stale_after_sec
         )
-        environment = self._decorate(
-            self.repository.latest("environment"), thresholds.environment_stale_after_sec
+        environment = describe_environment_freshness(
+            self.repository.latest("environment"), thresholds
         )
         posture = self._decorate(
             self.repository.latest("posture"), thresholds.posture_stale_after_sec
@@ -269,8 +662,8 @@ class HealthDeskTools:
 
     def get_environment_state(self) -> dict[str, Any]:
         thresholds = self.repository.get_thresholds()
-        value = self._decorate(
-            self.repository.latest("environment"), thresholds.environment_stale_after_sec
+        value = describe_environment_freshness(
+            self.repository.latest("environment"), thresholds
         )
         comfort = "unknown"
         reasons: list[str] = []
@@ -346,7 +739,12 @@ class HealthDeskTools:
         sensors = []
         for sensor_kind in ("ppg_vital", "environment", "posture"):
             feature = by_kind.get(sensor_kind)
-            decorated = self._decorate(feature, stale_map[sensor_kind])
+            decorated = (
+                describe_environment_freshness(feature, thresholds)
+                if sensor_kind == "environment"
+                else self._decorate(feature, stale_map[sensor_kind])
+            )
+            measurement_mode = decorated.get("measurement_mode") if decorated else None
             sensors.append(
                 {
                     "sensor_kind": sensor_kind,
@@ -354,7 +752,13 @@ class HealthDeskTools:
                     "sensor_id": feature["sensor_id"] if feature else None,
                     "observed_at": feature["observed_at"] if feature else None,
                     "age_seconds": decorated["age_seconds"] if decorated else None,
-                    "connected": bool(decorated and not decorated["stale"]),
+                    "connected": bool(
+                        decorated
+                        and not decorated["stale"]
+                        and measurement_mode != "point_measurement"
+                    ),
+                    "available_as_context": bool(decorated and not decorated["stale"]),
+                    "measurement_mode": measurement_mode,
                     "quality": feature["quality"] if feature else "unknown",
                     "confidence": feature["confidence"] if feature else 0.0,
                 }
@@ -407,6 +811,19 @@ class HealthDeskTools:
         self, metric: str, hours: float = 1.0, limit: int = 300
     ) -> list[dict[str, Any]]:
         return self.repository.metric_history(metric, hours, limit)
+
+    def query_health_summary(
+        self,
+        period: str = "day",
+        anchor_date: date | None = None,
+        metrics: list[MetricName] | None = None,
+    ) -> dict[str, Any]:
+        query = HealthSummaryQuery(
+            period=period,
+            anchor_date=anchor_date,
+            metrics=metrics or [],
+        )
+        return self.health_summary.query(query).model_dump(mode="json")
 
     def search_health_knowledge(
         self,
@@ -702,7 +1119,11 @@ class HealthDeskTools:
                         risk_tags.append("humidity_high")
                         recommendations.append("湿度偏高，可通风或除湿改善体感。")
                         priority, emotion, animation = max(priority, 2), "concerned", "wave"
-                summary_parts.append("环境" + "，".join(values) if values else "环境传感器在线")
+                environment_text = "环境" + "，".join(values) if values else "环境传感器在线"
+                if environment.get("measurement_mode") == "point_measurement":
+                    measured_at = environment.get("measured_at") or environment.get("observed_at")
+                    environment_text += f"（点测，测量时间 {measured_at}，非实时连续数据）"
+                summary_parts.append(environment_text)
 
         posture = snapshot["posture"]
         if "posture" in selected:

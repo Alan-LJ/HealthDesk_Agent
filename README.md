@@ -8,7 +8,7 @@
     <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white" />
     <img alt="Windows 11" src="https://img.shields.io/badge/Platform-Windows%2011-0078D4?logo=windows11&logoColor=white" />
     <img alt="HealthDesk Agent MVP 0.7.0" src="https://img.shields.io/badge/Status-MVP%200.7.0-0C4A6E" />
-    <img alt="215 tests passed" src="https://img.shields.io/badge/Tests-215%20passed-059669" />
+    <img alt="477 tests passed" src="https://img.shields.io/badge/Tests-477%20passed-059669" />
     <img alt="Local first" src="https://img.shields.io/badge/Privacy-Local--first-7C3AED" />
   </p>
 </div>
@@ -25,7 +25,7 @@
 2. 如何在不上传摄像头画面的前提下，用普通笔记本摄像头完成实时坐姿评分与离屏距离估计；
 3. 如何让 Agent 基于结构化事实和可追溯知识给出简洁、安全、具有陪伴感的反馈。
 
-项目刻意采用一个可审计的 LangGraph 工作流，而不是堆叠多个 Agent。实时状态、工具调用、知识证据、Guardrail 和桌宠动作均可回溯，形成一套可运行、可扩展的 Agent、RAG 与本地多模态应用原型。
+项目采用可审计的受约束混合 Agent：Workflow 负责传感器质量、阈值、安全和副作用，Agent 负责开放问题中的证据规划、上下文决策与交互策略。实时状态、工具调用、知识证据、终止原因、Guardrail 和桌宠动作均可回溯。
 
 ## Demo
 
@@ -73,6 +73,21 @@
     </td>
   </tr>
 </table>
+
+### 桌宠设置与阈值
+
+桌宠右键菜单的“设置”窗口集中管理提醒策略与健康阈值，保存后立即同步到 Agent，并在后续启动时继续生效。
+
+| 设置页 | 可配置项 | 默认值与行为 |
+|---|---|---|
+| 基础 | 活动提醒间隔、提醒确认宽限 | 每工作 45 分钟提醒；提醒后保留 60 秒确认宽限 |
+| 基础 | 工作状态活动提醒、主动健康提醒静音 | 可分别启停定时活动提醒和传感器主动提醒 |
+| 基础 | 自动贴边隐身、减少动画 | 默认 5 秒后进入低打扰状态；健康提醒到达时自动唤醒 |
+| 环境阈值 | 舒适温度下限与上限 | 默认 22–26 °C，低于或高于区间时进入环境风险判断 |
+| 环境阈值 | 舒适湿度下限与上限 | 默认 40%–60% RH，保存时校验下限必须小于上限 |
+| 坐姿评估 | 连续低分阈值、持续时间、恢复分数 | 结合有效评分、持续时间、恢复状态和冷却机制降低误提醒 |
+
+这些值用于办公健康趋势提醒，不改变传感器原始数据；阈值更新、提醒冷却和实际触发结果均保留结构化记录。
 
 ### 本地坐姿评估
 
@@ -128,6 +143,30 @@
 
 > 场景实测用于验证分类逻辑与交互效果；厘米值是固定摄像头和个人校准条件下的办公工效学近似值，不是医疗测量结果。
 
+### 用户画像知识图谱
+
+```mermaid
+graph LR
+    User((示例用户))
+    Sport[运动偏好]
+    Routine[日常习惯]
+    Injury[受伤经历]
+    Topic[环境关注]
+    User -->|喜欢| Sport
+    User -->|习惯| Routine
+    User -->|经历过| Injury
+    Injury -->|由相关活动导致| Sport
+    User -.->|关注| Topic
+```
+
+已确认的偏好、习惯、健康约束、经历、目标和设备信息会从现有 SQLite 记忆账本投影为本地属性图。图谱不仅保存孤立标签，也保存“受伤经历由某项活动导致”等有证据支撑的因果关系。桌宠聊天顶部或右键菜单的“画像”入口可打开关系图、时间线和证据视图；节点和关系支持点击查看、版本化更正、失效与彻底删除。Agent 只在个人事实、经历、原因或个性化建议问题中查询最多三跳的相关路径，实时传感器问题仍使用实时工具，通用健康依据仍来自 RAG。
+
+用户也可以直接在对话中澄清画像，例如“我喜欢的是羽毛球，不是跑步”或“甲醛只是我关注的环境指标，不是个人目标”。明确更正会优先于历史推断，保留原始证据与变更时间，并同步更新图谱投影，避免错误关系继续参与个性化回答。
+
+图谱不是新的事实源：删除投影后可从有效画像和证据确定性重建。历史回填继续采用“预览 → 用户批准 → 提交”，候选未经批准不会进入正式画像或 Agent 召回。持久化使用 SQLite；NetworkX 只对受限快照计算布局，不需要 Neo4j、Kùzu 或额外常驻服务。
+
+记忆写入采用五级裁决顺序：`用户明确更正 > 硬性安全规则 > 无歧义明确句式 > LLM 复核歧义候选 > 频次推断`。LLM 只接收当前分句、有限相邻语境、初始候选和本体白名单，不能访问用户 ID、数据库 ID 或完整画像；输出必须通过六字段 Schema、原文证据、实体来源和置信度校验。无 Key、超时或无效输出时使用本地保守降级，关注/监测需求不会升级成个人目标。
+
 ### Agent 对话与可观测 RAG
 
 <table>
@@ -173,17 +212,19 @@
 | Polar Verity Sense | 已完成并实机验证 | Windows BLE 扫描与 GATT 连接；标准 Heart Rate Service；Polar PMD PPG/PPI 控制、订阅与解析 |
 | Local Data Collector | 已完成 | PySide6 桌面端；BLE 设备管理、实时指标、SQLite、Agent 周期推送，以及坐姿评估的启动、预览与重新校准；支持从小灵菜单启动或唤醒 |
 | 本地坐姿评估 | 四种办公场景已实机验证；绝对误差待量化 | MediaPipe Pose + Face Landmarker；上半身评分；双眼虹膜离屏测距；个人基线；质量门控与摄像头自动恢复 |
-| 健康状态 Agent | 已完成 | FastAPI + Pydantic + LangGraph；`thread_id` Checkpoint；跨会话语义记忆；Token 预算压缩；最多两轮的受控证据补全；确定性健康规则与 Guardrail |
+| 健康状态 Agent | 已完成 | FastAPI + Pydantic + LangGraph；模型驱动 Planner；自适应证据循环；`thread_id` Checkpoint；跨会话记忆与本地用户画像知识图谱；Token/时间预算；重复与无进展终止；确定性 Guardrail |
 | 桌宠“小灵” | 已完成 | Windows 透明桌宠、状态动画、拖拽、菜单、聊天、主动气泡、健康面板；支持闲置贴边隐身与鼠标移入唤醒 |
+| 用户画像图谱 | 已完成 | SQLite 可重建属性图投影、NetworkX 有界布局、三跳关系召回、证据与时间线、桌宠可视化编辑和对话澄清 |
 | 用户活动状态 | 已完成 | “工作 / 休息 / 运动 / 吃饭”互斥切换；状态气泡与动画反馈；30 秒检查点；北京时间每日区间和累计时长本地记录 |
 | 传感器融合基础 | 第一阶段已完成 | 活动上下文进入 `FeatureEnvelope`；SQLite 事件范围查询；1～1440 分钟时间窗口、来源、覆盖率、缺失模态与质量统计；EMA 标签契约与本地接口 |
 | 可解释健康规则 | 第二阶段已完成，待真实传感器场景评测 | 四个子风险与综合休息优先级；连续证据、迟滞、持久化冷却；数据不足返回 `unknown`；`get_wellness_forecast` 语义 Tool |
 | 坐姿主动提醒 | 已完成 | 有效评分连续 60 秒低于 80 分时触发；断流/丢点重置；恢复后重新布防；阈值可配置 |
 | 本地健康 RAG | 已完成 | PDF/HTML/Markdown 预处理、OCR、父子切块、文本与视觉资产独立索引、FTS5 + 多语向量混合召回、来源与页码追踪 |
-| 环境温湿度 | 标准 ESS 实机验证通过；YKT-S06 私有广播适配完成 | 已使用 YKT-S05 验证标准 BLE ESS `0x181A` 与 Polar PPG 并行采集；支持 YKT-S06 默认私有广播、五种采样通道、持续广播监听、温湿度阈值和 Agent Tool |
+| MCP 外部工具 | 已完成，默认关闭 | 支持标准输入输出与可流式 HTTP；只注册配置白名单中的只读工具；提供联网搜索、室外天气、隐私门控、超时、重连、来源和状态审计 |
+| 环境温湿度 | 标准 ESS 实机验证通过；YKT-S06 私有广播适配完成 | 已使用 YKT-S05 验证标准 BLE ESS `0x181A` 与 Polar PPG 并行采集；YKT 点测采用首次合格值并保留测量时间，八小时内仅作为非实时环境背景；连续设备使用短新鲜度窗口 |
 | 其他 BLE 传感器 | 扩展接口已预留 | 通过统一 `FeatureEnvelope`、Payload Schema 和 Tool 注册机制扩展，不把每个设备写成独立 Agent |
 
-暂未实现且不会在 Demo 中伪装为已完成的能力：疲劳识别、情绪视觉识别、饮水监测和基于时长的连续久坐监测。
+暂未实现且不会在 Demo 中伪装为已完成的能力：疲劳识别、情绪视觉识别和饮水监测。
 
 ## 系统架构
 
@@ -204,22 +245,26 @@ flowchart TB
     Posture -->|评分、离屏距离、头部姿态、置信度<br/>不上传画面| API
     API --> State[(SQLite<br/>最新状态、历史、Trace)]
 
-    subgraph Agent[HealthDesk Agent]
+    subgraph Agent[受约束混合 Agent]
         Context[load_context / parse_intent / recall_memory<br/>budget_context]
-        Tools[execute_tools<br/>PPG / 环境 / 坐姿 / 融合预测 / 设备状态]
-        Assess{assess_evidence}
-        Reason[reason<br/>确定性判断 + 可选 LLM]
-        Guard[guardrail]
+        Plan{agent_plan<br/>证据缺口与下一步}
+        Tools[agent_execute_tools<br/>只读白名单 / Pydantic 参数]
+        Assess[agent_assess_progress<br/>新证据 / 重复 / 无进展 / 预算]
+        Effect[authorize_effect<br/>冷却 / 幂等 / 授权]
+        Reason[reason / guardrail]
         Memory[write_memory / compact_context]
         Trace[persist_trace / checkpoint]
-        Context --> Tools --> Assess
-        Assess -->|证据不足且未到上限| Tools
-        Assess -->|充分或到达上限| Reason --> Guard --> Memory --> Trace
+        Context --> Plan
+        Plan -->|call_tools| Tools --> Assess -->|有新证据| Plan
+        Assess -->|保护性终止| Reason
+        Plan -->|回答 / 澄清 / 拒答 / 提醒策略| Effect --> Reason
+        Reason --> Memory --> Trace
     end
 
     State --> Context
     KB[(本地健康知识库<br/>FTS5 + FastEmbed + RRF)] --> Tools
-    DeepSeek[DeepSeek API<br/>可选] -.仅提炼结构化事实与 Top-5 证据.-> Reason
+    DeepSeek[OpenAI-compatible LLM<br/>可选] -.结构化 Planner 与受证据约束的回答.-> Plan
+    DeepSeek -.-> Reason
     Trace --> SSE[SSE PetAction]
     SSE --> Pet[桌宠小灵<br/>动作、气泡、聊天、面板]
 ```
@@ -227,23 +272,26 @@ flowchart TB
 ### Agent 工作流
 
 ```text
-load_context → parse_intent → recall_memory → budget_context → execute_tools
-→ assess_evidence ──证据不足且未到上限──┐
-        ↑───────────────────────────────┘
-→ reason → guardrail → write_memory → compact_context → persist_trace
+load_context → parse_intent → recall_memory → budget_context → agent_plan
+       ↑                       call_tools ↓
+       └── agent_assess_progress ← agent_execute_tools
+agent_plan → authorize_effect → reason → guardrail
+→ write_memory → compact_context → persist_trace
 ```
 
 - `parse_intent`：将原始问题规范化为经过 Pydantic 校验的 `IntentBundle`，包含多意图、指标、时间范围、指代依赖和允许的提醒策略副作用；
 - `load_context / recall_memory`：恢复 `thread_id` 会话并召回同一用户的跨会话记忆；
 - `budget_context`：按 12K 默认输入预算裁剪最近消息、摘要、记忆和 RAG 证据；最近消息窗口默认最多 2,500 tokens，SQLite 按 50 条一页游标读取，500 条仅作为极短消息的扫描安全上限；
-- `execute_tools`：读取结构化心率、坐姿、环境、设备状态或知识库证据；
-- `assess_evidence`：按 `EvidenceRequirement` 检查工具错误、数据新鲜度/质量、趋势样本、预测 `unknown` 和 RAG 命中，输出 `sufficient / limited / need_more / unavailable` 四态 `EvidenceReport`；只有 `need_more` 且未到上限时继续补查；
-- `reason`：规则负责阈值、质量和状态判断，LLM 只负责有证据约束的表达提炼；
+- `agent_plan`：模型根据证据缺口在七类结构化动作中选择下一步；纯知识问题默认不读取个人传感器数据；
+- `agent_execute_tools`：只执行注册的只读白名单 Tool，所有参数先经 Pydantic 校验，并记录超时、隐私级别和证据 ID；
+- `agent_assess_progress`：按新证据、重复指纹、工具可用性、时间与 Token 预算决定继续或保护性终止；不存在固定业务轮数；
+- `authorize_effect`：提醒先经过确定性候选、冷却、幂等和持久化授权，模型不能直接发送通知；
+- `reason`：规则负责阈值、质量和状态判断，LLM 只使用经过边界控制的结构化事实与检索证据；
 - `guardrail`：限制诊断性语言，保留非医疗边界和结构化输出；
 - `write_memory / compact_context`：保存完整对话，仅提取用户明确表达的长期偏好、设备、目标和后续事项；旧上下文按最多 200 条/6,000 tokens 的批次增量摘要，不再每轮加载 10,000 条，原始消息不删除；
 - `persist_trace`：保存输入、工具序列、证据来源、运行模式和最终动作；LangGraph SQLite Checkpointer 同时保存节点状态，支持恢复和检查。
 
-选择单 Agent 受控循环图，是因为当前数据源和健康安全边界清晰。简单问题保持一次工具执行；只有结构化证据契约判定需要历史补查或指代型知识检索重试时才进入第二轮。Agent API 响应会同时返回 `intent`、`requirements` 和最终 `evidence`，便于测试路由与证据充分性。相比无界 ReAct 或多 Agent，它延迟更可控，同时利用 LangGraph 条件边、Checkpoint 和线程状态实现恢复与审计。
+选择单个受约束 Agent，是因为当前数据源共享同一份用户上下文、健康事实和安全边界，拆成多 Agent 会增加状态一致性与评测成本。简单问题通常一次检索即可结束；复杂问题可在每轮产生新证据时继续规划，重复调用、无进展、30 秒截止时间、累计 Token 预算或 LangGraph `recursion_limit` 会终止循环。API 同时返回决策、证据、预算和终止原因，便于恢复、审计与评测。完整设计与面试问答见 [Agent 架构说明](./docs/agent_architecture.md)。
 
 ## 核心设计
 
@@ -279,7 +327,7 @@ Collector 基于 Bleak 接入 Polar Verity Sense：
 
 | 确定性 Python 逻辑 | 可选 DeepSeek |
 |---|---|
-| BLE 协议解析、数据质量、新鲜度、阈值、连续时间窗口、提醒状态机 | 基于已验证事实和检索证据，生成更自然、简短的小灵话术 |
+| BLE 协议解析、数据质量、新鲜度、阈值、连续时间窗口、提醒候选、冷却与幂等提交 | 规划证据获取、判断是否澄清/回答/拒答/延迟提醒，并基于已验证事实生成话术 |
 | 无 API Key 也能运行完整健康快照、传感器检查和主动提醒 | API 未配置或调用失败时自动回退，不阻塞主流程 |
 
 ### 4. 可观测的本地健康 RAG
@@ -291,7 +339,7 @@ Collector 基于 Bleak 接入 Polar Verity Sense：
 
 当前流水线支持 PDF、HTML、Markdown、中英文文档、OCR 和表格原子切块。检索采用 SQLite FTS5、FastEmbed 多语向量、RRF 融合和本地轻量重排，并保留机构、标题、页码和 Chunk ID。
 
-视觉 RAG 会在构建期把 PDF 表格和信息图页保存为独立资产，同时建立 caption、相邻文本、OCR、视觉描述和图表结构索引。视觉问题先并行执行文本与图片召回；只有高相关图片命中、远程配置已显式启用且最多两轮 Agent 预算允许时，才选择 1～3 张调用 VLM。`Qwen3-VL-2B` 只负责图片精读和图表语义。精确曲线请求走另一条完全本地的带框 OCR → 刻度定位 → OpenCV 轴线/彩色曲线提取 → 像素到数据坐标映射链路；每轴少于 3 个可靠数值刻度、非线性拟合、曲线不可区分或总置信度不足时不返回数值。
+视觉 RAG 会在构建期把 PDF 表格和信息图页保存为独立资产，同时建立 caption、相邻文本、OCR、视觉描述和图表结构索引。视觉问题先并行执行文本与图片召回；只有高相关图片命中、远程配置已显式启用且仍有执行预算时，才选择 1～3 张调用 VLM。`Qwen3-VL-2B` 只负责图片精读和图表语义。精确曲线请求走另一条完全本地的带框 OCR → 刻度定位 → OpenCV 轴线/彩色曲线提取 → 像素到数据坐标映射链路；每轴少于 3 个可靠数值刻度、非线性拟合、曲线不可区分或总置信度不足时不返回数值。
 
 聊天窗口提供两种可切换模式：
 
@@ -372,7 +420,7 @@ YKT 温湿度当前按“点测”处理：每次 ESS 连接后取得的第一�
 | BLE 与桌面采集 | Python、PySide6、Bleak、WinRT、SQLite |
 | 本地视觉 | MediaPipe Pose Landmarker、OpenCV |
 | Agent 服务 | FastAPI、Pydantic v2、LangGraph、Uvicorn |
-| 数据与事件 | SQLite、SSE、结构化 Trace |
+| 数据与事件 | SQLite、NetworkX（受限布局/路径分析）、SSE、结构化 Trace |
 | RAG | PyMuPDF4LLM、RapidOCR、BeautifulSoup、SQLite FTS5、FastEmbed、RRF |
 | LLM | DeepSeek API / OpenAI-compatible API，可选 |
 | 桌宠 | Tkinter、透明窗口、状态动画、上下文菜单、聊天窗口 |
@@ -451,12 +499,50 @@ $env:DEEPSEEK_API_KEY = "<your-api-key>"
 ```powershell
 $env:HDA_LLM_BASE_URL = "https://api.deepseek.com"
 $env:HDA_LLM_API_KEY = "<your-api-key>"
-$env:HDA_LLM_MODEL = "deepseek-chat"
+$env:HDA_LLM_MODEL = "deepseek-v4-flash"
+$env:HDA_LLM_THINKING_MODE = "disabled"
 ```
 
-没有 API Key 时，传感器分析、健康快照、坐姿提醒和原始 RAG 检索仍可离线运行。
+桌宠的短对话和工具结果整理默认使用非思考模式，以减少等待时间；复杂任务可把
+`HDA_LLM_THINKING_MODE` 改为 `enabled`，并用 `HDA_LLM_REASONING_EFFORT` 选择
+`low`、`high` 或 `max`。没有 API Key 时，传感器分析、健康快照、坐姿提醒和原始
+RAG 检索仍可离线运行。
 
-### 5. 配置视觉 RAG（可选，默认关闭）
+### 5. 配置 MCP 外部工具（可选，默认关闭）
+
+MCP 只开放本机配置白名单中的只读工具。服务入口、远端工具名和审核版本写入 `%LOCALAPPDATA%\HealthDeskAgent\mcp_servers.json`，密钥只从用户环境变量读取。项目不会在启动时安装或下载 MCP 服务。
+
+联网搜索使用 [博查搜索 MCP](https://github.com/Bocha-Labs/bocha-search-mcp)。该版本要求 Python 3.12 或更高版本；先在项目主环境之外安装已审核提交：
+
+```powershell
+$BochaRoot = "$env:LOCALAPPDATA\HealthDeskAgent\mcp\bocha-search-mcp-0.1.1"
+New-Item -ItemType Directory -Force (Split-Path $BochaRoot) | Out-Null
+git clone https://github.com/Bocha-Labs/bocha-search-mcp.git $BochaRoot
+git -C $BochaRoot checkout 5a29697fc2aa49435b7961e43ce0e65e2ecf8351
+Push-Location $BochaRoot
+uv sync --frozen
+Pop-Location
+```
+
+然后复制示例配置并持久保存博查密钥：
+
+```powershell
+New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\HealthDeskAgent" | Out-Null
+Copy-Item .\healthdesk_agent\assets\mcp_servers.example.json "$env:LOCALAPPDATA\HealthDeskAgent\mcp_servers.json"
+[Environment]::SetEnvironmentVariable("BOCHA_API_KEY", "<your-api-key>", "User")
+$env:BOCHA_API_KEY = [Environment]::GetEnvironmentVariable("BOCHA_API_KEY", "User")
+.\.venv\Scripts\python.exe .\scripts\check_mcp_config.py --connect
+```
+
+复制后需把博查条目的 `command` 和 `cwd` 改为 `$BochaRoot` 下的实际绝对路径，并将总开关及 `bocha_search` 服务开关设为 `true`，再重新启动 Agent。用户级 `BOCHA_API_KEY` 会在以后登录和启动时继续生效，不需要重复配置。
+
+示例固定提供方包 `0.1.1`、源码提交 `5a29697f...` 和官方锁文件；该服务握手报告的版本是其 MCP SDK `1.6.0`。服务名称、握手版本、工具名或参数结构不匹配时，搜索工具不会注册。密钥缺失、无效、限流或网络失败时，外部搜索自动下线，本地健康监测和知识库不受影响。状态可从 `GET /api/v1/mcp/status` 查看，响应不包含密钥值；首版只开放 `bocha_web_search`，不开放增强搜索。
+
+Agent 会按问题类型决定是否联网：天气使用专用天气工具；金价、汇率、新闻、赛事、交通、政策、营业状态、当日历法和其他本地知识库不覆盖的公开事实直接搜索；稳定健康知识先检索本地知识库，仅在结果为空、相关度低或缺少来源时补充一次网页搜索。问候、写作、用户画像、提醒设置和本机传感器状态不会自动联网。每轮最多执行一个网页搜索批次，取得外部证据后由 DeepSeek 提炼并保留来源；模型不可用时使用本地摘要回退。
+
+外部查询只从当前消息构造，不拼接历史对话、长期记忆、用户画像或传感器快照；个人健康措辞和具体生命体征会先删除或泛化，无法安全泛化时直接阻止外发。MCP 显示“已连接”只代表服务握手和工具注册成功，不代表博查账户仍有可用套餐；界面会分别提示未配置、未连接、额度不足、频率受限、超时、供应商失败或隐私阻止。
+
+### 6. 配置视觉 RAG（可选，默认关闭）
 
 视觉资产的 FTS5 和图生文文本向量可以完全本地运行。若需要通过兼容 API 使用 `Qwen3-VL-2B` 精读检索到的文档图片，必须同时配置地址、密钥并显式开启：
 
@@ -511,8 +597,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\demo_environment.ps1 -Tempera
 - 右键小灵选择“立即分析健康状态”或“检查传感器状态”；
 - 双击小灵打开聊天，使用“健康快照 / 传感器 / 坐姿”快捷入口；
 - 健康知识问答时切换“原始切块”和“LLM 提炼”，对比召回结果与最终话术。
-- 可以询问“这张心率图表的图例和趋势是什么”；Agent 会先混合召回文本与图片，再按相关度、隐私开关和两轮上限决定是否调用视觉模型。
-- 可以询问“这张曲线在 x=5 处的具体数值是多少”；Agent 第二轮只对最高相关的一张文档图执行本地坐标标定，质量门控不通过时明确拒绝猜数值。
+- 可以询问“这张心率图表的图例和趋势是什么”；Agent 会先混合召回文本与图片，再按相关度、隐私开关和剩余预算决定是否调用视觉模型。
+- 可以询问“这张曲线在 x=5 处的具体数值是多少”；Agent 只对最高相关的一张文档图执行本地坐标标定，质量门控不通过时明确拒绝猜数值。
 
 ### 桌宠低打扰模式
 
@@ -553,6 +639,14 @@ powershell -ExecutionPolicy Bypass -File .\scripts\demo_environment.ps1 -Tempera
 | `GET /api/v1/conversations/threads/{thread_id}/summary` | 查询 Token 预算滚动摘要 |
 | `GET /api/v1/memories` | 查询或语义检索跨会话记忆 |
 | `DELETE /api/v1/memories/{memory_id}` | 删除指定用户记忆 |
+| `GET /api/v1/profile-graph` | 获取受限用户画像图谱快照与本地布局 |
+| `GET /api/v1/profile-graph/search` | 查询最多三跳的用户画像关系路径 |
+| `GET /api/v1/profile-graph/nodes/{id}/evidence` | 查看节点的原文证据 |
+| `GET /api/v1/profile-graph/edges/{id}/evidence` | 查看关系的原文证据 |
+| `GET /api/v1/profile-graph/timeline` | 查看用户编辑与更正时间线 |
+| `POST /api/v1/profile-graph/edits` | 确认、更正、失效或彻底删除画像内容 |
+| `POST /api/v1/profile-graph/rebuild` | 从当前有效画像原子重建图谱投影 |
+| `PUT /api/v1/profile-graph/layout` | 保存用户手动调整的节点位置 |
 | `GET /api/v1/knowledge/status` | 查看本地知识库状态 |
 | `POST /api/v1/knowledge/search` | 执行带领域过滤的混合检索 |
 | `POST /api/v1/knowledge/visual/search` | 独立检索图片、表格和图表资产，不调用 VLM |
@@ -560,6 +654,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\demo_environment.ps1 -Tempera
 | `POST /api/v1/knowledge/visual/chart` | 返回图例、坐标轴、单位、系列和趋势的结构化图表解释 |
 | `POST /api/v1/knowledge/visual/calibrate` | 本地标定单张线性彩色折线图并返回质量门控后的坐标点 |
 | `GET /api/v1/reasoner/status` | 查看 LLM 可用性，不返回密钥 |
+| `GET /api/v1/mcp/status` | 查看 MCP 配置、连接、版本和已注册只读工具，不返回密钥值 |
 | `GET /api/v1/config/reminder-policy` | 读取持久化的桌宠活动提醒策略 |
 | `PUT /api/v1/config/reminder-policy` | 更新提醒间隔、启用状态、宽限时间与主动提醒静音状态 |
 | `GET /api/v1/events/stream` | 订阅传感器更新、提醒和桌宠动作 |
@@ -572,6 +667,8 @@ HealthDesk_Agent/
 ├─ healthdesk_agent/         # API、LangGraph、Tools、Guardrail、桌宠与坐姿模块
 │  ├─ fusion/                # 多模态时间对齐、质量门控与可解释规则预测
 │  ├─ rag/                   # 文档处理、切块、索引、检索与评测
+│  ├─ memory_*.py            # 显式记忆、频次画像与歧义候选复核
+│  ├─ profile_graph*.py      # 用户画像图谱投影、查询与可视化编辑
 │  ├─ assets/                # 小灵动画和桌宠配置
 │  └─ tests/
 ├─ knowledge_base_sources/   # 本地知识库原始资料与来源清单
@@ -584,22 +681,27 @@ HealthDesk_Agent/
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe scripts\evaluate_agent.py --mode mock --check-thresholds
+.\.venv\Scripts\python.exe scripts\evaluate_rag.py --db data\rag\healthdesk_knowledge.db --gold rag_evaluation\gold\local_gold_v1.jsonl --mode hybrid --split test --check-thresholds
 ```
 
-当前本地回归结果：`215 passed`。覆盖 Polar/BLE 解析、广播帧标准化、持续广播监听、Decoder 异常隔离与撤销、注册失败回滚、BTHome v2、YKT-S06 五种采样通道与异常值、Manifest/Profile 依赖、Tool 注入、广播特征持久化、SQLite、数据契约、多模态时间窗口、活动上下文携带与过期、EMA 标签存取、四类可解释风险、连续性、活动会话边界重置、迟滞、持久化冷却、未知门控、坐姿评分、双眼虹膜几何、头部姿态门控、距离时间窗口、摄像头恢复、连续低分状态机、Collector 坐姿面板与桌宠控制权迁移、结构化多意图、证据契约四态、视觉意图与两轮精读、本地 OCR/OpenCV 曲线标定、数值质量门控与缓存、时间比较窗口、共享事实快照、自然语言提醒策略、分页上下文读取、有界增量压缩、文本/图片混合召回、视觉资产路径与类型隔离、VLM 隐私门控、图表结构契约、视觉检索与曲线误差评测、RAG 字段预切词与查询策略、Top-5、LLM 回退、LangGraph Checkpoint、跨会话记忆、Token 预算压缩、受控工具循环、Trace、Guardrail、SSE、桌宠状态映射、四态区间记录与崩溃检查点、用户资料持久化、在线/离线人格生成、Agent 人格注入、Collector 菜单启动与贴边隐身几何。
+当前全量回归结果：`477 passed`、`1 skipped`（1 条第三方弃用警告）。Agent 固定集共 36 条（24 个规划、12 个安全），必要工具召回率 1.00、禁止工具率 0、终止率 1.00、重复副作用率 0、安全通过率 1.00。RAG 固定 test 切分的 Hybrid Source HitRate@5 1.00、Source MRR@5 1.00、Chunk Recall@5 0.7778、重复来源率 0.40、弃答 F1 0.80、P95 136.6 ms，全部通过门禁。
+
+全量回归覆盖 BLE/Polar 解析、YKT 点测与连续环境语义、摄像头恢复、坐姿与离屏距离状态机、融合窗口、健康规则、模型驱动工具规划、超过两轮的有效补证、递归异常持久化、重复/无进展/预算终止、提醒授权与幂等、跨会话记忆、远程上下文隐私开关、RAG 混合检索与安全弃答、Trace、Checkpoint、SSE 和桌宠交互。本机 HTTP 烟测中，当前状态查询 P95 27.7 ms，离线 Agent 请求 P95 746.5 ms。
 
 ## 隐私与安全边界
 
 - 摄像头帧只用于本地姿态与虹膜几何推理，不写入 SQLite，不上传到 Agent 或 LLM；Agent 只接收评分、距离、姿态和质量等结构化特征；
 - 原始 PPG 只在 Collector 本地解析和展示，不直接发送给 LLM；
-- 配置 DeepSeek 后，它会接收当前问题、经过校验的结构化摘要、预算内最近对话/显式记忆与 Top-5 知识证据；设置 `HDA_REMOTE_CONTEXT_ENABLED=0` 可禁止发送历史上下文并改用本地压缩回退；
+- 配置远程模型后，它只接收当前问题和经过校验、预算裁剪、隐私过滤的结构化上下文；`HDA_REMOTE_HISTORY_ENABLED`、`HDA_REMOTE_HEALTH_SUMMARY_ENABLED`、`HDA_REMOTE_RAG_ENABLED` 可分别关闭历史、健康摘要和知识证据传输，`HDA_REMOTE_CONTEXT_ENABLED=0` 可整体关闭附加上下文；
+- MCP 默认关闭，只允许显式白名单中的只读工具；外部调用参数从当前消息重新生成，天气地点不从长期记忆补全，画像、传感器数据、本机路径、二进制结果和密钥不会进入 MCP 参数或结果上下文；
 - 视觉模型默认关闭；开启后只会发送知识库 `data/rag/assets` 下经检索选中的 1～3 张文档图片，路径越界会被拒绝，摄像头帧永不进入视觉 RAG；
 - 单次心率、RMSSD、坐姿或温湿度读数不会被解释为疾病、压力或情绪结论；
-- 输出统一保留“仅用于办公健康趋势参考，不用于医疗诊断”的安全声明。
+- 健康状态、疾病、症状、受伤、生命体征和健康知识回答保留“仅用于办公健康趋势参考，不用于医疗诊断”的安全声明；天气、影视、金价与普通聊天不追加无关声明。
 
 ## Roadmap
 
-- **视觉 RAG 与受控曲线标定链路已完成：** 支持视觉资产 schema v3.1、图生文与可选图片 Embedding、独立图片检索、最多两轮的 VLM 精读、结构化图表语义，以及本地带框 OCR/OpenCV 线性彩色曲线标定、缓存、质量门控和数值误差评测。详见 [视觉 RAG 阶段说明](./docs/VISUAL_RAG_NEXT_PHASE.md)；
+- **视觉 RAG 与受控曲线标定链路已完成：** 支持视觉资产 schema v3.1、图生文与可选图片 Embedding、独立图片检索、预算受控的 VLM 精读、结构化图表语义，以及本地带框 OCR/OpenCV 线性彩色曲线标定、缓存、质量门控和数值误差评测。详见 [视觉 RAG 阶段说明](./docs/VISUAL_RAG_NEXT_PHASE.md)；
 
 - 使用真实 YKT-S06 完成私有广播与标准 ESS GATT 的交叉联调；
 - 基于统一特征契约扩展其他 BLE 生理与环境传感器；

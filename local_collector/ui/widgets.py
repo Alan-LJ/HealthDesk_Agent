@@ -34,11 +34,11 @@ class FunctionWorker(QRunnable):
             except RuntimeError:
                 # The application may have closed while a hardware operation was ending.
                 pass
-            return
-        try:
-            self.signals.result.emit(result)
-        except RuntimeError:
-            pass
+        else:
+            try:
+                self.signals.result.emit(result)
+            except RuntimeError:
+                pass
         finally:
             try:
                 self.signals.finished.emit()

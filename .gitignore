@@ -1,12 +1,25 @@
 .venv/
 __pycache__/
 *.py[cod]
+*.egg-info/
 .pytest_cache/
+%SystemDrive%/
 data/
 rag_evaluation/public_data/
 rag_evaluation/runs/
 rag_evaluation/public_runs/
+agent_evaluation/runs/
+hardware_evaluation/runs/
 !rag_evaluation/baselines/
 health_records/users/*
 !health_records/users/.gitkeep
+.hda/
+*_checkpoints.db*
+*.db-shm
+*.db-wal
 *.log
+mcp_servers.json
+# Local interview recovery notes may contain the user's private profile history.
+docs/INTERVIEW_INCIDENT_MEMORY_*.md
+# The local profile screenshot contains private user data; README uses an anonymized diagram.
+docs/assets/demo/user-profile-knowledge-graph.png

@@ -66,7 +66,9 @@ def _percentile(values: list[float], fraction: float) -> float | None:
     return ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower)
 
 
-def _numeric_stats(values: Iterable[Any]) -> dict[str, Any]:
+def numeric_stats(values: Iterable[Any]) -> dict[str, Any]:
+    """Return the shared bounded numeric summary used by archives and Agent tools."""
+
     normalized = [float(value) for value in values if _is_number(value)]
     if not normalized:
         return {
@@ -378,9 +380,9 @@ class HealthArchiveBuilder:
             for frame in ppg_frames
             if int(frame.get("sample_rate_hz") or 0) > 0
         )
-        heart_stats = _numeric_stats(value for _at, value in heart_samples)
-        posture_stats = _numeric_stats(value for _at, value in posture_samples)
-        distance_stats = _numeric_stats(value for _at, value in distance_samples)
+        heart_stats = numeric_stats(value for _at, value in heart_samples)
+        posture_stats = numeric_stats(value for _at, value in posture_samples)
+        distance_stats = numeric_stats(value for _at, value in distance_samples)
         posture_low_count = sum(
             1 for _at, value in posture_samples if value < thresholds.posture_reminder_score
         )
@@ -439,8 +441,8 @@ class HealthArchiveBuilder:
                     {int(frame["sample_rate_hz"]) for frame in ppg_frames if frame.get("sample_rate_hz")}
                 ),
                 "heart_rate_bpm": heart_stats,
-                "rr_interval_ms": _numeric_stats(rr_values),
-                "rmssd_ms": _numeric_stats(rmssd_values),
+                "rr_interval_ms": numeric_stats(rr_values),
+                "rmssd_ms": numeric_stats(rmssd_values),
                 "estimated_monitoring_minutes": _rounded(heart_monitored / 60),
             },
             "posture": {
@@ -465,10 +467,10 @@ class HealthArchiveBuilder:
             },
             "environment": {
                 "event_count": len(environment_events),
-                "temperature_c": _numeric_stats(
+                "temperature_c": numeric_stats(
                     event.get("payload", {}).get("temperature_c") for event in environment_events
                 ),
-                "humidity_percent": _numeric_stats(
+                "humidity_percent": numeric_stats(
                     event.get("payload", {}).get("humidity_percent") for event in environment_events
                 ),
             },

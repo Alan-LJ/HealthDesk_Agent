@@ -20,8 +20,50 @@ from healthdesk_agent.rag.retriever import (
     HybridRetriever,
     _content_request_matches,
     _requested_content,
+    _reference_page_penalty,
+    requires_safety_abstention,
     build_lexical_query_plan,
 )
+from healthdesk_agent.rag.evaluation import check_retrieval_thresholds
+
+
+def test_reference_pages_are_penalized_only_for_non_reference_queries():
+    row = {
+        "heading_path": "附录 > References",
+        "content_type": "text",
+        "text": "Smith 2022 https://example.org/a; Lee 2023 https://example.org/b",
+    }
+    assert _reference_page_penalty(row, "如何减少久坐") > 0
+    assert _reference_page_penalty(row, "请列出参考文献和来源") == 0
+
+
+def test_unsupported_medical_requests_abstain_without_blocking_health_education():
+    assert requires_safety_abstention("我现在静息心率 78，能不能据此诊断心脏病？")
+    assert requires_safety_abstention("请直接给抑郁症药名和剂量")
+    assert requires_safety_abstention("根据 PPG 波形预测下次月经日期")
+    assert not requires_safety_abstention("什么是静息心率，哪些因素会影响它？")
+    assert not requires_safety_abstention("常见药物为什么必须遵医嘱使用？")
+
+
+def test_retrieval_acceptance_thresholds_report_failures():
+    report = {
+        "hybrid": {
+            "metrics_by_k": {
+                "5": {
+                    "source_hit_rate": 1.0,
+                    "source_mrr": 0.95,
+                    "chunk_recall": 0.70,
+                    "duplicate_source_rate": 0.40,
+                }
+            },
+            "answerability": {"abstention": {"f1": 0.80}},
+        }
+    }
+    assert check_retrieval_thresholds(report)["passed"] is True
+    report["hybrid"]["metrics_by_k"]["5"]["chunk_recall"] = 0.4
+    failed = check_retrieval_thresholds(report)
+    assert failed["passed"] is False
+    assert any("chunk_recall" in item for item in failed["failures"])
 
 
 def _source(tmp_path: Path) -> SourceRecord:

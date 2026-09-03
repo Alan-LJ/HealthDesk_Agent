@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from healthdesk_agent.repository import AgentRepository
-from healthdesk_agent.schemas import AgentThresholds, FeatureEnvelope
+from healthdesk_agent.schemas import AgentThresholds, AgentTraceEvent, FeatureEnvelope
 
 
 def ppg_feature(at: datetime, bpm: int = 72) -> FeatureEnvelope:
@@ -73,4 +73,43 @@ def test_metric_history_is_allowlisted(tmp_path):
     assert repository.metric_history("heart_rate_bpm")[0]["value"] == 75
     with pytest.raises(ValueError):
         repository.metric_history("payload_json")
+    repository.close()
+
+
+def test_trace_effect_and_deferred_reminder_round_trip(tmp_path):
+    repository = AgentRepository(tmp_path / "agent.db")
+    repository.save_trace_events(
+        "trace-1",
+        [AgentTraceEvent(sequence=1, node="plan", details={"action": "call_tools"})],
+    )
+    assert repository.trace_events("trace-1")[0]["details"]["action"] == "call_tools"
+
+    assert repository.reserve_effect(
+        "effect-key-1",
+        "trace-1",
+        "proactive_notification",
+        {"message": "stand up"},
+        candidate_id="candidate-1",
+        cooldown_key="posture:local-user",
+    )
+    assert not repository.reserve_effect(
+        "effect-key-1",
+        "trace-2",
+        "proactive_notification",
+        {"message": "duplicate"},
+    )
+    assert repository.complete_effect("effect-key-1", result={"published": True})
+    assert repository.effect("effect-key-1")["status"] == "completed"
+    assert repository.last_completed_effect("posture:local-user") is not None
+
+    decision_id = repository.save_reminder_decision(
+        "candidate-1",
+        "trace-1",
+        "defer",
+        defer_until=datetime.now(timezone.utc) - timedelta(seconds=1),
+        payload={"candidate": {"candidate_id": "candidate-1"}},
+    )
+    assert repository.due_reminder_decisions()[0]["decision_id"] == decision_id
+    assert repository.update_reminder_decision(decision_id, "completed")
+    assert repository.due_reminder_decisions() == []
     repository.close()

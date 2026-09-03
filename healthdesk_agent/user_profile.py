@@ -215,12 +215,12 @@ def _llm_settings(config: dict[str, Any] | None) -> tuple[str, str, str]:
         or deepseek_key
     )
     base_url = (
-        os.getenv("HDA_LLM_BASE_URL", "").strip()
+        read_environment_variable("HDA_LLM_BASE_URL")
         or str(values.get("base_url") or "").strip()
         or ("https://api.deepseek.com" if deepseek_key else "")
     ).rstrip("/")
     model = (
-        os.getenv("HDA_LLM_MODEL", "").strip()
+        read_environment_variable("HDA_LLM_MODEL")
         or str(values.get("model") or "").strip()
         or ("deepseek-chat" if deepseek_key else "")
     )

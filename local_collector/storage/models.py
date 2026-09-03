@@ -101,6 +101,10 @@ class EnvironmentReading(CollectorModel):
     device_address: str | None = None
     measurement_session_id: str | None = None
     point_measurement_complete: bool = False
+    measurement_mode: Literal[
+        "continuous", "periodic_snapshot", "point_measurement"
+    ] = "continuous"
+    refresh_interval_sec: int | None = Field(default=None, ge=30, le=86400)
     temperature_c: float | None = Field(default=None, ge=-100.0, le=500.0)
     humidity_percent: float | None = Field(default=None, ge=0.0, le=100.0)
     signal_quality: Literal["unknown", "low", "medium", "high"] = "unknown"

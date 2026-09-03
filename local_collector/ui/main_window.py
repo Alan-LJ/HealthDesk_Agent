@@ -200,7 +200,13 @@ def format_packet_line(packet: Any, clock: str) -> str:
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, data_dir: str | Path = "data") -> None:
+    def __init__(
+        self,
+        data_dir: str | Path = "data",
+        *,
+        environment_refresh_sec: int = 600,
+        enable_agent_push: bool = False,
+    ) -> None:
         super().__init__()
         self.data_dir = Path(data_dir).resolve()
         self.posture_config_path = self.data_dir / "desktop_pet" / "config.json"
@@ -214,7 +220,11 @@ class MainWindow(QMainWindow):
         self.storage = SQLiteStorage(self.data_dir / "local_collector.db")
         self.file_store = LocalFileStore(self.data_dir / "received")
         self.aggregator = VitalAggregator()
-        self.environment_aggregator = EnvironmentAggregator()
+        self.environment_refresh_sec = max(30, int(environment_refresh_sec))
+        self.environment_aggregator = EnvironmentAggregator(
+            measurement_mode="periodic_snapshot",
+            refresh_interval_sec=self.environment_refresh_sec,
+        )
         self.bridge = EventBridge()
         self.thread_pool = QThreadPool.globalInstance()
         self._workers: set[FunctionWorker] = set()
@@ -233,6 +243,7 @@ class MainWindow(QMainWindow):
             self.aggregator,
             self.ble_events,
             environment_aggregator=self.environment_aggregator,
+            environment_poll_sec=self.environment_refresh_sec,
         )
         self.file_watcher = BluetoothFileWatcherTransport(self.storage, self.file_store, self.file_events)
         self.serial = BluetoothSerialTransport(self.storage, self.serial_events)
@@ -253,7 +264,7 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(APP_STYLE)
         QTimer.singleShot(0, self._apply_initial_workspace_split)
         QTimer.singleShot(0, self.refresh_ports)
-        if self.agent.enabled_by_environment:
+        if enable_agent_push or self.agent.enabled_by_environment:
             self.push_checkbox.setChecked(True)
         if bool(self.posture_config.get("posture_enabled", False)):
             QTimer.singleShot(1000, self.start_posture_assessment)
@@ -961,9 +972,15 @@ class MainWindow(QMainWindow):
         def connected(_result) -> None:
             self.connect_ble_button.setEnabled(True)
             self.connect_ble_button.setText("连接所选设备")
-            self.ble_status.setText(f"● 已连接 {device['name']}（共 {len(self.ble.connected_devices)} 个）")
+            self.ble_status.setText(
+                f"● 已连接 {device['name']}（共 {len(self.ble.connected_devices)} 个）"
+            )
 
-        worker = self._run_task(lambda: self.ble.connect(device["address"], device["name"]), connected, "BLE 连接失败")
+        worker = self._run_task(
+            lambda: self.ble.connect(device["address"], device["name"]),
+            connected,
+            "BLE 连接失败",
+        )
 
         def restore_connect_button() -> None:
             self.connect_ble_button.setEnabled(True)

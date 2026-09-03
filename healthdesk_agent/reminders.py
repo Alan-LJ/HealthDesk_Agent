@@ -7,11 +7,20 @@ when a user-facing health reminder is warranted.
 
 from __future__ import annotations
 
+import hashlib
 import threading
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from typing import Any
 
-from .schemas import AgentThresholds, FeatureEnvelope
+from .repository import AgentRepository
+from .schemas import (
+    AgentThresholds,
+    FeatureEnvelope,
+    ReminderCandidate,
+    ReminderPolicy,
+    RiskForecast,
+)
 from .user_profile import DEFAULT_PET_NAME, normalize_pet_name
 
 
@@ -36,6 +45,58 @@ class HealthReminderTrigger:
             "再生成一句简洁、温和、不作医疗诊断的桌宠坐姿提醒。"
             f"检索主题：{self.knowledge_query}。"
         )
+
+    def to_candidate(self, user_id: str = "local-user") -> ReminderCandidate:
+        evidence = {
+            "sensor_kind": self.sensor_kind,
+            "sensor_id": self.sensor_id,
+            "value": self.value,
+            "threshold": self.threshold,
+            "duration_sec": self.duration_sec,
+            "required_duration_sec": self.required_duration_sec,
+        }
+        return make_candidate(
+            kind="posture_low_sustained",
+            reason=self.reason,
+            user_id=user_id,
+            observed_at=self.observed_at,
+            source_id=self.sensor_id,
+            evidence=evidence,
+            knowledge_query=self.knowledge_query,
+            knowledge_domains=list(self.knowledge_domains),
+            priority=3,
+        )
+
+
+def make_candidate(
+    *,
+    kind: str,
+    reason: str,
+    user_id: str,
+    observed_at: datetime,
+    source_id: str,
+    evidence: dict[str, Any],
+    priority: int = 2,
+    knowledge_query: str = "",
+    knowledge_domains: list[str] | None = None,
+    valid_for_sec: int = 1800,
+) -> ReminderCandidate:
+    normalized = observed_at.astimezone(timezone.utc)
+    identity = "|".join((kind, reason, user_id, source_id, normalized.isoformat()))
+    candidate_id = "rc_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:28]
+    return ReminderCandidate(
+        candidate_id=candidate_id,
+        kind=kind,
+        reason=reason,
+        user_id=user_id,
+        observed_at=normalized,
+        expires_at=normalized + timedelta(seconds=max(60, valid_for_sec)),
+        cooldown_key=f"{kind}:{user_id}",
+        priority=priority,
+        evidence=evidence,
+        knowledge_query=knowledge_query,
+        knowledge_domains=knowledge_domains or [],
+    )
 
 
 @dataclass(slots=True)
@@ -149,6 +210,332 @@ class PostureReminderMonitor:
                 self._windows.clear()
             else:
                 self._windows.pop(sensor_id, None)
+
+
+@dataclass(slots=True)
+class _DistanceWindow:
+    too_close_since: datetime | None = None
+    last_observed_at: datetime | None = None
+    samples: int = 0
+    emitted: bool = False
+
+
+class ScreenDistanceReminderMonitor:
+    """Require a continuous calibrated close-screen episode before candidacy."""
+
+    def __init__(self) -> None:
+        self._windows: dict[str, _DistanceWindow] = {}
+        self._lock = threading.RLock()
+
+    def observe(
+        self,
+        feature: FeatureEnvelope,
+        thresholds: AgentThresholds,
+        *,
+        user_id: str = "local-user",
+    ) -> ReminderCandidate | None:
+        if feature.sensor_kind != "posture":
+            return None
+        payload = feature.payload
+        distance = payload.get("screen_distance_cm")
+        valid = bool(
+            feature.quality != "low"
+            and feature.confidence >= 0.4
+            and payload.get("person_detected")
+            and payload.get("screen_distance_calibrated")
+            and payload.get("screen_distance_quality") != "low"
+            and float(payload.get("screen_distance_confidence") or 0.0) >= 0.4
+            and isinstance(distance, (int, float))
+        )
+        threshold = float(thresholds.screen_distance_attention_cm)
+        observed_at = feature.observed_at
+        with self._lock:
+            window = self._windows.setdefault(feature.sensor_id, _DistanceWindow())
+            if window.last_observed_at is not None and observed_at <= window.last_observed_at:
+                return None
+            gap = (
+                (observed_at - window.last_observed_at).total_seconds()
+                if window.last_observed_at is not None
+                else None
+            )
+            if not valid or float(distance) >= threshold:
+                self._windows[feature.sensor_id] = _DistanceWindow(last_observed_at=observed_at)
+                return None
+            if (
+                window.too_close_since is None
+                or gap is None
+                or gap > thresholds.posture_reminder_max_gap_sec
+            ):
+                window.too_close_since = observed_at
+                window.samples = 1
+                window.emitted = False
+            else:
+                window.samples += 1
+            window.last_observed_at = observed_at
+            elapsed = (observed_at - window.too_close_since).total_seconds()
+            if (
+                window.emitted
+                or window.samples < 2
+                or elapsed < thresholds.screen_distance_reminder_duration_sec
+            ):
+                return None
+            window.emitted = True
+            return make_candidate(
+                kind="screen_distance_too_close_sustained",
+                reason="screen_distance_too_close_sustained",
+                user_id=user_id,
+                observed_at=observed_at,
+                source_id=feature.sensor_id,
+                priority=3,
+                evidence={
+                    "sensor_kind": "posture",
+                    "sensor_id": feature.sensor_id,
+                    "screen_distance_cm": float(distance),
+                    "threshold_cm": threshold,
+                    "duration_sec": elapsed,
+                    "required_duration_sec": thresholds.screen_distance_reminder_duration_sec,
+                    "calibrated": True,
+                },
+                knowledge_query="办公用眼 屏幕距离 视疲劳 工效学建议",
+                knowledge_domains=["office_health"],
+            )
+
+
+class ReminderCandidateFactory:
+    """Convert deterministic eligibility facts into unified Agent candidates."""
+
+    def __init__(self) -> None:
+        self.posture = PostureReminderMonitor()
+        self.screen_distance = ScreenDistanceReminderMonitor()
+        self._work_episodes: set[str] = set()
+        self._lock = threading.RLock()
+
+    def observe(
+        self,
+        feature: FeatureEnvelope,
+        thresholds: AgentThresholds,
+        policy: ReminderPolicy,
+    ) -> list[ReminderCandidate]:
+        candidates: list[ReminderCandidate] = []
+        user_id = str(feature.payload.get("user_id") or "local-user")
+        posture = self.posture.observe(feature, thresholds)
+        if posture is not None:
+            candidates.append(posture.to_candidate(user_id))
+        distance = self.screen_distance.observe(feature, thresholds, user_id=user_id)
+        if distance is not None:
+            candidates.append(distance)
+
+        payload = feature.payload
+        if (
+            feature.sensor_kind == "ppg_vital"
+            and feature.quality != "low"
+            and feature.confidence >= 0.4
+        ):
+            heart_rate = payload.get("heart_rate_bpm")
+            if isinstance(heart_rate, (int, float)) and (
+                heart_rate >= thresholds.ppg_attention_high_bpm
+                or heart_rate <= thresholds.ppg_attention_low_bpm
+            ):
+                candidates.append(
+                    make_candidate(
+                        kind="heart_rate_attention",
+                        reason="heart_rate_attention",
+                        user_id=user_id,
+                        observed_at=feature.observed_at,
+                        source_id=feature.sensor_id,
+                        priority=5 if heart_rate >= thresholds.ppg_alert_high_bpm else 3,
+                        evidence={
+                            "sensor_kind": feature.sensor_kind,
+                            "sensor_id": feature.sensor_id,
+                            "heart_rate_bpm": heart_rate,
+                            "quality": feature.quality,
+                            "confidence": feature.confidence,
+                        },
+                        knowledge_query="办公静息场景心率读数偏高或偏低时的安全观察建议",
+                        knowledge_domains=["cardiovascular"],
+                        valid_for_sec=300,
+                    )
+                )
+
+        if (
+            feature.sensor_kind == "environment"
+            and feature.quality != "low"
+            and feature.confidence >= 0.4
+            and (
+                not payload.get("point_measurement_complete")
+                or payload.get("temperature_c") is not None
+                and payload.get("humidity_percent") is not None
+            )
+        ):
+            temperature = payload.get("temperature_c")
+            humidity = payload.get("humidity_percent")
+            abnormal = bool(
+                isinstance(temperature, (int, float))
+                and not thresholds.temperature_low_c
+                <= float(temperature)
+                <= thresholds.temperature_high_c
+                or isinstance(humidity, (int, float))
+                and not thresholds.humidity_low_percent
+                <= float(humidity)
+                <= thresholds.humidity_high_percent
+            )
+            if abnormal:
+                candidates.append(
+                    make_candidate(
+                        kind="environment_attention",
+                        reason="environment_attention",
+                        user_id=user_id,
+                        observed_at=feature.observed_at,
+                        source_id=feature.sensor_id,
+                        evidence={
+                            "sensor_kind": feature.sensor_kind,
+                            "sensor_id": feature.sensor_id,
+                            "temperature_c": temperature,
+                            "humidity_percent": humidity,
+                            "point_measurement": bool(payload.get("point_measurement_complete")),
+                        },
+                        knowledge_query="办公环境温度湿度舒适度调整建议",
+                        knowledge_domains=["environment"],
+                    )
+                )
+
+        if feature.sensor_kind == "activity_context":
+            session_id = str(payload.get("session_id") or feature.sensor_id)
+            episode_key = f"{user_id}:{session_id}:{policy.interval_minutes}"
+            is_due = bool(
+                policy.enabled
+                and payload.get("activity_state") == "work"
+                and payload.get("user_declared")
+                and float(payload.get("continuous_work_sec") or 0.0)
+                >= policy.interval_minutes * 60
+            )
+            with self._lock:
+                if payload.get("activity_state") != "work":
+                    self._work_episodes = {
+                        key for key in self._work_episodes if not key.startswith(f"{user_id}:")
+                    }
+                elif is_due and episode_key not in self._work_episodes:
+                    self._work_episodes.add(episode_key)
+                    candidates.append(
+                        make_candidate(
+                            kind="continuous_work",
+                            reason="continuous_work_interval",
+                            user_id=user_id,
+                            observed_at=feature.observed_at,
+                            source_id=session_id,
+                            priority=2,
+                            evidence={
+                                "activity_state": "work",
+                                "user_declared": True,
+                                "continuous_work_sec": payload.get("continuous_work_sec"),
+                                "interval_minutes": policy.interval_minutes,
+                            },
+                            knowledge_query="减少连续工作和久坐的短时活动建议",
+                            knowledge_domains=["office_health"],
+                        )
+                    )
+        return candidates
+
+    @staticmethod
+    def from_forecast(
+        forecast: RiskForecast,
+        *,
+        user_id: str = "local-user",
+    ) -> ReminderCandidate | None:
+        if not forecast.alert_eligible or forecast.break_priority.status != "high":
+            return None
+        return make_candidate(
+            kind="wellness_break_priority",
+            reason="wellness_break_priority_high",
+            user_id=user_id,
+            observed_at=forecast.window_end,
+            source_id=forecast.forecast_id,
+            priority=4,
+            evidence={
+                "forecast_id": forecast.forecast_id,
+                "break_priority": forecast.break_priority.model_dump(mode="json"),
+                "input_quality": forecast.input_quality,
+                "coverage_ratio": forecast.input_coverage_ratio,
+            },
+            knowledge_query="办公健康综合休息和短时活动建议",
+            knowledge_domains=["office_health"],
+        )
+
+
+class DeferredReminderCoordinator:
+    """Load due candidates and discard those that recovered or expired."""
+
+    def __init__(self, repository: AgentRepository) -> None:
+        self.repository = repository
+
+    def due_candidates(self, now: datetime | None = None) -> list[ReminderCandidate]:
+        current = now or datetime.now(timezone.utc)
+        candidates: list[ReminderCandidate] = []
+        for row in self.repository.due_reminder_decisions(current):
+            raw = (row.get("payload") or {}).get("candidate")
+            if not raw:
+                self.repository.update_reminder_decision(row["decision_id"], "expired")
+                continue
+            candidate = ReminderCandidate.model_validate(raw)
+            if current >= candidate.expires_at:
+                self.repository.update_reminder_decision(row["decision_id"], "expired")
+                continue
+            if not self._still_valid(candidate):
+                self.repository.update_reminder_decision(row["decision_id"], "cancelled")
+                continue
+            self.repository.update_reminder_decision(row["decision_id"], "completed")
+            candidates.append(candidate)
+        return candidates
+
+    def _still_valid(self, candidate: ReminderCandidate) -> bool:
+        evidence = candidate.evidence
+        if candidate.kind == "continuous_work":
+            latest = self.repository.latest("activity_context")
+            return bool(
+                latest
+                and latest["payload"].get("activity_state") == "work"
+                and float(latest["payload"].get("continuous_work_sec") or 0.0)
+                >= float(evidence.get("continuous_work_sec") or 0.0)
+            )
+        sensor_kind = str(evidence.get("sensor_kind") or "")
+        latest = self.repository.latest(sensor_kind) if sensor_kind else None
+        if latest is None:
+            return candidate.kind == "wellness_break_priority"
+        payload = latest["payload"]
+        if candidate.kind == "posture_low_sustained":
+            return bool(
+                payload.get("person_detected")
+                and payload.get("calibrated")
+                and float(payload.get("score") or 100) < float(evidence.get("threshold") or 0)
+            )
+        if candidate.kind == "screen_distance_too_close_sustained":
+            return bool(
+                payload.get("screen_distance_calibrated")
+                and float(payload.get("screen_distance_cm") or 999)
+                < float(evidence.get("threshold_cm") or 0)
+            )
+        if candidate.kind == "heart_rate_attention":
+            current = payload.get("heart_rate_bpm")
+            original = evidence.get("heart_rate_bpm")
+            if not isinstance(current, (int, float)) or not isinstance(original, (int, float)):
+                return False
+            thresholds = self.repository.get_thresholds()
+            return bool(
+                current >= thresholds.ppg_attention_high_bpm
+                if original >= thresholds.ppg_attention_high_bpm
+                else current <= thresholds.ppg_attention_low_bpm
+            )
+        if candidate.kind == "environment_attention":
+            thresholds = self.repository.get_thresholds()
+            temperature = payload.get("temperature_c")
+            humidity = payload.get("humidity_percent")
+            return bool(
+                isinstance(temperature, (int, float))
+                and not thresholds.temperature_low_c <= temperature <= thresholds.temperature_high_c
+                or isinstance(humidity, (int, float))
+                and not thresholds.humidity_low_percent <= humidity <= thresholds.humidity_high_percent
+            )
+        return True
 
 
 def compact_posture_message(

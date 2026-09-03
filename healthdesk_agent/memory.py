@@ -20,8 +20,17 @@ from typing import Any, Callable
 
 import numpy as np
 
-from .rag.embeddings import DEFAULT_EMBEDDING_MODEL, FastEmbedder
+from .rag.embeddings import (
+    MEMORY_DEFAULT_EMBEDDING_MODEL,
+    FastEmbedder,
+    memory_embedding_profile,
+)
+from .memory_profile import MemoryProfileService
+from .profile_graph import ProfileGraphProjector, ProfileGraphQueryService
+from .graph_rules import RELATION_LABELS
+from .memory_rules import canonical_entities_for_text, query_aliases
 from .repository import AgentRepository
+from .schemas import MemoryWriteReceipt
 
 
 _CJK_RE = re.compile(r"[\u3400-\u9fff]")
@@ -130,8 +139,12 @@ class ConversationMemoryManager:
         *,
         budget: ContextBudget | None = None,
         embedder: Any | None = None,
+        reasoner: Any | None = None,
+        graph_projector: ProfileGraphProjector | None = None,
+        graph_query: ProfileGraphQueryService | None = None,
     ) -> None:
         self.repository = repository
+        self.log = logging.getLogger(__name__)
         self.budget = budget or ContextBudget.from_environment()
         self._embedder = embedder
         self._embedder_attempted = embedder is not None
@@ -147,7 +160,74 @@ class ConversationMemoryManager:
         self._compaction_batch_tokens = _bounded_environment_int(
             "HDA_CONTEXT_COMPACTION_BATCH_TOKENS", 6_000, 1_000, 20_000
         )
-        self.log = logging.getLogger(__name__)
+        self.graph_projector = graph_projector or ProfileGraphProjector(repository)
+        self.graph_query = graph_query or ProfileGraphQueryService(
+            repository, self.graph_projector
+        )
+        self.profile = MemoryProfileService(
+            repository,
+            reasoner=reasoner,
+            embed_memory=self._embed_memory,
+            project_profile=self.graph_projector.rebuild_user,
+        )
+
+    def _graph_memory_results(
+        self, user_id: str, query: str, *, limit: int
+    ) -> list[dict[str, Any]]:
+        cues = (
+            "画像", "偏好", "喜欢", "习惯", "经历", "受伤", "骨折", "脚伤",
+            "怎么来的", "原因", "适合", "记得", "remember", "preference",
+        )
+        if not canonical_entities_for_text(query) and not any(
+            cue in query.lower() for cue in cues
+        ):
+            return []
+        try:
+            result = self.graph_query.query(user_id, query, depth=3)
+        except Exception as exc:
+            self.log.warning("Profile graph query unavailable; memory fallback active: %s", exc)
+            return []
+        node_map = {node.node_id: node for node in result.snapshot.nodes}
+        edge_map = {edge.edge_id: edge for edge in result.snapshot.edges}
+        values: list[dict[str, Any]] = []
+        now = datetime.now(timezone.utc).isoformat()
+        for path in result.paths[: max(1, min(limit, 5))]:
+            pieces: list[str] = []
+            for index, edge_id in enumerate(path.edge_ids):
+                edge = edge_map.get(edge_id)
+                if edge is None or index + 1 >= len(path.node_ids):
+                    continue
+                source = node_map.get(edge.source_node_id)
+                target = node_map.get(edge.target_node_id)
+                if source is None or target is None:
+                    continue
+                label = RELATION_LABELS.get(edge.relation_type, edge.relation_type)
+                pieces.append(f"{source.label} {label} {target.label}")
+            content = "；".join(pieces)
+            if not content:
+                continue
+            values.append(
+                {
+                    "memory_id": f"graph:{path.path_id}",
+                    "memory_type": "semantic",
+                    "canonical_key": f"profile_graph:{path.path_id}",
+                    "content": content,
+                    "importance": 0.95,
+                    "confidence": min(
+                        (edge_map[item].confidence for item in path.edge_ids if item in edge_map),
+                        default=0.0,
+                    ),
+                    "updated_at": now,
+                    "score": path.score + 0.25,
+                    "relations": [],
+                    "source_kind": "personal_profile",
+                    "graph_path_id": path.path_id,
+                    "graph_node_ids": path.node_ids,
+                    "graph_edge_ids": path.edge_ids,
+                    "evidence_ids": path.evidence_ids,
+                }
+            )
+        return values
 
     def _get_embedder(self) -> Any | None:
         if os.getenv("HDA_MEMORY_DENSE", "1").strip().lower() in {"0", "false", "no"}:
@@ -156,8 +236,12 @@ class ConversationMemoryManager:
             self._embedder_attempted = True
             try:
                 cache = Path(os.getenv("HDA_MEMORY_MODEL_DIR", "data/rag/models"))
+                model_name = os.getenv(
+                    "HDA_MEMORY_EMBEDDING_MODEL",
+                    MEMORY_DEFAULT_EMBEDDING_MODEL,
+                )
                 self._embedder = FastEmbedder(
-                    os.getenv("HDA_MEMORY_EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL),
+                    memory_embedding_profile(model_name),
                     cache,
                 )
             except Exception as exc:  # pragma: no cover - depends on optional model cache
@@ -261,7 +345,7 @@ class ConversationMemoryManager:
             vector = np.asarray(embedder.passages([content])[0], dtype=np.float32)
             self.repository.save_memory_embedding(
                 memory_id,
-                getattr(embedder, "model_name", DEFAULT_EMBEDDING_MODEL),
+                getattr(embedder, "model_name", MEMORY_DEFAULT_EMBEDDING_MODEL),
                 vector,
             )
         except Exception as exc:  # pragma: no cover - defensive optional fallback
@@ -283,33 +367,30 @@ class ConversationMemoryManager:
         message_id: str,
         text: str,
     ) -> list[dict[str, Any]]:
-        """Persist explicit durable statements; never infer diagnoses or emotions."""
+        """Compatibility wrapper around the structured profile pipeline."""
 
-        memories: list[dict[str, Any]] = []
-        for raw in _SENTENCE_RE.split(text):
-            sentence = raw.strip(" \t-，,")
-            lowered = sentence.lower()
-            if len(sentence) < 4 or not any(trigger in lowered for trigger in _MEMORY_TRIGGERS):
-                continue
-            content = sentence[:600]
-            memory_type = self._memory_type(content)
-            canonical_key = hashlib.sha256(
-                re.sub(r"\s+", "", content.lower()).encode("utf-8")
-            ).hexdigest()[:32]
-            importance = 0.9 if any(token in lowered for token in ("请记住", "提醒我", "remember", "remind me")) else 0.7
-            memory = self.repository.upsert_memory(
-                user_id=user_id,
-                memory_type=memory_type,
-                canonical_key=canonical_key,
-                content=content,
-                importance=importance,
-                confidence=1.0,
-                source_thread_id=thread_id,
-                source_message_id=message_id,
-            )
-            self._embed_memory(memory["memory_id"], content)
-            memories.append(memory)
-        return memories
+        receipt = self.process_user_message(
+            user_id=user_id,
+            thread_id=thread_id,
+            message_id=message_id,
+            text=text,
+        )
+        return [item.model_dump(mode="json") for item in receipt.stored_facts]
+
+    def process_user_message(
+        self,
+        *,
+        user_id: str,
+        thread_id: str,
+        message_id: str,
+        text: str,
+    ) -> MemoryWriteReceipt:
+        return self.profile.process_message(
+            user_id=user_id,
+            thread_id=thread_id,
+            message_id=message_id,
+            text=text,
+        )
 
     def search_memories(
         self,
@@ -318,14 +399,18 @@ class ConversationMemoryManager:
         *,
         limit: int = 5,
     ) -> list[dict[str, Any]]:
+        expanded_query = " ".join(query_aliases(query))
         candidates = self.repository.user_memories(user_id, limit=1000)
-        if not candidates:
-            return []
+        graph_results = self._graph_memory_results(user_id, query, limit=limit)
+        related_keys = self.repository.related_memory_keys(
+            user_id,
+            canonical_entities_for_text(query),
+        )
         query_vector: np.ndarray | None = None
         embedder = self._get_embedder()
         if embedder is not None:
             try:
-                query_vector = np.asarray(embedder.query(query), dtype=np.float32)
+                query_vector = np.asarray(embedder.query(expanded_query), dtype=np.float32)
             except Exception as exc:  # pragma: no cover - optional model failure
                 self.log.warning("Memory query embedding failed: %s", exc)
         now = datetime.now(timezone.utc)
@@ -335,25 +420,42 @@ class ConversationMemoryManager:
         )
         scored: list[tuple[float, dict[str, Any]]] = []
         for item in candidates:
-            semantic = _lexical_similarity(query, str(item["content"]))
+            semantic = _lexical_similarity(expanded_query, str(item["content"]))
             vector = item.get("embedding")
             if query_vector is not None and isinstance(vector, np.ndarray):
-                denominator = float(np.linalg.norm(query_vector) * np.linalg.norm(vector))
-                if denominator:
-                    semantic = max(semantic, float(np.dot(query_vector, vector) / denominator))
-            if semantic < 0.05 and not general_memory_query:
+                current_model = str(getattr(embedder, "model_name", "") or "")
+                stored_model = str(item.get("embedding_model") or "")
+                stored_dimensions = int(item.get("embedding_dimensions") or 0)
+                compatible = (
+                    vector.shape == query_vector.shape
+                    and bool(current_model)
+                    and stored_model == current_model
+                    and stored_dimensions == int(query_vector.size)
+                )
+                if compatible:
+                    denominator = float(
+                        np.linalg.norm(query_vector) * np.linalg.norm(vector)
+                    )
+                    if denominator:
+                        semantic = max(
+                            semantic,
+                            float(np.dot(query_vector, vector) / denominator),
+                        )
+            relation_match = str(item["canonical_key"]) in related_keys
+            if semantic < 0.05 and not general_memory_query and not relation_match:
                 continue
             updated = datetime.fromisoformat(str(item["updated_at"]))
             if updated.tzinfo is None:
                 updated = updated.replace(tzinfo=timezone.utc)
             age_days = max(0.0, (now - updated.astimezone(timezone.utc)).total_seconds() / 86400)
             recency = math.exp(-age_days / 180)
-            entity = 1.0 if _lexical_similarity(query, str(item["content"])) > 0 else 0.0
+            entity = 1.0 if _lexical_similarity(expanded_query, str(item["content"])) > 0 else 0.0
             score = (
                 0.55 * max(0.0, semantic)
                 + 0.20 * recency
                 + 0.15 * float(item["importance"])
                 + 0.10 * entity
+                + (0.25 if relation_match else 0.0)
             )
             scored.append((score, item))
         result = []
@@ -366,13 +468,36 @@ class ConversationMemoryManager:
                 break
             public = {key: value for key, value in item.items() if key != "embedding"}
             public["score"] = round(score, 6)
+            public["relations"] = self.repository.memory_relations(
+                user_id,
+                source_canonical_key=str(item["canonical_key"]),
+            )
             result.append(public)
             used_tokens += cost
             if len(result) >= max(1, min(limit, 12)):
                 break
-        if result:
-            self.repository.touch_memories([item["memory_id"] for item in result])
-        return result
+        combined: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        for item in sorted(
+            [*graph_results, *result],
+            key=lambda value: float(value.get("score") or 0.0),
+            reverse=True,
+        ):
+            dedupe_key = str(item.get("canonical_key") or item.get("content"))
+            if dedupe_key in seen_keys:
+                continue
+            seen_keys.add(dedupe_key)
+            combined.append(item)
+            if len(combined) >= max(1, min(limit, 12)):
+                break
+        memory_ids = [
+            str(item["memory_id"])
+            for item in combined
+            if item.get("memory_id") and not str(item["memory_id"]).startswith("graph:")
+        ]
+        if memory_ids:
+            self.repository.touch_memories(memory_ids)
+        return combined
 
     @staticmethod
     def _local_summary(previous: dict[str, Any], messages: list[dict[str, Any]]) -> dict[str, Any]:

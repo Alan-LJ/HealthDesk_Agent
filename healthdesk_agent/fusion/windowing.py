@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from statistics import fmean
 from typing import Any, Iterable
 
+from ..environment_policy import describe_environment_freshness
 from ..repository import AgentRepository
 from ..schemas import (
     ActivityContextPayload,
@@ -246,8 +247,23 @@ class FusionWindowService:
                 )
 
         environment_events = events_by_kind.get("environment", [])
-        environment_event = (
+        raw_environment_event = (
             environment_events[-1] if environment_events else environment_fallback
+        )
+        environment_freshness = describe_environment_freshness(
+            raw_environment_event,
+            self.repository.get_thresholds(),
+            now=end,
+        )
+        environment_event = (
+            raw_environment_event
+            if environment_freshness
+            and environment_freshness["valid_for_context"]
+            else None
+        )
+        environment_is_point = bool(
+            environment_freshness
+            and environment_freshness["measurement_mode"] == "point_measurement"
         )
         environment_carried_forward = (
             environment_event is not None and not environment_events
@@ -278,7 +294,7 @@ class FusionWindowService:
 
         if environment_event is not None:
             point_event = dict(environment_event)
-            point_event["_point_measurement"] = True
+            point_event["_point_measurement"] = environment_is_point
             point_event["_carried_forward"] = environment_carried_forward
             observed_at = _parse_timestamp(point_event["observed_at"])
             payload = point_event.get("payload") or {}
@@ -359,10 +375,14 @@ class FusionWindowService:
                 confidence_event = kind_events[-1] if kind_events else activity_event
                 kind_confidence = _effective_confidence(confidence_event or {})
                 present.append(kind)
-            elif kind == "environment" and environment_event is not None:
-                kind_coverage = 1.0
-                kind_confidence = _effective_confidence(environment_event)
-                present.append(kind)
+            elif kind == "environment":
+                if environment_event is not None:
+                    kind_coverage = 1.0
+                    kind_confidence = _effective_confidence(environment_event)
+                    present.append(kind)
+                else:
+                    kind_coverage = 0.0
+                    kind_confidence = 0.0
             elif kind_events:
                 buckets = {
                     _parse_timestamp(event["observed_at"]).replace(
@@ -398,6 +418,23 @@ class FusionWindowService:
                 0.0,
                 (end - _parse_timestamp(environment_event["observed_at"])).total_seconds(),
             )
+        elif environment_freshness and not environment_freshness["valid_for_context"]:
+            carried_forward_age_seconds["environment"] = float(
+                environment_freshness.get("age_seconds") or 0.0
+            )
+        context_metadata: dict[str, dict[str, Any]] = {}
+        if environment_freshness:
+            context_metadata["environment"] = {
+                key: environment_freshness.get(key)
+                for key in (
+                    "measurement_mode",
+                    "measured_at",
+                    "age_seconds",
+                    "valid_for_context",
+                    "valid_for_seconds",
+                    "real_time",
+                )
+            }
         return FusionWindow(
             window_start=start,
             window_end=end,
@@ -407,6 +444,7 @@ class FusionWindowService:
             missing_sensor_kinds=missing,
             carried_forward_sensor_kinds=carried_forward,
             carried_forward_age_seconds=carried_forward_age_seconds,
+            context_metadata=context_metadata,
             source_event_counts={
                 kind: len(kind_events) for kind, kind_events in events_by_kind.items()
             },

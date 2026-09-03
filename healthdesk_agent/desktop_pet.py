@@ -7,6 +7,7 @@ use is intentionally limited to local PositionDetect-style posture scoring.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import subprocess
@@ -38,14 +39,16 @@ from .posture import (
     PostureSnapshot,
     discover_cameras,
 )
+from .pet_environment import read_environment_variable
 from .user_profile import UserProfile, load_active_profile
 
 
 _INSTANCE_MUTEX: int | None = None
+_LOG = logging.getLogger(__name__)
 
 KNOWLEDGE_RESPONSE_MODE_LABELS = {
     "raw_chunks": "原始切块",
-    "llm_refine": "LLM 提炼",
+    "llm_refine": "LLM + 自动 RAG",
 }
 
 
@@ -63,6 +66,55 @@ def normalize_knowledge_response_mode(value: str | None) -> str:
 
 def knowledge_response_mode_label(value: str | None) -> str:
     return KNOWLEDGE_RESPONSE_MODE_LABELS[normalize_knowledge_response_mode(value)]
+
+
+def format_agent_chat_output(output: dict[str, Any]) -> str:
+    """Render one Agent response consistently across local and external evidence."""
+
+    lines = [str(output.get("summary", "状态已更新。"))]
+    lines.extend(f"· {item}" for item in (output.get("recommendations") or []))
+    task_type = str(output.get("task_type") or "")
+    runtime = str(output.get("runtime", ""))
+    sensor_prefixes = ("ppg_vital:", "environment:", "posture:")
+    citations = list(
+        dict.fromkeys(
+            str(source)
+            for source in (output.get("sources") or [])
+            if not str(source).startswith(sensor_prefixes)
+        )
+    )
+    external_sources = any(
+        source.startswith(("http://", "https://", "mcp:"))
+        for source in citations
+    )
+    show_sources = task_type in {
+        "knowledge_qa",
+        "external_information",
+        "weather",
+    } or external_sources
+    if (
+        show_sources
+        and citations
+        and (task_type != "knowledge_qa" or not runtime.startswith("rag_raw_chunks"))
+    ):
+        lines.append("参考来源：")
+        lines.extend(f"· {source}" for source in citations[:3])
+    if task_type == "knowledge_qa":
+        if runtime == "rag_raw_chunks":
+            mode_note = "原始 Top-5 检索切块（手动选择，未调用 LLM）"
+        elif runtime == "rag_raw_chunks_no_llm":
+            mode_note = "原始 Top-5 检索切块（LLM 未配置，自动回退）"
+        elif runtime == "rag_raw_chunks_after_llm_error":
+            mode_note = "原始 Top-5 检索切块（LLM 调用失败，自动回退）"
+        elif runtime.startswith("openai_compatible:"):
+            mode_note = "DeepSeek 基于 Top-5 检索证据提炼"
+        else:
+            mode_note = "本地知识检索"
+        lines.append(f"回答模式：{mode_note}")
+    notice = str(output.get("guardrail_notice", "")).strip()
+    if notice:
+        lines.append(notice)
+    return "\n".join(lines)
 
 
 def _acquire_desktop_pet_instance() -> bool:
@@ -244,8 +296,16 @@ def build_health_dashboard_view(snapshot: dict[str, Any]) -> dict[str, str]:
 class LocalAgentClient:
     """Small standard-library client for the local HealthDesk Agent API."""
 
-    def __init__(self, base_url: str) -> None:
+    def __init__(self, base_url: str, request_timeout: float | None = None) -> None:
         self.base_url = base_url.rstrip("/")
+        configured_timeout = request_timeout
+        if configured_timeout is None:
+            raw_timeout = read_environment_variable("HDA_AGENT_CLIENT_TIMEOUT_SEC") or "75"
+            try:
+                configured_timeout = float(raw_timeout)
+            except ValueError:
+                configured_timeout = 75.0
+        self.request_timeout = max(30.0, min(float(configured_timeout), 300.0))
 
     def run_agent(
         self,
@@ -273,7 +333,7 @@ class LocalAgentClient:
                 "Accept": "application/json",
             },
         )
-        with urllib.request.urlopen(request, timeout=25) as response:
+        with urllib.request.urlopen(request, timeout=self.request_timeout) as response:
             return json.loads(response.read().decode("utf-8"))
 
     def health(self) -> dict[str, Any]:
@@ -343,7 +403,7 @@ class LocalAgentClient:
                 "Accept": "application/json",
             },
         )
-        with urllib.request.urlopen(request, timeout=8) as response:
+        with urllib.request.urlopen(request, timeout=20) as response:
             return json.loads(response.read().decode("utf-8"))
 
     def listen(
@@ -386,6 +446,7 @@ class HealthDeskPet(CompanionPetBase):
         self.agent_ui_callbacks: queue.Queue[
             tuple[Callable[[Any, Exception | None], None], Any, Exception | None]
         ] = queue.Queue()
+        self.chat_status_var: tk.StringVar | None = None
         self._last_agent_action_signature = ""
         self._last_agent_action_at = 0.0
         self.posture_event_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
@@ -408,6 +469,7 @@ class HealthDeskPet(CompanionPetBase):
         self._health_refresh_inflight = False
         self._health_refresh_after_id: str | None = None
         self.collector_process: subprocess.Popen[bytes] | None = None
+        self.profile_graph_process: subprocess.Popen[bytes] | None = None
         self._last_posture_push_at = 0.0
         self._posture_push_error_at = 0.0
         self._activity_push_lock = threading.Lock()
@@ -471,6 +533,40 @@ class HealthDeskPet(CompanionPetBase):
             daemon=True,
         ).start()
 
+    def on_scheduled_reminder(self) -> bool:
+        if not getattr(self, "_runtime_services_started", False):
+            return False
+        feature = activity_context_feature(
+            self.activity_tracker.snapshot(),
+            user_id="local-user",
+        ).model_dump(mode="json")
+
+        def work() -> None:
+            try:
+                response = self.agent_client.push_feature(feature)
+                self.agent_ui_callbacks.put(
+                    (self._scheduled_reminder_result, response, None)
+                )
+            except (OSError, ValueError, urllib.error.URLError) as exc:
+                self.agent_ui_callbacks.put(
+                    (self._scheduled_reminder_result, None, exc)
+                )
+
+        threading.Thread(
+            target=work,
+            name="continuous-work-reminder-candidate",
+            daemon=True,
+        ).start()
+        return True
+
+    def _scheduled_reminder_result(
+        self,
+        _value: Any,
+        error: Exception | None,
+    ) -> None:
+        if error is not None:
+            CompanionPetBase.study_reminder(self)
+
     def _apply_profile(self, profile: UserProfile) -> None:
         super()._apply_profile(profile)
         self._start_runtime_services()
@@ -482,6 +578,9 @@ class HealthDeskPet(CompanionPetBase):
         )
         health_menu.add_command(
             label="打开数据采集面板…", command=self.open_data_collector_panel
+        )
+        health_menu.add_command(
+            label="打开用户画像…", command=self.open_profile_graph
         )
         health_menu.add_separator()
         health_menu.add_command(
@@ -497,6 +596,40 @@ class HealthDeskPet(CompanionPetBase):
             command=self._toggle_agent_mute,
         )
         self.menu.insert_cascade(2, label="HealthDesk 健康", menu=health_menu)
+
+    def open_profile_graph(self) -> None:
+        process = getattr(self, "profile_graph_process", None)
+        title = f"{self.pet_name} · 用户画像"
+        if process is not None and process.poll() is None:
+            if os.name == "nt":
+                handle = ctypes.windll.user32.FindWindowW(None, title)
+                if handle:
+                    ctypes.windll.user32.ShowWindow(handle, 9)
+                    ctypes.windll.user32.SetForegroundWindow(handle)
+            return
+        creation_flags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        )
+        try:
+            self.profile_graph_process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "healthdesk_agent.profile_graph_ui",
+                    "--api-url",
+                    self.agent_client.base_url,
+                    "--user-id",
+                    "desktop-pet-chat",
+                    "--pet-name",
+                    self.pet_name,
+                ],
+                cwd=str(PROJECT_ROOT),
+                creationflags=creation_flags,
+                close_fds=True,
+            )
+        except OSError as exc:
+            self.play_state("failed", 5)
+            self.show_bubble(f"用户画像窗口启动失败：{exc}", 5200)
 
     def open_data_collector_panel(self) -> None:
         """Launch Collector without blocking the Tk event loop.
@@ -699,44 +832,59 @@ class HealthDeskPet(CompanionPetBase):
     def _poll_agent_events(self) -> None:
         if self._exiting:
             return
-        self._poll_posture_events()
         try:
-            while True:
-                callback, value, error = self.agent_ui_callbacks.get_nowait()
-                callback(value, error)
-        except queue.Empty:
-            pass
+            try:
+                self._poll_posture_events()
+            except Exception:
+                _LOG.exception("Posture UI event polling failed")
 
-        candidates: list[tuple[PetAction, bool]] = []
-        try:
             while True:
-                candidates.append(self.agent_actions.get_nowait())
-        except queue.Empty:
-            pass
-        if candidates:
-            action, force = max(candidates, key=lambda item: item[0].priority)
-            signature = json.dumps(
-                {
-                    "message": action.message,
-                    "reason": action.reason,
-                    "animation": action.animation,
-                },
-                ensure_ascii=False,
-                sort_keys=True,
-            )
-            now = time.monotonic()
-            duplicate = (
-                signature == self._last_agent_action_signature
-                and now - self._last_agent_action_at < 2.5
-            )
-            if not duplicate and (force or not self.agent_muted):
-                self._last_agent_action_signature = signature
-                self._last_agent_action_at = now
-                duration = max(5.0, min(14.0, 5.0 + action.priority * 1.5))
-                self.play_state(action.frame_state(), duration)
-                if action.message:
-                    self.show_bubble(action.message, int(duration * 1000))
-        self.root.after(100, self._poll_agent_events)
+                try:
+                    callback, value, error = self.agent_ui_callbacks.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    callback(value, error)
+                except Exception:
+                    _LOG.exception("Agent UI callback failed")
+
+            candidates: list[tuple[PetAction, bool]] = []
+            try:
+                while True:
+                    candidates.append(self.agent_actions.get_nowait())
+            except queue.Empty:
+                pass
+            if candidates:
+                action, force = max(candidates, key=lambda item: item[0].priority)
+                signature = json.dumps(
+                    {
+                        "message": action.message,
+                        "reason": action.reason,
+                        "animation": action.animation,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+                now = time.monotonic()
+                duplicate = (
+                    signature == self._last_agent_action_signature
+                    and now - self._last_agent_action_at < 2.5
+                )
+                if not duplicate and (force or not self.agent_muted):
+                    self._last_agent_action_signature = signature
+                    self._last_agent_action_at = now
+                    duration = max(5.0, min(14.0, 5.0 + action.priority * 1.5))
+                    self.play_state(action.frame_state(), duration)
+                    if action.message:
+                        self.show_bubble(action.message, int(duration * 1000))
+        except Exception:
+            _LOG.exception("Agent UI event polling failed")
+        finally:
+            if not self._exiting:
+                try:
+                    self.root.after(100, self._poll_agent_events)
+                except tk.TclError:
+                    pass
 
     def request_health_snapshot(self) -> None:
         self._request_healthdesk(
@@ -1331,7 +1479,7 @@ class HealthDeskPet(CompanionPetBase):
         provider = str(self.config.get("chat_provider", "healthdesk_agent"))
         tk.Label(
             header,
-            text="本地 Agent" if provider == "healthdesk_agent" else "兼容模型",
+            text="Agent · LLM+RAG" if provider == "healthdesk_agent" else "兼容模型",
             bg="#0c4a6e",
             fg="#bae6fd",
             font=("Microsoft YaHei UI", 9),
@@ -1359,7 +1507,7 @@ class HealthDeskPet(CompanionPetBase):
             textvariable=self.knowledge_mode_var,
             values=tuple(KNOWLEDGE_RESPONSE_MODE_LABELS.values()),
             state="readonly",
-            width=9,
+            width=13,
             font=("Microsoft YaHei UI", 9),
         )
         mode_selector.pack(side="left")
@@ -1383,6 +1531,18 @@ class HealthDeskPet(CompanionPetBase):
                 padx=10,
                 pady=4,
             ).pack(side="left", padx=(0, 7))
+        tk.Button(
+            quick,
+            text="画像",
+            command=self.open_profile_graph,
+            bg="#e8f2f8",
+            fg="#0c4a6e",
+            activebackground="#bae6fd",
+            relief="flat",
+            cursor="hand2",
+            padx=10,
+            pady=4,
+        ).pack(side="left", padx=(0, 7))
 
         self.chat_log = tk.Text(
             window,
@@ -1415,9 +1575,10 @@ class HealthDeskPet(CompanionPetBase):
             highlightthickness=1,
         )
         input_frame.grid(row=3, column=0, sticky="ew", padx=10, pady=(0, 10))
+        self.chat_status_var = tk.StringVar(value="输入消息")
         tk.Label(
             input_frame,
-            text="输入消息",
+            textvariable=self.chat_status_var,
             bg="#f8fbfd",
             fg="#475569",
             anchor="w",
@@ -1459,7 +1620,7 @@ class HealthDeskPet(CompanionPetBase):
             "assistant",
             "我在呀。可以问我实时心率、PPG 数据质量、传感器状态，"
             "也可以问温湿度、当前坐姿和日常健康知识。"
-            "右上角可选“原始切块”观察召回，或用“LLM 提炼”获得简洁回答。",
+            "普通聊天直接使用 LLM；需要健康知识时，由 Agent 判断是否检索本地知识库。",
         )
         self.chat_entry.focus_set()
 
@@ -1486,6 +1647,8 @@ class HealthDeskPet(CompanionPetBase):
         self.chat_entry.delete(0, "end")
         self.chat_entry.configure(state="disabled")
         self.chat_send.configure(state="disabled")
+        if self.chat_status_var is not None:
+            self.chat_status_var.set("小加正在思考…")
         self._append_chat("user", text)
         self.messages.append({"role": "user", "content": text})
         self._trim_messages()
@@ -1503,42 +1666,20 @@ class HealthDeskPet(CompanionPetBase):
         )
 
         def completed(value: Any, error: Exception | None) -> None:
-            if error is not None or not isinstance(value, dict):
-                self._append_chat("error", f"HealthDesk Agent 暂时不可用：{error}")
+            try:
+                if error is not None or not isinstance(value, dict):
+                    self._append_chat("error", f"HealthDesk Agent 暂时不可用：{error}")
+                    self.play_state("failed", 5)
+                    self._enable_chat_input()
+                    return
+                output = value.get("output", {})
+                answer = format_agent_chat_output(output)
+                self._finish_chat_answer(answer)
+            except Exception:
+                _LOG.exception("Chat response rendering failed")
+                self._append_chat("error", "回复已返回，但界面显示失败，请重试。")
                 self.play_state("failed", 5)
                 self._enable_chat_input()
-                return
-            output = value.get("output", {})
-            lines = [str(output.get("summary", "状态已更新。"))]
-            recommendations = output.get("recommendations") or []
-            lines.extend(f"· {item}" for item in recommendations)
-            if output.get("task_type") == "knowledge_qa":
-                runtime = str(output.get("runtime", ""))
-                sensor_prefixes = ("ppg_vital:", "environment:", "posture:")
-                citations = [
-                    str(source)
-                    for source in (output.get("sources") or [])
-                    if not str(source).startswith(sensor_prefixes)
-                ]
-                if citations and not runtime.startswith("rag_raw_chunks"):
-                    lines.append("参考来源：")
-                    lines.extend(f"· {source}" for source in citations[:3])
-                if runtime == "rag_raw_chunks":
-                    mode_note = "原始 Top-5 检索切块（手动选择，未调用 LLM）"
-                elif runtime == "rag_raw_chunks_no_llm":
-                    mode_note = "原始 Top-5 检索切块（LLM 未配置，自动回退）"
-                elif runtime == "rag_raw_chunks_after_llm_error":
-                    mode_note = "原始 Top-5 检索切块（LLM 调用失败，自动回退）"
-                elif runtime.startswith("openai_compatible:"):
-                    mode_note = "DeepSeek 基于 Top-5 检索证据提炼"
-                else:
-                    mode_note = "本地知识检索"
-                lines.append(f"回答模式：{mode_note}")
-            notice = str(output.get("guardrail_notice", "")).strip()
-            if notice:
-                lines.append(notice)
-            answer = "\n".join(lines)
-            self._finish_chat_answer(answer)
 
         self._request_healthdesk(
             task,
@@ -1571,11 +1712,13 @@ class HealthDeskPet(CompanionPetBase):
         self._finish_chat_answer(str(value))
 
     def _finish_chat_answer(self, answer: str) -> None:
-        self.messages.append({"role": "assistant", "content": answer})
-        self._trim_messages()
-        self._append_chat("assistant", answer)
-        self.play_state("waving", 4)
-        self._enable_chat_input()
+        try:
+            self.messages.append({"role": "assistant", "content": answer})
+            self._trim_messages()
+            self._append_chat("assistant", answer)
+            self.play_state("waving", 4)
+        finally:
+            self._enable_chat_input()
 
     def open_settings(self) -> None:
         window = tk.Toplevel(self.root)
@@ -1926,6 +2069,9 @@ class HealthDeskPet(CompanionPetBase):
     def exit_app(self) -> None:
         self.agent_stop_event.set()
         self._stop_posture(persist=False)
+        graph_process = getattr(self, "profile_graph_process", None)
+        if graph_process is not None and graph_process.poll() is None:
+            graph_process.terminate()
         super().exit_app()
 
 

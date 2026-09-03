@@ -66,6 +66,7 @@ _KNOWLEDGE_CUES = (
     "解释",
     "影响",
     "建议",
+    "适合",
     "what",
     "why",
     "how",
@@ -117,6 +118,45 @@ _CHART_CALIBRATION_CUES = (
     "exact value",
     "precise value",
     "data point",
+)
+_GENERAL_CHAT_CUES = (
+    "你好",
+    "您好",
+    "嗨",
+    "hello",
+    "hi",
+    "你是谁",
+    "介绍一下自己",
+    "你能做什么",
+    "在吗",
+    "谢谢",
+    "再见",
+)
+_WEATHER_CUES = (
+    "天气",
+    "天气预报",
+    "会下雨",
+    "会不会下雨",
+    "降雨预报",
+    "室外气温",
+    "室外温度",
+    "weather",
+    "rain forecast",
+)
+_EXTERNAL_SEARCH_CUES = (
+    "联网搜索",
+    "联网查",
+    "上网查",
+    "网上查",
+    "网页搜索",
+    "搜索网络",
+    "查最新消息",
+    "最新新闻",
+    "最新发布",
+    "近期公开信息",
+    "实时公开信息",
+    "web search",
+    "search online",
 )
 
 
@@ -229,6 +269,26 @@ def parse_intent(task: str) -> IntentBundle:
     if reminder is not None:
         return reminder
 
+    if _contains(lowered, _WEATHER_CUES):
+        return IntentBundle(
+            raw_task=value,
+            intents=["weather_query"],
+            requires_current_state=False,
+            requires_knowledge=False,
+            matched_cues=["weather_query"],
+            confidence=0.95,
+        )
+
+    if _contains(lowered, _EXTERNAL_SEARCH_CUES):
+        return IntentBundle(
+            raw_task=value,
+            intents=["external_search"],
+            requires_current_state=False,
+            requires_knowledge=False,
+            matched_cues=["external_search"],
+            confidence=0.95,
+        )
+
     metrics = [metric for metric, cues in _METRIC_CUES.items() if _contains(lowered, cues)]
     intents: list[str] = []
     matched: list[str] = []
@@ -291,10 +351,11 @@ def parse_intent(task: str) -> IntentBundle:
         matched.append("explanation")
 
     explicit_current = _contains(lowered, _CURRENT_CUES)
+    personal_advice = _contains(lowered, ("适合", "能否", "可不可以", "建议"))
     knowledge = visual or relationship or explanation or (
         _contains(lowered, _KNOWLEDGE_CUES)
         and not trend
-        and not explicit_current
+        and (not explicit_current or personal_advice)
         and "sensor_status" not in intents
         and "wellness_forecast" not in intents
     )
@@ -302,13 +363,23 @@ def parse_intent(task: str) -> IntentBundle:
         intents.append("knowledge_qa")
         matched.append("knowledge_qa")
 
-    pure_knowledge = bool(knowledge and not trend and not explicit_current and not relationship)
-    requires_current = not pure_knowledge and "sensor_status" not in intents
-    if requires_current and "current_state" not in intents:
-        intents.insert(0, "current_state")
-    if not intents:
-        intents = ["current_state"]
-        matched.append("default_current_state")
+    if not intents and not metrics and _contains(lowered, _GENERAL_CHAT_CUES):
+        intents = ["general_chat"]
+        matched.append("general_chat")
+        requires_current = False
+    else:
+        pure_knowledge = bool(
+            knowledge
+            and not trend
+            and (not explicit_current or personal_advice)
+            and not relationship
+        )
+        requires_current = not pure_knowledge and "sensor_status" not in intents
+        if requires_current and "current_state" not in intents:
+            intents.insert(0, "current_state")
+        if not intents:
+            intents = ["current_state"]
+            matched.append("default_current_state")
 
     return IntentBundle(
         raw_task=value,
@@ -324,9 +395,64 @@ def parse_intent(task: str) -> IntentBundle:
     )
 
 
+def apply_personal_context(
+    intent: IntentBundle,
+    recalled_memories: list[dict[str, Any]],
+) -> IntentBundle:
+    """Prefer recalled user context for short elliptical follow-ups."""
+
+    if not recalled_memories or intent.metrics:
+        return intent
+    lowered = intent.raw_task.lower().strip()
+    if _contains(lowered, _SENSOR_CUES + _FORECAST_CUES):
+        return intent
+    graph_context = any(
+        item.get("source_kind") == "personal_profile" for item in recalled_memories
+    )
+    cue = (
+        lowered.rstrip("？?").endswith("呢")
+        or _contains(lowered, ("还记得", "记得我", "我的偏好", "我的习惯", "我喜欢"))
+        or (
+            graph_context
+            and _contains(lowered, ("受伤", "骨折", "脚伤", "怎么来的", "原因", "适合", "画像"))
+        )
+    )
+    if not cue or len(intent.raw_task) > 40:
+        return intent
+    best_score = max(float(item.get("score") or 0.0) for item in recalled_memories)
+    if best_score < 0.18:
+        return intent
+    personalized_knowledge = intent.requires_knowledge and _contains(
+        lowered, ("适合", "建议", "如何", "怎么")
+    )
+    return IntentBundle(
+        raw_task=intent.raw_task,
+        intents=(
+            list(dict.fromkeys([*intent.intents, "personal_context"]))
+            if personalized_knowledge
+            else ["personal_context"]
+        ),
+        metrics=[],
+        time_ranges=[],
+        requires_current_state=False,
+        requires_knowledge=personalized_knowledge,
+        context_dependent=True,
+        matched_cues=[*intent.matched_cues, "recalled_personal_context"],
+        confidence=max(intent.confidence, min(0.98, best_score + 0.35)),
+    )
+
+
 def analysis_task_type(intent: IntentBundle | dict[str, Any]) -> str:
     bundle = intent if isinstance(intent, IntentBundle) else IntentBundle.model_validate(intent)
     intents = set(bundle.intents)
+    if "weather_query" in intents:
+        return "weather"
+    if "external_search" in intents:
+        return "external_information"
+    if "personal_context" in intents:
+        return "personal_context"
+    if "general_chat" in intents:
+        return "general_chat"
     if "reminder_policy_read" in intents or "reminder_policy_write" in intents:
         return "reminder_policy"
     if "sensor_status" in intents:
@@ -451,7 +577,103 @@ def build_evidence_requirements(
                     allow_limited_answer=False,
                 )
             )
+        elif name in {"external_search", "weather_query"}:
+            requirements.append(EvidenceRequirement(intent=name))
     return requirements
+
+
+_WEATHER_TIME_SCOPE = (
+    r"(?:今天|明天|后天|未来\s*(?:[1-7]|[一二三四五六七两])\s*[天日]|"
+    r"未来\s*(?:一|1)?\s*周)"
+)
+
+
+def extract_weather_days(task: str) -> int:
+    """Read a bounded forecast horizon from the current request."""
+
+    value = str(task)
+    match = re.search(
+        r"未来\s*([1-7一二三四五六七两])\s*[天日]",
+        value,
+        flags=re.I,
+    )
+    if match:
+        token = match.group(1)
+        return {
+            "一": 1,
+            "二": 2,
+            "两": 2,
+            "三": 3,
+            "四": 4,
+            "五": 5,
+            "六": 6,
+            "七": 7,
+        }.get(token, int(token) if token.isdigit() else 1)
+    if re.search(r"未来\s*(?:一|1)?\s*周", value, flags=re.I):
+        return 7
+    return 1
+
+
+def extract_weather_locations(task: str) -> list[str]:
+    """Extract up to four locations explicitly present in one weather request."""
+
+    value = str(task).strip()
+    chinese_pattern = (
+        rf"(?:{_WEATHER_TIME_SCOPE}\s*)?"
+        rf"([\u4e00-\u9fff、，,]{{2,48}}?)"
+        rf"(?:\s*{_WEATHER_TIME_SCOPE})?\s*(?:的|什么)?\s*"
+        r"(?:天气预报|天气情况|天气|会不会下雨|会下雨)"
+    )
+    match = re.search(chinese_pattern, value, flags=re.I)
+    candidates: list[str] = []
+    if match:
+        location_group = match.group(1).strip(" ，,。.!！?？")
+        location_group = re.sub(
+            r"^(?:请问|麻烦|帮我|帮忙|查一下|查询|看看|我想知道|想知道)",
+            "",
+            location_group,
+        ).strip()
+        location_group = re.sub(
+            rf"{_WEATHER_TIME_SCOPE}$", "", location_group, flags=re.I
+        ).strip()
+        has_inner_separator = bool(
+            re.search(r".(?:以及|和|与|、|及).", location_group)
+        )
+        if has_inner_separator:
+            candidates = re.split(r"(?:以及|和|与|、|及)", location_group)
+        else:
+            candidates = [location_group]
+    else:
+        english_match = re.search(
+            r"(?:weather|forecast)\s+(?:in|for)\s+"
+            r"([A-Za-z][A-Za-z .,'-]{1,100})",
+            value,
+            flags=re.I,
+        )
+        if english_match:
+            candidates = re.split(
+                r"\s*(?:,|\band\b|\b&\b)\s*",
+                english_match.group(1),
+                flags=re.I,
+            )
+
+    locations: list[str] = []
+    ignored = {"今天", "明天", "后天", "什么", "未来", "天气"}
+    for candidate in candidates:
+        location = candidate.strip(" ，,。.!！?？")
+        if not location or location in ignored or location in locations:
+            continue
+        locations.append(location[:120])
+        if len(locations) >= 4:
+            break
+    return locations
+
+
+def extract_weather_location(task: str) -> str | None:
+    """Return the first explicit location for callers that only need one."""
+
+    locations = extract_weather_locations(task)
+    return locations[0] if locations else None
 
 
 def history_hours(intent: IntentBundle | dict[str, Any]) -> float:

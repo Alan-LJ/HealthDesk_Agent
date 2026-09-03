@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import time
-import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -28,7 +26,16 @@ from .rag.models import (
     VisualSearchResponse,
 )
 from .rag.service import HealthKnowledgeService
-from .reminders import PostureReminderMonitor, compact_posture_message
+from .reminders import DeferredReminderCoordinator, ReminderCandidateFactory
+from .memory_profile import MemoryBackfillService
+from .mcp.bridge import McpToolBridge
+from .mcp.client import McpHost
+from .mcp.config import McpConfigLoader
+from .mcp.models import McpHostStatus
+from .profile_graph import (
+    ProfileGraphEditService,
+    evidence_models,
+)
 from .runtime import HealthDeskRuntime
 from .schemas import (
     AgentRunRequest,
@@ -37,12 +44,24 @@ from .schemas import (
     FeatureEnvelope,
     FusionWindow,
     IngestionResponse,
+    MemoryBackfillCommitRequest,
+    MemoryBackfillCommitResult,
+    MemoryBackfillPreview,
+    MemoryBackfillPreviewRequest,
+    ProfileEvidence,
+    GraphEvidence,
+    GraphSnapshot,
+    ProfileItem,
+    ProfileGraphEditReceipt,
+    ProfileGraphEditRequest,
+    ProfileGraphLayoutRequest,
+    ProfileGraphQueryResult,
+    ProfileGraphTimelineEvent,
     ReminderPolicy,
     RiskForecast,
     UserFeedback,
 )
 from .tools import HealthDeskTools
-from .user_profile import load_active_profile
 
 
 class HealthDeskService:
@@ -58,32 +77,40 @@ class HealthDeskService:
             self.knowledge,
             wellness=self.forecast,
         )
+        self.mcp_config = McpConfigLoader().load()
+        self.mcp_host = McpHost(self.mcp_config)
+        self.mcp_bridge = McpToolBridge(self.mcp_host, self.tools.registry)
         self.runtime = HealthDeskRuntime(self.repository, self.tools)
+        self.profile_graph_projector = self.runtime.memory.graph_projector
+        self.profile_graph_query = self.runtime.memory.graph_query
+        self.profile_graph_edit = ProfileGraphEditService(
+            self.repository,
+            self.profile_graph_projector,
+            self.profile_graph_query,
+        )
+        self.memory_backfill = MemoryBackfillService(self.runtime.memory.profile)
         self.events = EventBroker()
-        self.posture_reminders = PostureReminderMonitor()
-        self._last_proactive: dict[str, float] = {}
-        self._cooldown_lock = threading.RLock()
-
-    def should_emit_proactive(self, reason: str) -> bool:
-        cooldown = self.repository.get_thresholds().proactive_cooldown_sec
-        now = time.monotonic()
-        with self._cooldown_lock:
-            last = self._last_proactive.get(reason, 0.0)
-            if now - last < cooldown:
-                return False
-            self._last_proactive[reason] = now
-        return True
+        self.reminder_candidates = ReminderCandidateFactory()
+        self.posture_reminders = self.reminder_candidates.posture
+        self.deferred_reminders = DeferredReminderCoordinator(self.repository)
 
 
-def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
-    service = HealthDeskService(db_path)
+def create_app(db_path: str | Path | None = None) -> FastAPI:
+    service = HealthDeskService(
+        db_path or os.getenv("HDA_DB_PATH", "data/healthdesk_agent.db")
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        yield
-        service.knowledge.close()
-        service.runtime.close()
-        service.repository.close()
+        service.mcp_host.start()
+        try:
+            yield
+        finally:
+            service.mcp_bridge.dispose_all()
+            service.mcp_host.close()
+            service.runtime.close()
+            service.knowledge.close()
+            service.repository.close()
 
     app = FastAPI(
         title="HealthDesk Agent API",
@@ -98,27 +125,33 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
 
     @app.get("/")
     async def root() -> dict[str, Any]:
+        mcp_status = service.mcp_host.status()
+        capabilities = [
+            "polar_ppg",
+            "ble_environment",
+            "local_posture_assessment",
+            "local_screen_distance",
+            "time_aligned_fusion_windows",
+            "explainable_wellness_forecast",
+            "declared_activity_context",
+            "langgraph_constrained_adaptive_agent",
+            "thread_scoped_checkpoints",
+            "cross_session_memory",
+            "local_profile_knowledge_graph",
+            "token_budget_context_compression",
+            "desktop_pet_sse",
+            "local_health_rag",
+            "privacy_gated_visual_rag",
+            "mcp_external_tools",
+        ]
+        if mcp_status.status == "ready":
+            capabilities.append("mcp_external_tools_connected")
         return {
             "name": "HealthDesk Agent",
             "version": app.version,
             "docs": "/docs",
             "health": "/health",
-            "capabilities": [
-                "polar_ppg",
-                "ble_environment",
-                "local_posture_assessment",
-                "local_screen_distance",
-                "time_aligned_fusion_windows",
-                "explainable_wellness_forecast",
-                "declared_activity_context",
-                "langgraph_bounded_agent_loop",
-                "thread_scoped_checkpoints",
-                "cross_session_memory",
-                "token_budget_context_compression",
-                "desktop_pet_sse",
-                "local_health_rag",
-                "privacy_gated_visual_rag",
-            ],
+            "capabilities": capabilities,
         }
 
     @app.get("/health")
@@ -141,63 +174,63 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
             },
         )
         proactive_action = None
+        reminder_decision = None
+        reminder_trace_id = None
         thresholds = service.repository.get_thresholds()
-        posture_trigger = service.posture_reminders.observe(feature, thresholds)
-        reason = posture_trigger.reason if posture_trigger else service.runtime.proactive_reason(feature)
-        should_emit = bool(
-            posture_trigger or (reason and service.should_emit_proactive(reason))
+        policy = service.repository.get_reminder_policy()
+        candidates = service.reminder_candidates.observe(
+            feature,
+            thresholds,
+            policy,
         )
-        if reason and should_emit:
-            task = (
-                posture_trigger.task()
-                if posture_trigger
-                else f"传感器触发主动办公健康提醒：{reason}"
-            )
+        candidates.extend(service.deferred_reminders.due_candidates())
+        candidates.sort(key=lambda item: item.priority, reverse=True)
+        for candidate in candidates:
             response = await asyncio.to_thread(
-                service.runtime.run,
-                task,
-                "local-user",
-                "llm_refine",
-                "proactive-reminders",
+                service.runtime.run_reminder_candidate,
+                candidate,
             )
-            proactive_action = response.output.pet_action
-            if posture_trigger:
-                proactive_action.message = compact_posture_message(
-                    proactive_action.message,
-                    posture_trigger,
-                    load_active_profile().pet_name,
+            reminder_trace_id = response.output.trace_id
+            decision = response.decision
+            reminder_decision = decision.action if decision is not None else "suppress"
+            effect_committed = False
+            if decision is not None and decision.effect is not None:
+                effect = service.repository.effect(decision.effect.idempotency_key)
+                effect_committed = bool(
+                    effect
+                    and effect.get("status") == "completed"
+                    and (effect.get("result") or {}).get("ready_to_publish")
                 )
-                proactive_action.emotion = "encouraging"
-                proactive_action.animation = "stretch"
-                proactive_action.priority = max(3, proactive_action.priority)
-                proactive_action.reason = posture_trigger.reason
-                sensor_prefixes = ("ppg_vital:", "environment:", "posture:")
-                evidence = [
-                    source
-                    for source in response.output.sources
-                    if not source.startswith(sensor_prefixes)
-                ]
+            if decision is not None and decision.action == "notify_now" and effect_committed:
+                proactive_action = response.output.pet_action
                 service.events.publish(
                     "health_reminder",
                     {
-                        "reason": posture_trigger.reason,
-                        "sensor_kind": posture_trigger.sensor_kind,
-                        "sensor_id": posture_trigger.sensor_id,
-                        "observed_at": posture_trigger.observed_at.isoformat(),
-                        "value": posture_trigger.value,
-                        "threshold": posture_trigger.threshold,
-                        "duration_sec": round(posture_trigger.duration_sec, 1),
-                        "required_duration_sec": posture_trigger.required_duration_sec,
-                        "knowledge_query": posture_trigger.knowledge_query,
-                        "knowledge_domains": list(posture_trigger.knowledge_domains),
-                        "knowledge_grounded": bool(evidence),
-                        "evidence_sources": evidence[:5],
+                        "candidate_id": candidate.candidate_id,
+                        "kind": candidate.kind,
+                        "reason": candidate.reason,
+                        "observed_at": candidate.observed_at.isoformat(),
+                        "evidence": candidate.evidence,
+                        "knowledge_query": candidate.knowledge_query,
+                        "knowledge_domains": candidate.knowledge_domains,
+                        "knowledge_grounded": bool(response.output.sources),
+                        "evidence_sources": response.output.sources[:5],
                         "message": proactive_action.message,
                         "trace_id": response.output.trace_id,
                     },
                 )
-            service.events.publish("pet_action", proactive_action.model_dump(mode="json"))
-        return IngestionResponse(event_id=event_id, proactive_action=proactive_action)
+                service.events.publish(
+                    "pet_action", proactive_action.model_dump(mode="json")
+                )
+                break
+            if decision is not None and decision.action == "notify_now":
+                reminder_decision = "suppress"
+        return IngestionResponse(
+            event_id=event_id,
+            proactive_action=proactive_action,
+            reminder_decision=reminder_decision,
+            trace_id=reminder_trace_id,
+        )
 
     @app.post("/sensors/vital/update", response_model=IngestionResponse, deprecated=True)
     async def legacy_vital_update(payload: dict[str, Any]) -> IngestionResponse:
@@ -306,8 +339,12 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/tools")
-    async def tool_definitions() -> list[dict[str, str]]:
-        return service.tools.definitions()
+    async def tool_definitions() -> list[dict[str, Any]]:
+        return service.tools.planner_definitions()
+
+    @app.get("/api/v1/mcp/status", response_model=McpHostStatus)
+    async def mcp_status() -> McpHostStatus:
+        return service.mcp_host.status()
 
     @app.get("/api/v1/knowledge/status")
     async def knowledge_status() -> dict[str, Any]:
@@ -497,6 +534,214 @@ def create_app(db_path: str | Path = "data/healthdesk_agent.db") -> FastAPI:
         if not deleted:
             raise HTTPException(status_code=404, detail="Memory not found")
         return {"deleted": True, "memory_id": memory_id}
+
+    @app.get("/api/v1/profile", response_model=list[ProfileItem])
+    async def user_profile_items(
+        user_id: str = Query(default="local-user", min_length=1, max_length=100),
+        include_inactive: bool = False,
+        limit: int = Query(default=100, ge=1, le=1000),
+    ) -> list[ProfileItem]:
+        values = await asyncio.to_thread(
+            service.repository.profile_items,
+            user_id,
+            include_inactive=include_inactive,
+            limit=limit,
+        )
+        return [ProfileItem.model_validate(item) for item in values]
+
+    @app.get(
+        "/api/v1/profile/{profile_item_id}/evidence",
+        response_model=list[ProfileEvidence],
+    )
+    async def user_profile_evidence(
+        profile_item_id: str,
+        user_id: str = Query(default="local-user", min_length=1, max_length=100),
+    ) -> list[ProfileEvidence]:
+        values = await asyncio.to_thread(
+            service.repository.profile_evidence,
+            user_id,
+            profile_item_id,
+        )
+        if not values:
+            raise HTTPException(status_code=404, detail="Profile item not found")
+        return [ProfileEvidence.model_validate(item) for item in values]
+
+    @app.delete("/api/v1/profile/{profile_item_id}")
+    async def delete_user_profile_item(
+        profile_item_id: str,
+        user_id: str = Query(default="local-user", min_length=1, max_length=100),
+    ) -> dict[str, Any]:
+        deleted = await asyncio.to_thread(
+            service.repository.delete_profile_item,
+            user_id,
+            profile_item_id,
+        )
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Profile item not found")
+        await asyncio.to_thread(service.profile_graph_projector.rebuild_user, user_id)
+        return {"deleted": True, "profile_item_id": profile_item_id}
+
+    @app.get("/api/v1/profile-graph", response_model=GraphSnapshot)
+    async def profile_graph_snapshot(
+        user_id: str = Query(default="local-user", min_length=1, max_length=100),
+        include_inactive: bool = False,
+        node_limit: int = Query(default=500, ge=1, le=500),
+        edge_limit: int = Query(default=1000, ge=1, le=1000),
+        calculate_layout: bool = True,
+    ) -> GraphSnapshot:
+        return await asyncio.to_thread(
+            service.profile_graph_query.snapshot,
+            user_id,
+            include_inactive=include_inactive,
+            node_limit=node_limit,
+            edge_limit=edge_limit,
+            calculate_layout=calculate_layout,
+        )
+
+    @app.get("/api/v1/profile-graph/search", response_model=ProfileGraphQueryResult)
+    async def search_profile_graph(
+        query: str = Query(min_length=1, max_length=1000),
+        user_id: str = Query(default="local-user", min_length=1, max_length=100),
+        depth: int = Query(default=2, ge=1, le=3),
+        node_limit: int = Query(default=80, ge=1, le=200),
+        edge_limit: int = Query(default=160, ge=1, le=400),
+    ) -> ProfileGraphQueryResult:
+        return await asyncio.to_thread(
+            service.profile_graph_query.query,
+            user_id,
+            query,
+            depth=depth,
+            node_limit=node_limit,
+            edge_limit=edge_limit,
+        )
+
+    @app.get(
+        "/api/v1/profile-graph/candidate-preview",
+        response_model=GraphSnapshot,
+    )
+    async def profile_graph_candidate_preview(
+        user_id: str = Query(default="local-user", min_length=1, max_length=100),
+    ) -> GraphSnapshot:
+        return await asyncio.to_thread(
+            service.profile_graph_query.candidate_snapshot, user_id
+        )
+
+    @app.get(
+        "/api/v1/profile-graph/nodes/{node_id}/evidence",
+        response_model=list[GraphEvidence],
+    )
+    async def profile_graph_node_evidence(
+        node_id: str,
+        user_id: str = Query(default="local-user", min_length=1, max_length=100),
+    ) -> list[GraphEvidence]:
+        values = await asyncio.to_thread(
+            service.repository.profile_graph_evidence, user_id, "node", node_id
+        )
+        if not values:
+            subject = service.repository.profile_graph_subject(user_id, "node", node_id)
+            if subject is None:
+                raise HTTPException(status_code=404, detail="Graph node not found")
+        return evidence_models(values)
+
+    @app.get(
+        "/api/v1/profile-graph/edges/{edge_id}/evidence",
+        response_model=list[GraphEvidence],
+    )
+    async def profile_graph_edge_evidence(
+        edge_id: str,
+        user_id: str = Query(default="local-user", min_length=1, max_length=100),
+    ) -> list[GraphEvidence]:
+        values = await asyncio.to_thread(
+            service.repository.profile_graph_evidence, user_id, "edge", edge_id
+        )
+        if not values:
+            subject = service.repository.profile_graph_subject(user_id, "edge", edge_id)
+            if subject is None:
+                raise HTTPException(status_code=404, detail="Graph edge not found")
+        return evidence_models(values)
+
+    @app.get(
+        "/api/v1/profile-graph/timeline",
+        response_model=list[ProfileGraphTimelineEvent],
+    )
+    async def profile_graph_timeline(
+        user_id: str = Query(default="local-user", min_length=1, max_length=100),
+        limit: int = Query(default=200, ge=1, le=500),
+    ) -> list[ProfileGraphTimelineEvent]:
+        values = await asyncio.to_thread(
+            service.repository.profile_graph_timeline, user_id, limit=limit
+        )
+        return [ProfileGraphTimelineEvent.model_validate(item) for item in values]
+
+    @app.get("/api/v1/profile-graph/last-agent-paths")
+    async def latest_profile_graph_paths(
+        user_id: str = Query(default="local-user", min_length=1, max_length=100),
+    ) -> dict[str, list[str]]:
+        return await asyncio.to_thread(
+            service.repository.latest_profile_graph_paths, user_id
+        )
+
+    @app.post(
+        "/api/v1/profile-graph/edits",
+        response_model=ProfileGraphEditReceipt,
+    )
+    async def edit_profile_graph(
+        request: ProfileGraphEditRequest,
+    ) -> ProfileGraphEditReceipt:
+        receipt = await asyncio.to_thread(service.profile_graph_edit.edit, request)
+        if receipt.status == "failed":
+            raise HTTPException(status_code=404, detail=receipt.message)
+        return receipt
+
+    @app.post("/api/v1/profile-graph/rebuild")
+    async def rebuild_profile_graph(
+        user_id: str = Query(default="local-user", min_length=1, max_length=100),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            service.profile_graph_projector.rebuild_user, user_id
+        )
+
+    @app.put("/api/v1/profile-graph/layout")
+    async def save_profile_graph_layout(
+        request: ProfileGraphLayoutRequest,
+    ) -> dict[str, Any]:
+        saved = await asyncio.to_thread(
+            service.repository.save_profile_graph_layout,
+            request.user_id,
+            request.positions,
+        )
+        return {"saved": saved}
+
+    @app.post("/api/v1/memory-backfill/preview", response_model=MemoryBackfillPreview)
+    async def preview_memory_backfill(
+        request: MemoryBackfillPreviewRequest,
+    ) -> MemoryBackfillPreview:
+        return await asyncio.to_thread(
+            service.memory_backfill.preview,
+            user_id=request.user_id,
+            thread_id=request.thread_id,
+            limit=request.limit,
+        )
+
+    @app.post(
+        "/api/v1/memory-backfill/{run_id}/commit",
+        response_model=MemoryBackfillCommitResult,
+    )
+    async def commit_memory_backfill(
+        run_id: str,
+        request: MemoryBackfillCommitRequest,
+    ) -> MemoryBackfillCommitResult:
+        try:
+            return await asyncio.to_thread(
+                service.memory_backfill.commit,
+                user_id=request.user_id,
+                run_id=run_id,
+                candidate_ids=request.candidate_ids,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Backfill run not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/config/thresholds", response_model=AgentThresholds)
     async def get_thresholds() -> AgentThresholds:

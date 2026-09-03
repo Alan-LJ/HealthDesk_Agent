@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -64,7 +65,7 @@ class HealthKnowledgeService:
         lexical_mode: str = DEFAULT_LEXICAL_QUERY_MODE,
         expand_synonyms: bool = True,
     ) -> dict[str, Any]:
-        hits, mode = self._get().search(
+        retrieval = self._get().search_with_diagnostics(
             query,
             top_k=top_k,
             domains=domains,
@@ -74,14 +75,21 @@ class HealthKnowledgeService:
             lexical_mode=lexical_mode,
             expand_synonyms=expand_synonyms,
         )
+        diagnostics = retrieval.diagnostics
         return {
             "query": query,
-            "retrieval_mode": mode,
+            "retrieval_mode": diagnostics.retrieval_mode,
             "lexical_mode": lexical_mode,
             "synonym_expansion": expand_synonyms,
             # Child chunks are capped during ingestion; 4096 chars preserves the
             # complete searchable unit for raw-mode inspection in normal builds.
-            "hits": [hit.to_dict(max_chars=4096) for hit in hits],
+            "hits": [hit.to_dict(max_chars=4096) for hit in retrieval.hits],
+            "limitations": (
+                [diagnostics.dense_limitation]
+                if diagnostics.dense_limitation
+                else []
+            ),
+            "embedding": asdict(diagnostics),
             "safety_notice": "资料用于健康教育和办公健康趋势解释，不用于医疗诊断。",
         }
 
@@ -96,7 +104,7 @@ class HealthKnowledgeService:
         use_dense: bool = True,
         minimum_score: float = 0.2,
     ) -> dict[str, Any]:
-        hits, mode = self._get().search_visual(
+        hits, diagnostics = self._get().search_visual_with_diagnostics(
             query,
             top_k=top_k,
             domains=domains,
@@ -107,8 +115,14 @@ class HealthKnowledgeService:
         )
         return {
             "query": query,
-            "retrieval_mode": mode,
+            "retrieval_mode": diagnostics.retrieval_mode,
             "hits": [hit.to_dict(max_chars=1600) for hit in hits],
+            "limitations": (
+                [diagnostics.dense_limitation]
+                if diagnostics.dense_limitation
+                else []
+            ),
+            "embedding": asdict(diagnostics),
             "vlm_ready": self.vision.available,
             "remote_processing_enabled": self.vision.remote_processing_enabled,
             "privacy_notice": PRIVACY_NOTICE,

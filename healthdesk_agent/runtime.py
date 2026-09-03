@@ -1,7 +1,8 @@
-"""Auditable single-Agent workflow built with LangGraph.
+"""Auditable constrained hybrid Agent built with LangGraph.
 
-Sensor interpretation stays deterministic.  The optional language model only
-rewrites an already validated analysis into Xiao Ling's concise companion tone.
+Deterministic workflow code owns sensing, quality, thresholds, safety, and side
+effects.  The optional planner owns evidence selection, context decisions, and
+interaction strategy, then a guarded reasoner renders the final response.
 """
 
 from __future__ import annotations
@@ -11,13 +12,29 @@ import os
 import re
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypedDict
 from uuid import uuid4
 
+from .agent_planner import AgentPlanner, OpenAICompatiblePlanner
+from .agent_policy import (
+    EvidencePolicy,
+    LoopGuard,
+    PlanValidator,
+    SideEffectController,
+    build_execution_budget,
+)
+from .disclaimer_policy import health_disclaimer_notice
+from .external_routing import ExternalRoutingPolicy, LocalEvidenceGate
 from .intent import (
+    analysis_task_type,
+    apply_personal_context,
     build_evidence_requirements,
+    extract_weather_days,
+    extract_weather_location,
+    extract_weather_locations,
     history_hours,
     initial_tool_plan,
     parse_intent,
@@ -26,20 +43,35 @@ from .memory import ConversationMemoryManager, estimate_tokens
 from .reasoner import OpenAICompatibleReasoner
 from .repository import AgentRepository
 from .schemas import (
+    AgentInput,
     AgentFinalOutput,
     AgentRunResponse,
+    AgentTraceEvent,
+    EffectProposal,
+    EvidenceProgress,
     EvidenceRequirement,
     EvidenceReport,
+    ExecutionBudget,
+    ExternalRouteDecision,
     IntentBundle,
     FeatureEnvelope,
+    LocalEvidenceDecision,
+    PetActionOutput,
+    PlannerDecision,
+    PlannedToolCall,
+    ReminderCandidate,
+    ResponseDraft,
+    ToolObservation,
 )
-from .tools import HealthDeskTools
+from .tools import HealthDeskTools, ToolExecutor
 from .user_profile import load_active_profile, personalize_text
 
 try:  # The fallback keeps core tests and offline setup usable before installation.
     from langgraph.graph import END, START, StateGraph
+    from langgraph.errors import GraphRecursionError
 except ImportError:  # pragma: no cover - exercised only in incomplete environments
     END = START = StateGraph = None
+    GraphRecursionError = RuntimeError
 
 try:  # SQLite checkpointing is optional only for incomplete/offline installations.
     from langgraph.checkpoint.sqlite import SqliteSaver
@@ -48,6 +80,7 @@ except ImportError:  # pragma: no cover
 
 
 class AgentGraphState(TypedDict, total=False):
+    agent_input: dict[str, Any]
     task: str
     user_id: str
     thread_id: str
@@ -60,9 +93,23 @@ class AgentGraphState(TypedDict, total=False):
     selected_tools: list[str]
     tool_plan: list[dict[str, Any]]
     called_tool_specs: list[str]
+    called_fingerprints: list[str]
+    tool_observations: list[dict[str, Any]]
+    latest_tool_observations: list[dict[str, Any]]
     tool_round: int
-    max_tool_rounds: int
     evidence_sufficient: bool
+    evidence_progress: dict[str, Any]
+    external_route: dict[str, Any]
+    local_evidence_decision: dict[str, Any]
+    automatic_web_attempted: bool
+    automatic_web_batches: int
+    execution_budget: dict[str, Any]
+    planner_decision: dict[str, Any]
+    planner_mode: str
+    planner_runtime: str
+    planner_error: str
+    stop_reason: str
+    effect_result: dict[str, Any]
     conversation_context: dict[str, Any]
     recalled_memories: list[dict[str, Any]]
     context_stats: dict[str, Any]
@@ -85,8 +132,8 @@ class _SequentialFallback:
         current: AgentGraphState = dict(state)
         for node in (
             self.runtime._load_context_node,
-            self.runtime._parse_intent_node,
             self.runtime._recall_memory_node,
+            self.runtime._parse_intent_node,
             self.runtime._budget_context_node,
             self.runtime._execute_tools_node,
         ):
@@ -108,7 +155,7 @@ class _SequentialFallback:
 
 
 class HealthDeskRuntime:
-    """A compact, explainable graph: context -> tools -> reason -> guard -> trace."""
+    """A constrained Agent graph with deterministic policy and effect boundaries."""
 
     _UNSAFE_REPLACEMENTS = {
         "确诊": "判断",
@@ -150,15 +197,29 @@ class HealthDeskRuntime:
         repository: AgentRepository,
         tools: HealthDeskTools | None = None,
         reasoner: OpenAICompatibleReasoner | None = None,
+        planner: AgentPlanner | None = None,
         checkpoint_path: str | Path | None = None,
     ) -> None:
         self.repository = repository
         self.tools = tools or HealthDeskTools(repository)
         self.reasoner = reasoner or OpenAICompatibleReasoner()
-        self.memory = ConversationMemoryManager(repository)
-        self.max_tool_rounds = max(
-            1,
-            min(int(os.getenv("HDA_AGENT_MAX_TOOL_ROUNDS", "2")), 3),
+        self.planner = planner or OpenAICompatiblePlanner(self.reasoner)
+        self.tool_executor = ToolExecutor(self.tools.registry)
+        self.plan_validator = PlanValidator(self.tools.registry)
+        self.evidence_policy = EvidencePolicy()
+        self.external_routing = ExternalRoutingPolicy()
+        self.local_evidence_gate = LocalEvidenceGate()
+        self.loop_guard = LoopGuard()
+        self.side_effects = SideEffectController(repository)
+        self.memory = ConversationMemoryManager(
+            repository,
+            reasoner=self.reasoner,
+            graph_projector=getattr(self.tools, "profile_graph_projector", None),
+            graph_query=getattr(self.tools, "profile_graph_query", None),
+        )
+        self.recursion_limit = max(
+            8,
+            min(int(os.getenv("HDA_AGENT_RECURSION_LIMIT", "32")), 128),
         )
         self._checkpoint_connection: sqlite3.Connection | None = None
         self.checkpointer: Any | None = None
@@ -202,6 +263,10 @@ class HealthDeskRuntime:
         builder.add_node("parse_intent", self._parse_intent_node)
         builder.add_node("recall_memory", self._recall_memory_node)
         builder.add_node("budget_context", self._budget_context_node)
+        builder.add_node("agent_plan", self._agent_plan_node)
+        builder.add_node("agent_execute_tools", self._agent_execute_tools_node)
+        builder.add_node("agent_assess_progress", self._agent_assess_progress_node)
+        builder.add_node("authorize_effect", self._authorize_effect_node)
         builder.add_node("execute_tools", self._execute_tools_node)
         builder.add_node("assess_evidence", self._assess_evidence_node)
         builder.add_node("reason", self._reason_node)
@@ -210,10 +275,27 @@ class HealthDeskRuntime:
         builder.add_node("compact_context", self._compact_context_node)
         builder.add_node("persist_trace", self._persist_node)
         builder.add_edge(START, "load_context")
-        builder.add_edge("load_context", "parse_intent")
-        builder.add_edge("parse_intent", "recall_memory")
-        builder.add_edge("recall_memory", "budget_context")
-        builder.add_edge("budget_context", "execute_tools")
+        builder.add_edge("load_context", "recall_memory")
+        builder.add_edge("recall_memory", "parse_intent")
+        builder.add_edge("parse_intent", "budget_context")
+        builder.add_edge("budget_context", "agent_plan")
+        builder.add_conditional_edges(
+            "agent_plan",
+            self._agent_plan_route,
+            {
+                "agent_tools": "agent_execute_tools",
+                "offline_tools": "execute_tools",
+                "authorize": "authorize_effect",
+                "reason": "reason",
+            },
+        )
+        builder.add_edge("agent_execute_tools", "agent_assess_progress")
+        builder.add_conditional_edges(
+            "agent_assess_progress",
+            self._agent_progress_route,
+            {"continue": "agent_plan", "reason": "reason"},
+        )
+        builder.add_edge("authorize_effect", "reason")
         builder.add_edge("execute_tools", "assess_evidence")
         builder.add_conditional_edges(
             "assess_evidence",
@@ -231,12 +313,110 @@ class HealthDeskRuntime:
     def _trace(node: str, **details: Any) -> dict[str, Any]:
         return {"node": node, "at": datetime.now(timezone.utc).isoformat(), **details}
 
+    @staticmethod
+    def _structured_trace_events(
+        trace: list[dict[str, Any]],
+        *,
+        start_sequence: int = 1,
+    ) -> list[AgentTraceEvent]:
+        events = []
+        for sequence, value in enumerate(trace, start=start_sequence):
+            details = {
+                key: item
+                for key, item in value.items()
+                if key not in {"node", "at", "status", "elapsed_ms"}
+            }
+            events.append(
+                AgentTraceEvent(
+                    sequence=sequence,
+                    node=str(value.get("node") or "unknown"),
+                    recorded_at=datetime.fromisoformat(
+                        str(value.get("at") or datetime.now(timezone.utc).isoformat()).replace(
+                            "Z", "+00:00"
+                        )
+                    ),
+                    status=str(value.get("status") or "ok"),
+                    elapsed_ms=max(0, int(value.get("elapsed_ms") or 0)),
+                    details=details,
+                )
+            )
+        return events
+
     def _route_tools(self, task: str) -> list[str]:
-        return [item["name"] for item in initial_tool_plan(parse_intent(task))]
+        intent = parse_intent(task)
+        route = self.external_routing.decide(task, intent)
+        return [item["name"] for item in self._initial_tool_plan(intent, route)]
+
+    def _initial_tool_plan(
+        self,
+        intent: IntentBundle,
+        external_route: ExternalRouteDecision | None = None,
+    ) -> list[dict[str, Any]]:
+        route = external_route or self.external_routing.decide(intent.raw_task, intent)
+        plan = [] if route.mode in {"weather", "direct_web"} else initial_tool_plan(intent)
+        if route.mode == "weather":
+            locations = extract_weather_locations(intent.raw_task)
+            definitions = self.tools.registry.definitions_for_capability("weather")
+            if locations and definitions:
+                days = extract_weather_days(intent.raw_task)
+                plan.extend(
+                    {
+                        "name": definitions[0].name,
+                        "arguments": {
+                            "location": location,
+                            "days": days,
+                            "units": "metric",
+                        },
+                    }
+                    for location in locations
+                )
+        elif route.mode == "direct_web":
+            definitions = self.tools.registry.definitions_for_capability("web_search")
+            if definitions:
+                arguments: dict[str, Any] = {
+                    "query": intent.raw_task,
+                    "max_results": 5,
+                    "language": "zh",
+                }
+                if route.freshness:
+                    arguments["freshness"] = route.freshness
+                plan.append(
+                    {
+                        "name": definitions[0].name,
+                        "arguments": arguments,
+                    }
+                )
+        return plan
+
+    def _web_fallback_plan(
+        self,
+        intent: IntentBundle,
+        route: ExternalRouteDecision,
+    ) -> list[dict[str, Any]]:
+        if not route.web_fallback_allowed:
+            return []
+        definitions = self.tools.registry.definitions_for_capability("web_search")
+        if not definitions:
+            return []
+        arguments: dict[str, Any] = {
+            "query": intent.raw_task,
+            "max_results": 5,
+            "language": "zh",
+        }
+        if route.freshness:
+            arguments["freshness"] = route.freshness
+        return [{"name": definitions[0].name, "arguments": arguments}]
 
     @staticmethod
     def _is_knowledge_question(task: str) -> bool:
         return "knowledge_qa" in parse_intent(task).intents
+
+    def _is_external_request(self, task: str) -> bool:
+        intent = parse_intent(task)
+        return self.external_routing.decide(task, intent).mode in {
+            "weather",
+            "direct_web",
+        }
 
     @classmethod
     def _knowledge_domains(cls, task: str, risk_tags: list[str]) -> list[str]:
@@ -269,12 +449,26 @@ class HealthDeskRuntime:
         return sorted(domains)
 
     def _load_context_node(self, state: AgentGraphState) -> AgentGraphState:
-        context = self.memory.recent_context(state["user_id"], state["thread_id"])
+        external_request = self._is_external_request(state["task"])
+        context = (
+            {
+                "recent_messages": [],
+                "thread_summary": {},
+                "recent_message_tokens": 0,
+                "recent_message_pages_loaded": 0,
+                "recent_message_rows_loaded": 0,
+                "recent_message_scan_limit_reached": False,
+                "summary_tokens": 0,
+            }
+            if external_request
+            else self.memory.recent_context(state["user_id"], state["thread_id"])
+        )
         return {
             "conversation_context": context,
             "trace": [
                 self._trace(
                     "load_context",
+                    status="skipped_external_request" if external_request else "ok",
                     user_id=state["user_id"],
                     thread_id=state["thread_id"],
                     recent_messages=len(context.get("recent_messages", [])),
@@ -289,12 +483,19 @@ class HealthDeskRuntime:
         }
 
     def _parse_intent_node(self, state: AgentGraphState) -> AgentGraphState:
-        intent = parse_intent(state["task"])
+        intent = apply_personal_context(
+            parse_intent(state["task"]),
+            list(state.get("recalled_memories", [])),
+        )
+        external_route = self.external_routing.decide(state["task"], intent)
+        local_evidence = LocalEvidenceDecision()
         requirements = build_evidence_requirements(intent)
-        plan = initial_tool_plan(intent)
+        plan = self._initial_tool_plan(intent, external_route)
         selected = [str(item["name"]) for item in plan]
         return {
             "intent_bundle": intent.model_dump(mode="json"),
+            "external_route": external_route.model_dump(mode="json"),
+            "local_evidence_decision": local_evidence.model_dump(mode="json"),
             "evidence_requirements": [
                 requirement.model_dump(mode="json") for requirement in requirements
             ],
@@ -310,20 +511,53 @@ class HealthDeskRuntime:
                     side_effect=intent.side_effect,
                     confidence=intent.confidence,
                 ),
+                self._trace(
+                    "external_route",
+                    status=external_route.mode,
+                    reason_code=external_route.reason_code,
+                    matched_cues=external_route.matched_cues,
+                    freshness=external_route.freshness,
+                    web_fallback_allowed=external_route.web_fallback_allowed,
+                ),
                 self._trace("route_tools", tools=selected),
             ],
         }
 
     def _recall_memory_node(self, state: AgentGraphState) -> AgentGraphState:
-        memories = self.memory.search_memories(state["user_id"], state["task"], limit=5)
+        external_request = self._is_external_request(state["task"])
+        memories = (
+            []
+            if external_request
+            else self.memory.search_memories(state["user_id"], state["task"], limit=5)
+        )
         return {
             "recalled_memories": memories,
             "trace": [
                 *state.get("trace", []),
                 self._trace(
                     "recall_memory",
+                    status="skipped_external_request" if external_request else "ok",
                     count=len(memories),
                     memory_ids=[item["memory_id"] for item in memories],
+                    graph_path_ids=[
+                        item["graph_path_id"]
+                        for item in memories
+                        if item.get("graph_path_id")
+                    ],
+                    graph_node_ids=list(
+                        dict.fromkeys(
+                            node_id
+                            for item in memories
+                            for node_id in item.get("graph_node_ids", [])
+                        )
+                    )[:40],
+                    graph_edge_ids=list(
+                        dict.fromkeys(
+                            edge_id
+                            for item in memories
+                            for edge_id in item.get("graph_edge_ids", [])
+                        )
+                    )[:60],
                 ),
             ],
         }
@@ -338,6 +572,691 @@ class HealthDeskRuntime:
         return {
             "context_stats": stats,
             "trace": [*state.get("trace", []), self._trace("budget_context", **stats)],
+        }
+
+    def _agent_plan_node(self, state: AgentGraphState) -> AgentGraphState:
+        trace = list(state.get("trace", []))
+        intent = IntentBundle.model_validate(state["intent_bundle"])
+        external_route = ExternalRouteDecision.model_validate(
+            state.get("external_route") or {}
+        )
+        local_evidence = LocalEvidenceDecision.model_validate(
+            state.get("local_evidence_decision") or {}
+        )
+        agent_input = AgentInput.model_validate(state["agent_input"])
+        budget = ExecutionBudget.model_validate(state["execution_budget"])
+        if "personal_context" in intent.intents and not intent.requires_knowledge:
+            return {
+                "planner_mode": "stopped",
+                "planner_runtime": "personal_context_recall",
+                "selected_tools": [],
+                "trace": [
+                    *trace,
+                    self._trace(
+                        "agent_plan",
+                        status="personal_context_recall",
+                        recalled_memory_count=len(state.get("recalled_memories", [])),
+                    ),
+                ],
+            }
+        budget_reason = self.loop_guard.budget_reason(budget)
+        if budget_reason:
+            return {
+                "planner_mode": "stopped",
+                "stop_reason": budget_reason,
+                "trace": [*trace, self._trace("agent_plan", status=budget_reason)],
+            }
+        if (
+            agent_input.mode == "user_request"
+            and agent_input.knowledge_response_mode == "raw_chunks"
+        ):
+            plan = self._initial_tool_plan(intent, external_route)
+            return {
+                "planner_mode": "offline",
+                "planner_runtime": "raw_chunks_workflow",
+                "tool_plan": plan,
+                "selected_tools": [str(item["name"]) for item in plan],
+                "trace": [
+                    *trace,
+                    self._trace(
+                        "agent_plan",
+                        status="offline_fallback",
+                        reason="raw_chunks_mode",
+                    ),
+                ],
+            }
+        if (
+            self.planner.available
+            and agent_input.mode == "user_request"
+            and external_route.mode in {"weather", "direct_web"}
+            and not state.get("tool_observations")
+        ):
+            plan = self._initial_tool_plan(intent, external_route)
+            definitions = [
+                self.tools.registry.definition(str(item["name"])) for item in plan
+            ]
+            if plan and all(
+                definition is not None and definition.origin == "mcp"
+                for definition in definitions
+            ):
+                decision = PlannerDecision(
+                    action="call_tools",
+                    tool_calls=[
+                        PlannedToolCall(
+                            name=str(item["name"]),
+                            arguments=dict(item.get("arguments") or {}),
+                            purpose="获取当前消息明确请求的实时公开信息",
+                        )
+                        for item in plan
+                    ],
+                    rationale_summary="明确外部信息意图使用确定性快速路由。",
+                    confidence=1.0,
+                )
+                validation = self.plan_validator.validate(
+                    decision,
+                    agent_input,
+                    intent=intent,
+                    external_route=external_route,
+                    local_evidence=local_evidence,
+                )
+                if validation.valid:
+                    budget.supersteps += 1
+                    return {
+                        "planner_mode": "online",
+                        "planner_runtime": "deterministic_external_route",
+                        "planner_decision": decision.model_dump(mode="json"),
+                        "selected_tools": [call.name for call in decision.tool_calls],
+                        "execution_budget": budget.model_dump(mode="json"),
+                        "trace": [
+                            *trace,
+                            self._trace(
+                                "agent_plan",
+                                status="deterministic_external_route",
+                                action="call_tools",
+                                planned_tools=[call.name for call in decision.tool_calls],
+                                elapsed_ms=0,
+                                input_tokens=0,
+                                output_tokens=0,
+                            ),
+                        ],
+                    }
+            if not plan:
+                return {
+                    "planner_mode": "stopped",
+                    "planner_runtime": "deterministic_external_route",
+                    "stop_reason": "external_tool_unavailable",
+                    "trace": [
+                        *trace,
+                        self._trace(
+                            "agent_plan",
+                            status="external_tool_unavailable",
+                            route=external_route.mode,
+                        ),
+                    ],
+                }
+        if (
+            self.planner.available
+            and agent_input.mode == "user_request"
+            and external_route.mode == "local_then_web"
+            and not state.get("tool_observations")
+        ):
+            decision = PlannerDecision(
+                action="call_tools",
+                evidence_gaps=["local_health_knowledge"],
+                tool_calls=[
+                    PlannedToolCall(
+                        name="search_health_knowledge",
+                        arguments={"query": state["task"], "top_k": 5},
+                        purpose="先检索本地健康知识并评估证据质量",
+                    )
+                ],
+                rationale_summary="健康知识请求先使用本地知识库。",
+                confidence=1.0,
+            )
+            validation = self.plan_validator.validate(
+                decision,
+                agent_input,
+                intent=intent,
+                external_route=external_route,
+                local_evidence=local_evidence,
+            )
+            if validation.valid:
+                budget.supersteps += 1
+                return {
+                    "planner_mode": "online",
+                    "planner_runtime": "deterministic_local_knowledge_route",
+                    "planner_decision": decision.model_dump(mode="json"),
+                    "selected_tools": ["search_health_knowledge"],
+                    "execution_budget": budget.model_dump(mode="json"),
+                    "trace": [
+                        *trace,
+                        self._trace(
+                            "agent_plan",
+                            status="deterministic_local_knowledge_route",
+                            action="call_tools",
+                            planned_tools=["search_health_knowledge"],
+                        ),
+                    ],
+                }
+        if (
+            external_route.mode == "local_then_web"
+            and local_evidence.status == "insufficient"
+            and not state.get("automatic_web_attempted", False)
+            and int(state.get("automatic_web_batches", 0)) < 1
+        ):
+            fallback_plan = self._web_fallback_plan(intent, external_route)
+            if fallback_plan:
+                decision = PlannerDecision(
+                    action="call_tools",
+                    tool_calls=[
+                        PlannedToolCall(
+                            name=str(item["name"]),
+                            arguments=dict(item.get("arguments") or {}),
+                            purpose="本地健康知识证据不足，补充公开网页证据",
+                        )
+                        for item in fallback_plan
+                    ],
+                    rationale_summary="本地证据门判定不足，执行一次自动联网补充。",
+                    confidence=1.0,
+                )
+                validation = self.plan_validator.validate(
+                    decision,
+                    agent_input,
+                    intent=intent,
+                    external_route=external_route,
+                    local_evidence=local_evidence,
+                )
+                if validation.valid:
+                    budget.supersteps += 1
+                    return {
+                        "planner_mode": "online",
+                        "planner_runtime": "deterministic_web_fallback",
+                        "planner_decision": decision.model_dump(mode="json"),
+                        "selected_tools": list(
+                            dict.fromkeys(
+                                [
+                                    *state.get("selected_tools", []),
+                                    *(call.name for call in decision.tool_calls),
+                                ]
+                            )
+                        ),
+                        "execution_budget": budget.model_dump(mode="json"),
+                        "trace": [
+                            *trace,
+                            self._trace(
+                                "automatic_web_fallback",
+                                status="authorized",
+                                reason_code=local_evidence.reason_code,
+                                local_evidence_status=local_evidence.status,
+                                batch=1,
+                            ),
+                        ],
+                    }
+        if not self.planner.available:
+            if agent_input.mode == "reminder_candidate":
+                decision = self._offline_reminder_decision(state, agent_input)
+                return {
+                    "planner_mode": "offline_reminder",
+                    "planner_runtime": "workflow_fallback:reminder",
+                    "planner_decision": decision.model_dump(mode="json"),
+                    "execution_budget": budget.model_dump(mode="json"),
+                    "trace": [
+                        *trace,
+                        self._trace(
+                            "agent_plan",
+                            status="offline_reminder_fallback",
+                            action=decision.action,
+                        ),
+                    ],
+                }
+            plan = self._initial_tool_plan(intent, external_route)
+            return {
+                "planner_mode": "offline",
+                "planner_runtime": "model_unavailable",
+                "tool_plan": plan,
+                "selected_tools": [str(item["name"]) for item in plan],
+                "trace": [
+                    *trace,
+                    self._trace(
+                        "agent_plan",
+                        status="offline_fallback",
+                        reason="model_unavailable",
+                    ),
+                ],
+            }
+        invocation = self.planner.plan(
+            agent_input,
+            intent=intent,
+            conversation_context=state.get("conversation_context", {}),
+            recalled_memories=state.get("recalled_memories", []),
+            evidence=EvidenceProgress.model_validate(state.get("evidence_progress") or {}),
+            observations=[
+                ToolObservation.model_validate(item)
+                for item in state.get("tool_observations", [])
+            ],
+            tool_catalog=self.tools.planner_definitions(),
+            budget=budget,
+            external_route=external_route,
+            local_evidence=local_evidence,
+        )
+        budget.model_calls += 1
+        budget.supersteps += 1
+        budget.total_input_tokens += invocation.input_tokens
+        budget.total_output_tokens += invocation.output_tokens
+        if not invocation.ok or invocation.decision is None:
+            has_external_evidence = bool(
+                any(
+                    ToolObservation.model_validate(item).origin == "mcp"
+                    and ToolObservation.model_validate(item).status == "ok"
+                    for item in state.get("tool_observations", [])
+                )
+            )
+            if has_external_evidence:
+                return {
+                    "planner_mode": "stopped",
+                    "planner_runtime": invocation.runtime,
+                    "planner_error": invocation.error_type or "planner_failed",
+                    "stop_reason": "external_synthesis_failed",
+                    "execution_budget": budget.model_dump(mode="json"),
+                    "trace": [
+                        *trace,
+                        self._trace(
+                            "agent_plan",
+                            status="external_synthesis_fallback",
+                            reason=invocation.error_type or "planner_failed",
+                            elapsed_ms=invocation.elapsed_ms,
+                            input_tokens=invocation.input_tokens,
+                            output_tokens=invocation.output_tokens,
+                        ),
+                    ],
+                }
+            plan = self._initial_tool_plan(intent, external_route)
+            return {
+                "planner_mode": "offline",
+                "planner_runtime": invocation.runtime,
+                "planner_error": invocation.error_type or "planner_failed",
+                "tool_plan": plan,
+                "selected_tools": [str(item["name"]) for item in plan],
+                "execution_budget": budget.model_dump(mode="json"),
+                "trace": [
+                    *trace,
+                    self._trace(
+                        "agent_plan",
+                        status="offline_fallback",
+                        reason=invocation.error_type or "planner_failed",
+                        elapsed_ms=invocation.elapsed_ms,
+                        input_tokens=invocation.input_tokens,
+                        output_tokens=invocation.output_tokens,
+                    ),
+                ],
+            }
+        validation = self.plan_validator.validate(
+            invocation.decision,
+            agent_input,
+            intent=intent,
+            external_route=external_route,
+            local_evidence=local_evidence,
+        )
+        web_calls = [
+            call
+            for call in invocation.decision.tool_calls
+            if (
+                (definition := self.tools.registry.definition(call.name)) is not None
+                and definition.origin == "mcp"
+                and definition.capability == "web_search"
+            )
+        ]
+        if web_calls and (
+            state.get("automatic_web_attempted", False)
+            or int(state.get("automatic_web_batches", 0)) >= 1
+        ):
+            validation.errors.append("external_web_batch_limit")
+            validation.valid = False
+        guard = self.loop_guard.check_plan(
+            invocation.decision,
+            set(state.get("called_fingerprints", [])),
+            budget,
+        )
+        if not validation.valid or guard.should_stop:
+            stop_reason = guard.stop_reason or "invalid_plan"
+            return {
+                "planner_mode": "stopped",
+                "planner_runtime": invocation.runtime,
+                "planner_error": ",".join(validation.errors),
+                "stop_reason": stop_reason,
+                "execution_budget": budget.model_dump(mode="json"),
+                "trace": [
+                    *trace,
+                    self._trace(
+                        "agent_plan",
+                        status=stop_reason,
+                        validation_errors=validation.errors,
+                        duplicate_fingerprints=guard.duplicate_fingerprints,
+                        elapsed_ms=invocation.elapsed_ms,
+                    ),
+                ],
+            }
+        return {
+            "planner_mode": "online",
+            "planner_runtime": invocation.runtime,
+            "planner_decision": invocation.decision.model_dump(mode="json"),
+            "execution_budget": budget.model_dump(mode="json"),
+            "trace": [
+                *trace,
+                self._trace(
+                    "agent_plan",
+                    status="ok",
+                    action=invocation.decision.action,
+                    evidence_gaps=invocation.decision.evidence_gaps,
+                    planned_tools=[item.name for item in invocation.decision.tool_calls],
+                    elapsed_ms=invocation.elapsed_ms,
+                    input_tokens=invocation.input_tokens,
+                    output_tokens=invocation.output_tokens,
+                ),
+            ],
+        }
+
+    def _offline_reminder_decision(
+        self,
+        state: AgentGraphState,
+        agent_input: AgentInput,
+    ) -> PlannerDecision:
+        candidate = agent_input.reminder_candidate
+        if candidate is None:
+            return PlannerDecision(action="suppress", rationale_summary="candidate_missing")
+        knowledge = state.get("observations", {}).get("search_health_knowledge")
+        if candidate.knowledge_query and knowledge is None:
+            return PlannerDecision(
+                action="call_tools",
+                evidence_gaps=["grounded_reminder_copy"],
+                tool_calls=[
+                    PlannedToolCall(
+                        name="search_health_knowledge",
+                        arguments={
+                            "query": candidate.knowledge_query,
+                            "top_k": 5,
+                            "domains": candidate.knowledge_domains,
+                        },
+                        purpose="ground the deterministic reminder in local health evidence",
+                    )
+                ],
+                rationale_summary="Use local evidence before the fallback reminder.",
+            )
+        policy = self.repository.get_reminder_policy()
+        if policy.mute_proactive or datetime.now(timezone.utc) >= candidate.expires_at:
+            return PlannerDecision(
+                action="suppress",
+                rationale_summary=(
+                    "proactive_reminders_muted"
+                    if policy.mute_proactive
+                    else "candidate_expired"
+                ),
+            )
+        messages = {
+            "continuous_work": "已经连续工作一段时间了，起来活动一下肩颈再继续吧。",
+            "posture_low_sustained": "坐姿评分持续偏低，先活动一下，再舒服地坐好吧。",
+            "screen_distance_too_close_sustained": "离屏距离持续偏近，稍微坐远一些，让眼睛休息一下吧。",
+            "heart_rate_attention": "当前心率读数需要留意，先暂停并安静休息后再观察。",
+            "environment_attention": "当前环境温湿度不太舒适，可以通风或适当调整一下。",
+            "wellness_break_priority": "综合状态提示休息优先级较高，五分钟内活动一下吧。",
+        }
+        sources = [
+            str(hit.get("citation"))
+            for hit in list((knowledge or {}).get("hits") or [])[:5]
+            if hit.get("citation")
+        ]
+        message = messages.get(candidate.kind, "当前状态适合短暂休息一下。")
+        return PlannerDecision(
+            action="notify_now",
+            response=ResponseDraft(
+                summary=message,
+                recommendations=[],
+                sources=sources,
+                pet_action=PetActionOutput(
+                    emotion="encouraging",
+                    animation="stretch",
+                    message=message,
+                    priority=candidate.priority,
+                    reason=candidate.reason,
+                ),
+            ),
+            effect=EffectProposal(
+                effect_type="proactive_notification",
+                idempotency_key=f"reminder:{candidate.candidate_id}",
+                candidate_id=candidate.candidate_id,
+                payload={"message": message, "kind": candidate.kind},
+            ),
+            rationale_summary="Deterministic eligible reminder fallback.",
+            confidence=1.0,
+        )
+
+    @staticmethod
+    def _agent_plan_route(state: AgentGraphState) -> str:
+        mode = state.get("planner_mode")
+        if mode == "offline":
+            return "offline_tools"
+        if mode == "stopped":
+            return "reason"
+        decision = PlannerDecision.model_validate(state["planner_decision"])
+        if decision.action == "call_tools":
+            return "agent_tools"
+        return "authorize"
+
+    def _agent_execute_tools_node(self, state: AgentGraphState) -> AgentGraphState:
+        decision = PlannerDecision.model_validate(state["planner_decision"])
+        results = self.tool_executor.execute(
+            decision.tool_calls,
+            agent_input=AgentInput.model_validate(state["agent_input"]),
+            intent=IntentBundle.model_validate(state["intent_bundle"]),
+            privacy_guard=self.plan_validator.privacy_guard,
+        )
+        observations = dict(state.get("observations", {}))
+        selected = list(state.get("selected_tools", []))
+        fingerprints = list(state.get("called_fingerprints", []))
+        trace = list(state.get("trace", []))
+        round_number = int(state.get("tool_round", 0)) + 1
+        for call, result in zip(decision.tool_calls, results, strict=True):
+            fingerprint = ToolExecutor.fingerprint(call.name, call.arguments)
+            fingerprints.append(fingerprint)
+            if call.name not in selected:
+                selected.append(call.name)
+            if result.status == "ok":
+                if call.name == "query_metric_history":
+                    history = dict(observations.get(call.name) or {})
+                    history[str(call.arguments.get("metric") or "unknown")] = result.result
+                    observations[call.name] = history
+                else:
+                    observations[call.name] = result.result
+            else:
+                observations[call.name] = {
+                    "error": result.error_type or result.status,
+                    "limitations": result.limitations,
+                }
+            retrieval_trace = self._retrieval_trace_details(
+                result.result if result.status == "ok" else None
+            ) if call.name in {
+                "search_health_knowledge",
+                "search_visual_knowledge",
+            } else {}
+            trace.append(
+                self._trace(
+                    "agent_tool",
+                    tool=call.name,
+                    call_id=call.call_id,
+                    round=round_number,
+                    status=result.status,
+                    elapsed_ms=result.elapsed_ms,
+                    evidence_ids=result.evidence_ids,
+                    error_type=result.error_type,
+                    origin=result.origin,
+                    server_id=result.server_id,
+                    remote_tool_name=result.remote_tool_name,
+                    audit_tags=result.audit_tags,
+                    **retrieval_trace,
+                )
+            )
+        budget = ExecutionBudget.model_validate(state["execution_budget"])
+        budget.tool_calls += len(results)
+        budget.supersteps += 1
+        web_batch = any(
+            (
+                (definition := self.tools.registry.definition(call.name)) is not None
+                and definition.origin == "mcp"
+                and definition.capability == "web_search"
+            )
+            for call in decision.tool_calls
+        )
+        all_observations = [*state.get("tool_observations", [])]
+        all_observations.extend(item.model_dump(mode="json") for item in results)
+        return {
+            "observations": observations,
+            "selected_tools": selected,
+            "called_fingerprints": fingerprints,
+            "tool_observations": all_observations,
+            "latest_tool_observations": [item.model_dump(mode="json") for item in results],
+            "tool_round": round_number,
+            "automatic_web_attempted": bool(
+                state.get("automatic_web_attempted", False) or web_batch
+            ),
+            "automatic_web_batches": int(state.get("automatic_web_batches", 0))
+            + (1 if web_batch else 0),
+            "execution_budget": budget.model_dump(mode="json"),
+            "trace": trace,
+        }
+
+    def _agent_assess_progress_node(self, state: AgentGraphState) -> AgentGraphState:
+        decision = PlannerDecision.model_validate(state["planner_decision"])
+        external_route = ExternalRouteDecision.model_validate(
+            state.get("external_route") or {}
+        )
+        local_evidence = LocalEvidenceDecision.model_validate(
+            state.get("local_evidence_decision") or {}
+        )
+        latest = [
+            ToolObservation.model_validate(item)
+            for item in state.get("latest_tool_observations", [])
+        ]
+        if (
+            external_route.mode == "local_then_web"
+            and any(item.tool_name == "search_health_knowledge" for item in latest)
+        ):
+            knowledge_result = state.get("observations", {}).get(
+                "search_health_knowledge"
+            )
+            local_evidence = self.local_evidence_gate.assess(
+                knowledge_result if isinstance(knowledge_result, dict) else None
+            )
+        previous = EvidenceProgress.model_validate(state.get("evidence_progress") or {})
+        progress = self.evidence_policy.assess(
+            previous.evidence_ids,
+            latest,
+            evidence_gaps=decision.evidence_gaps,
+        )
+        stop_reason = self.loop_guard.progress_reason(progress)
+        fallback_can_continue = bool(
+            external_route.mode == "local_then_web"
+            and local_evidence.status in {"review", "insufficient"}
+            and external_route.web_fallback_allowed
+            and not state.get("automatic_web_attempted", False)
+            and int(state.get("automatic_web_batches", 0)) < 1
+            and self.tools.registry.definitions_for_capability("web_search")
+        )
+        if fallback_can_continue:
+            stop_reason = None
+            if progress.status == "blocked":
+                progress = progress.model_copy(
+                    update={"status": "need_more", "stop_reason": None}
+                )
+        report = EvidenceReport(
+            status=progress.status,
+            satisfied=progress.satisfied,
+            missing=progress.missing,
+            limitations=progress.limitations,
+            assessed_round=int(state.get("tool_round", 0)),
+            evidence_ids=progress.evidence_ids,
+            new_evidence_count=progress.new_evidence_count,
+            stop_reason=stop_reason,
+        )
+        return {
+            "evidence_progress": progress.model_dump(mode="json"),
+            "evidence_report": report.model_dump(mode="json"),
+            "local_evidence_decision": local_evidence.model_dump(mode="json"),
+            "evidence_sufficient": progress.status in {"sufficient", "limited"},
+            "stop_reason": stop_reason or state.get("stop_reason", ""),
+            "trace": [
+                *state.get("trace", []),
+                self._trace(
+                    "agent_assess_progress",
+                    status=progress.status,
+                    new_evidence_count=progress.new_evidence_count,
+                    evidence_count=len(progress.evidence_ids),
+                    stop_reason=stop_reason,
+                ),
+                self._trace(
+                    "local_evidence_gate",
+                    status=local_evidence.status,
+                    reason_code=local_evidence.reason_code,
+                    hit_count=local_evidence.hit_count,
+                    best_score=local_evidence.best_score,
+                    citations_available=local_evidence.citations_available,
+                )
+                if external_route.mode == "local_then_web"
+                else self._trace("local_evidence_gate", status="not_applicable"),
+            ],
+        }
+
+    @staticmethod
+    def _agent_progress_route(state: AgentGraphState) -> str:
+        return "reason" if state.get("stop_reason") else "continue"
+
+    def _authorize_effect_node(self, state: AgentGraphState) -> AgentGraphState:
+        decision = PlannerDecision.model_validate(state["planner_decision"])
+        agent_input = AgentInput.model_validate(state["agent_input"])
+        authorization = self.side_effects.authorize(
+            decision,
+            agent_input,
+            state["trace_id"],
+        )
+        if authorization.allowed:
+            authorization = self.side_effects.commit(
+                decision,
+                authorization,
+                agent_input,
+                state["trace_id"],
+            )
+        observations = dict(state.get("observations", {}))
+        effect = decision.effect
+        if (
+            authorization.allowed
+            and effect is not None
+            and effect.effect_type == "reminder_policy_update"
+        ):
+            observations["set_reminder_policy"] = authorization.result.get(
+                "reminder_policy", {}
+            )
+        return {
+            "observations": observations,
+            "effect_result": {
+                "allowed": authorization.allowed,
+                "reason": authorization.reason,
+                "idempotency_key": authorization.idempotency_key,
+                **authorization.result,
+            },
+            "stop_reason": (
+                state.get("stop_reason", "")
+                if authorization.allowed
+                else authorization.reason
+            ),
+            "trace": [
+                *state.get("trace", []),
+                self._trace(
+                    "authorize_effect",
+                    status="ok" if authorization.allowed else "blocked",
+                    action=decision.action,
+                    reason=authorization.reason,
+                    idempotency_key=authorization.idempotency_key,
+                ),
+            ],
         }
 
     @staticmethod
@@ -372,6 +1291,25 @@ class HealthDeskRuntime:
             return task
         return f"{task}\n相关历史上下文：" + "\n".join(parts)[-2400:]
 
+    def _execute_external_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        state: AgentGraphState,
+    ) -> ToolObservation:
+        return self.tool_executor.execute(
+            [
+                PlannedToolCall(
+                    name=name,
+                    arguments=arguments,
+                    purpose="retrieve public information requested in the current message",
+                )
+            ],
+            agent_input=AgentInput.model_validate(state["agent_input"]),
+            intent=IntentBundle.model_validate(state["intent_bundle"]),
+            privacy_guard=self.plan_validator.privacy_guard,
+        )[0]
+
     def _call_tool(
         self,
         name: str,
@@ -379,6 +1317,12 @@ class HealthDeskRuntime:
         state: AgentGraphState,
         observations: dict[str, Any],
     ) -> Any:
+        definition = self.tools.registry.definition(name)
+        if definition is not None and definition.privacy == "external_public":
+            observation = self._execute_external_tool(name, arguments, state)
+            if observation.status != "ok":
+                raise RuntimeError(observation.error_type or observation.status)
+            return observation.result
         if name == "analyze_current_health":
             return self.tools.call(
                 name,
@@ -450,16 +1394,31 @@ class HealthDeskRuntime:
         trace = list(state.get("trace", []))
         called = list(state.get("called_tool_specs", []))
         selected = list(state.get("selected_tools", []))
+        external_observations: list[ToolObservation] = []
         round_number = int(state.get("tool_round", 0)) + 1
         for spec in state.get("tool_plan", []):
             name = str(spec["name"])
             arguments = dict(spec.get("arguments") or {})
+            definition = self.tools.registry.definition(name)
             spec_key = self._tool_spec_key(name, arguments)
             if spec_key in called:
                 trace.append(self._trace("tool", tool=name, round=round_number, status="skipped_duplicate"))
                 continue
+            external_observation: ToolObservation | None = None
             try:
-                result = self._call_tool(name, arguments, state, observations)
+                if definition is not None and definition.privacy == "external_public":
+                    external_observation = self._execute_external_tool(
+                        name, arguments, state
+                    )
+                    external_observations.append(external_observation)
+                    if external_observation.status != "ok":
+                        raise RuntimeError(
+                            external_observation.error_type
+                            or external_observation.status
+                        )
+                    result = external_observation.result
+                else:
+                    result = self._call_tool(name, arguments, state, observations)
                 if name == "query_metric_history":
                     metric = str(arguments.get("metric") or "unknown")
                     history = dict(observations.get(name) or {})
@@ -469,8 +1428,14 @@ class HealthDeskRuntime:
                     observations[name] = result
                 status = "ok"
             except Exception as exc:  # keep the loop bounded and auditable
-                observations[name] = {"error": str(exc), "arguments": arguments}
-                status = "error"
+                observations[name] = {"error": str(exc)}
+                if definition is None or definition.origin != "mcp":
+                    observations[name]["arguments"] = arguments
+                status = (
+                    external_observation.status
+                    if external_observation is not None
+                    else "error"
+                )
             called.append(spec_key)
             if name not in selected:
                 selected.append(name)
@@ -504,23 +1469,107 @@ class HealthDeskRuntime:
                         else False
                     ),
                 }
+            retrieval_trace = (
+                self._retrieval_trace_details(observations.get(name))
+                if name in {
+                    "search_health_knowledge",
+                    "search_visual_knowledge",
+                }
+                else {}
+            )
+            external_trace = (
+                {
+                    "origin": "mcp",
+                    "server_id": definition.metadata.get("server_id"),
+                    "remote_tool_name": definition.metadata.get("remote_name"),
+                    "elapsed_ms": (
+                        external_observation.elapsed_ms
+                        if external_observation is not None
+                        else 0
+                    ),
+                    "evidence_ids": (
+                        external_observation.evidence_ids
+                        if external_observation is not None
+                        else []
+                    ),
+                    "error_type": (
+                        external_observation.error_type
+                        if external_observation is not None
+                        else None
+                    ),
+                    "audit_tags": (
+                        external_observation.audit_tags
+                        if external_observation is not None
+                        else []
+                    ),
+                }
+                if definition is not None and definition.origin == "mcp"
+                else {}
+            )
+            trace_arguments = (
+                {key: value for key, value in arguments.items() if key != "query"}
+                if name in {
+                    "search_health_knowledge",
+                    "search_visual_knowledge",
+                } or external_trace
+                else arguments
+            )
             trace.append(
                 self._trace(
                     "tool",
                     tool=name,
-                    arguments=arguments,
+                    arguments=trace_arguments,
                     round=round_number,
                     status=status,
                     **visual_trace,
+                    **retrieval_trace,
+                    **external_trace,
                 )
             )
+        all_tool_observations = list(state.get("tool_observations", []))
+        all_tool_observations.extend(
+            item.model_dump(mode="json") for item in external_observations
+        )
+        web_batch = any(
+            (
+                (definition := self.tools.registry.definition(item.tool_name))
+                is not None
+                and definition.capability == "web_search"
+            )
+            for item in external_observations
+        )
         return {
             "observations": observations,
             "selected_tools": selected,
             "called_tool_specs": called,
             "tool_round": round_number,
             "tool_plan": [],
+            "tool_observations": all_tool_observations,
+            "automatic_web_attempted": bool(
+                state.get("automatic_web_attempted", False) or web_batch
+            ),
+            "automatic_web_batches": int(state.get("automatic_web_batches", 0))
+            + (1 if web_batch else 0),
+            "latest_tool_observations": [
+                item.model_dump(mode="json") for item in external_observations
+            ],
             "trace": trace,
+        }
+
+    @staticmethod
+    def _retrieval_trace_details(value: Any) -> dict[str, Any]:
+        if not isinstance(value, dict):
+            return {}
+        embedding = value.get("embedding")
+        if not isinstance(embedding, dict):
+            embedding = {}
+        fingerprint = str(embedding.get("build_fingerprint") or "")
+        return {
+            "retrieval_mode": str(value.get("retrieval_mode") or "none"),
+            "dense_used": bool(embedding.get("dense_used")),
+            "dense_limitation": str(embedding.get("dense_limitation") or ""),
+            "query_token_count": int(embedding.get("query_token_count") or 0),
+            "embedding_fingerprint": fingerprint[:16],
         }
 
     @staticmethod
@@ -573,6 +1622,14 @@ class HealthDeskRuntime:
         intent = IntentBundle.model_validate(
             state.get("intent_bundle") or parse_intent(state["task"])
         )
+        external_route = ExternalRouteDecision.model_validate(
+            state.get("external_route") or self.external_routing.decide(
+                state["task"], intent
+            ).model_dump(mode="json")
+        )
+        local_evidence = LocalEvidenceDecision.model_validate(
+            state.get("local_evidence_decision") or {}
+        )
         observations = state.get("observations", {})
         requirements = [
             EvidenceRequirement.model_validate(item)
@@ -585,8 +1642,9 @@ class HealthDeskRuntime:
         ignored: list[str] = []
         limitations: list[str] = []
         round_number = int(state.get("tool_round", 0))
-        max_rounds = int(state.get("max_tool_rounds", self.max_tool_rounds))
-        can_continue = round_number < max_rounds
+        # The deterministic fallback has a finite candidate set and skips called
+        # specifications, so it terminates on evidence progress rather than rounds.
+        can_continue = True
         called_specs = state.get("called_tool_specs", [])
 
         for name, result in observations.items():
@@ -594,6 +1652,29 @@ class HealthDeskRuntime:
                 ignored.append(f"{name}:tool_error")
 
         intents = set(intent.intents)
+        if external_route.mode == "weather":
+            weather_results = [
+                value
+                for value in observations.values()
+                if isinstance(value, dict) and value.get("kind") == "weather"
+            ]
+            if weather_results:
+                satisfied.append("external_weather_loaded")
+            else:
+                missing.append("weather_tool_unavailable")
+                if extract_weather_location(state["task"]) is None:
+                    limitations.append("weather_location_missing_from_current_request")
+        if external_route.mode == "direct_web":
+            external_results = [
+                value
+                for value in observations.values()
+                if isinstance(value, dict)
+                and value.get("kind") in {"web_search", "generic"}
+            ]
+            if external_results:
+                satisfied.append("external_public_information_loaded")
+            else:
+                missing.append("external_tool_unavailable")
         if "reminder_policy_write" in intents:
             result = observations.get("set_reminder_policy")
             if isinstance(result, dict) and not result.get("error"):
@@ -862,8 +1943,22 @@ class HealthDeskRuntime:
         if intent.requires_knowledge:
             knowledge = observations.get("search_health_knowledge") or {}
             hits = list(knowledge.get("hits") or []) if isinstance(knowledge, dict) else []
-            if hits:
+            if external_route.mode == "local_then_web":
+                local_evidence = self.local_evidence_gate.assess(
+                    knowledge if isinstance(knowledge, dict) else None
+                )
+            if hits and local_evidence.status != "insufficient":
                 satisfied.append(f"knowledge_hits:{len(hits)}")
+            elif (
+                external_route.mode == "local_then_web"
+                and local_evidence.status == "insufficient"
+                and not state.get("automatic_web_attempted", False)
+                and int(state.get("automatic_web_batches", 0)) < 1
+                and not plan
+            ):
+                plan.extend(self._web_fallback_plan(intent, external_route))
+                if not plan:
+                    missing.append("external_tool_unavailable")
             else:
                 contextual = self._contextual_task(state)
                 contextual_key = self._tool_spec_key(
@@ -896,6 +1991,8 @@ class HealthDeskRuntime:
                 "reminder_policy_unavailable",
                 "sensor_health_unavailable",
                 "deterministic_analysis_unavailable",
+                "weather_tool_unavailable",
+                "external_tool_unavailable",
             )
         )
         if plan:
@@ -926,6 +2023,7 @@ class HealthDeskRuntime:
             "tool_plan": plan,
             "evidence_sufficient": status != "need_more",
             "evidence_report": report.model_dump(mode="json"),
+            "local_evidence_decision": local_evidence.model_dump(mode="json"),
             "trace": [
                 *state.get("trace", []),
                 self._trace(
@@ -937,6 +2035,16 @@ class HealthDeskRuntime:
                     next_tools=[item["name"] for item in plan],
                     round=round_number,
                 ),
+                self._trace(
+                    "local_evidence_gate",
+                    status=local_evidence.status,
+                    reason_code=local_evidence.reason_code,
+                    hit_count=local_evidence.hit_count,
+                    best_score=local_evidence.best_score,
+                    citations_available=local_evidence.citations_available,
+                )
+                if external_route.mode == "local_then_web"
+                else self._trace("local_evidence_gate", status="not_applicable"),
             ],
         }
 
@@ -1040,11 +2148,209 @@ class HealthDeskRuntime:
         result["hits"] = hits
         return result, token_limit - remaining
 
+    def _external_result_analysis(
+        self,
+        state: AgentGraphState,
+        intent: IntentBundle,
+    ) -> AgentGraphState:
+        external_route = ExternalRouteDecision.model_validate(
+            state.get("external_route") or self.external_routing.decide(
+                state["task"], intent
+            ).model_dump(mode="json")
+        )
+        expected_kind = "weather" if external_route.mode == "weather" else "web_search"
+        external_observations = [
+            ToolObservation.model_validate(raw)
+            for raw in state.get("tool_observations", [])
+            if ToolObservation.model_validate(raw).origin == "mcp"
+        ]
+        external_results = [
+            dict(observation.result)
+            for observation in external_observations
+            if (
+                observation.status == "ok"
+                and isinstance(observation.result, dict)
+                and (
+                    observation.result.get("kind") == expected_kind
+                    or (
+                        expected_kind == "web_search"
+                        and observation.result.get("kind") == "generic"
+                    )
+                )
+            )
+        ]
+        if not external_results:
+            external_results = [
+                value
+                for value in state.get("observations", {}).values()
+                if isinstance(value, dict)
+                and (
+                    value.get("kind") == expected_kind
+                    or (expected_kind == "web_search" and value.get("kind") == "generic")
+                )
+            ]
+        external = external_results[0] if external_results else None
+        sources = list(
+            dict.fromkeys(
+                str(source)
+                for result in external_results
+                for source in list(result.get("sources") or [])
+            )
+        )[:20]
+        retrieved_values = [
+            str(result.get("retrieved_at") or "")
+            for result in external_results
+            if result.get("retrieved_at")
+        ]
+        retrieved_at = max(retrieved_values, default="")
+        recommendations: list[str] = []
+        if expected_kind == "weather" and external_results:
+            weather_parts: list[str] = []
+            requested_locations = extract_weather_locations(state["task"])
+            for index, result in enumerate(external_results):
+                data = dict(result.get("data") or {})
+                fallback_location = (
+                    requested_locations[index]
+                    if index < len(requested_locations)
+                    else "所查地点"
+                )
+                location = str(data.get("location") or fallback_location)
+                weather_summary = str(data.get("summary") or "").strip()
+                details: list[str] = []
+                for label, key in (
+                    ("温度", "temperature"),
+                    ("湿度", "humidity"),
+                    ("风况", "wind"),
+                ):
+                    value = data.get(key)
+                    if value is not None and value != "":
+                        details.append(f"{label} {value}")
+                weather_parts.append(
+                    f"{location}：{weather_summary or '；'.join(details) or '已取得天气数据'}"
+                )
+            summary = "；".join(weather_parts)
+            if retrieved_at:
+                summary = summary.rstrip("。") + f"。查询时间：{retrieved_at}。"
+            confidence = 0.8
+            pet_message = (
+                "多个地点的室外天气查到了。"
+                if len(weather_parts) > 1
+                else "室外天气查到了。"
+            )
+        elif expected_kind == "web_search" and external:
+            data = dict(external.get("data") or {})
+            results = list(data.get("results") or [])[:5]
+            if results:
+                summary = f"已查询到 {len(results)} 条相关公开网页结果。"
+                recommendations = [
+                    f"{item.get('title') or '网页'}：{str(item.get('snippet') or '').strip()}".rstrip("：")
+                    for item in results
+                ]
+            else:
+                summary = "外部工具已返回公开信息，但没有可验证的网页链接。"
+            if retrieved_at:
+                summary = summary.rstrip("。") + f"。查询时间：{retrieved_at}。"
+            confidence = 0.75 if results else 0.35
+            pet_message = "公开信息查到了。" if results else "没有找到可验证的网页结果。"
+        else:
+            missing_location = (
+                expected_kind == "weather"
+                and extract_weather_location(state["task"]) is None
+            )
+            failure_types = [
+                str(observation.error_type or "provider_error")
+                for observation in external_observations
+                if observation.status != "ok"
+            ]
+            failure_kind = next(
+                (
+                    kind
+                    for kind in (
+                        "privacy_blocked",
+                        "not_configured",
+                        "not_connected",
+                        "quota_exhausted",
+                        "rate_limited",
+                        "timeout",
+                        "provider_error",
+                    )
+                    if kind in failure_types
+                ),
+                "not_connected" if not external_observations else "provider_error",
+            )
+            failure_messages = {
+                "not_configured": "外部搜索服务或访问密钥尚未配置，本地功能仍可继续使用。",
+                "not_connected": "外部搜索服务当前未连接，请检查 MCP 服务状态后重试。",
+                "quota_exhausted": "外部搜索服务额度不足，请补充套餐或额度后重试。",
+                "rate_limited": "外部搜索服务请求频率受限，请稍后再试。",
+                "timeout": "外部搜索服务本次调用超时，请稍后重试。",
+                "provider_error": "外部天气或搜索服务本次调用失败，请稍后重试。",
+                "privacy_blocked": "为保护本地隐私，本次查询未发送到外部服务。",
+            }
+            summary = (
+                "请在当前消息中明确要查询的城市或地区，我不会从长期记忆中补全位置。"
+                if missing_location
+                else failure_messages[failure_kind]
+            )
+            confidence = 0.0
+            pet_message = "外部工具暂时不可用。"
+        analysis = {
+            "task_type": (
+                "weather"
+                if expected_kind == "weather"
+                else "knowledge_qa"
+                if external_route.mode == "local_then_web"
+                else "external_information"
+            ),
+            "risk_tags": [],
+            "summary": summary,
+            "recommendations": recommendations,
+            "confidence": confidence,
+            "sources": sources,
+            "pet_action": {
+                "emotion": "happy" if confidence >= 0.5 else "concerned",
+                "animation": "wave",
+                "message": pet_message,
+                "priority": 1,
+                "interruptible": True,
+                "reason": "mcp_external_result" if external else "mcp_external_unavailable",
+            },
+        }
+        return {
+            "analysis": analysis,
+            "runtime_name": "mcp_external" if external else "local_deterministic",
+            "trace": [
+                *state.get("trace", []),
+                self._trace(
+                    "reason",
+                    runtime="mcp_external" if external else "local_deterministic",
+                    intent=expected_kind,
+                    external_sources=len(sources),
+                    failure_kind=(failure_kind if not external_results and not missing_location else None),
+                ),
+            ],
+        }
+
     def _reason_node(self, state: AgentGraphState) -> AgentGraphState:
         intent = IntentBundle.model_validate(
             state.get("intent_bundle") or parse_intent(state["task"])
         )
         intents = set(intent.intents)
+        external_route = ExternalRouteDecision.model_validate(
+            state.get("external_route") or self.external_routing.decide(
+                state["task"], intent
+            ).model_dump(mode="json")
+        )
+        planner_value = state.get("planner_decision")
+        if state.get("planner_mode") in {"online", "offline_reminder"} and planner_value:
+            decision = PlannerDecision.model_validate(planner_value)
+            if decision.action != "call_tools":
+                return self._planner_response_node(state, intent, decision)
+        if external_route.mode in {"weather", "direct_web"} or any(
+            ToolObservation.model_validate(raw).origin == "mcp"
+            for raw in state.get("tool_observations", [])
+        ):
+            return self._external_result_analysis(state, intent)
         if {"reminder_policy_read", "reminder_policy_write"} & intents:
             tool_name = (
                 "set_reminder_policy"
@@ -1091,6 +2397,57 @@ class HealthDeskRuntime:
                 "trace": [
                     *state.get("trace", []),
                     self._trace("reason", runtime="local_deterministic", intent="reminder_policy"),
+                ],
+            }
+
+        if "personal_context" in intents and intents <= {"personal_context"}:
+            memories = list(state.get("recalled_memories", []))[:5]
+            contents = list(
+                dict.fromkeys(
+                    str(item.get("content") or "").strip()
+                    for item in memories
+                    if str(item.get("content") or "").strip()
+                )
+            )
+            summary = (
+                "我记得你明确提到过：" + "；".join(contents) + "。"
+                if contents
+                else "我暂时没有找到与你这句话直接相关的长期记忆。"
+            )
+            analysis = {
+                "task_type": "personal_context",
+                "risk_tags": [],
+                "summary": summary,
+                "recommendations": [],
+                "confidence": max(
+                    (float(item.get("confidence") or 0.0) for item in memories),
+                    default=0.0,
+                ),
+                "sources": [
+                    f"memory:{item.get('memory_id')}"
+                    for item in memories
+                    if item.get("memory_id")
+                ],
+                "pet_action": {
+                    "emotion": "happy" if contents else "calm",
+                    "animation": "wave",
+                    "message": "我找到了相关记忆。" if contents else "这次没有找到相关记忆。",
+                    "priority": 1,
+                    "interruptible": True,
+                    "reason": "personal_context_recalled" if contents else "personal_context_missing",
+                },
+            }
+            return {
+                "analysis": analysis,
+                "runtime_name": "local_deterministic",
+                "trace": [
+                    *state.get("trace", []),
+                    self._trace(
+                        "reason",
+                        runtime="local_deterministic",
+                        intent="personal_context",
+                        memory_ids=[item.get("memory_id") for item in memories],
+                    ),
                 ],
             }
 
@@ -1341,9 +2698,15 @@ class HealthDeskRuntime:
                 ],
             },
         )
+        stop_reason = state.get("stop_reason") or None
+        if state.get("planner_mode") == "offline":
+            runtime_name = f"workflow_fallback:{runtime_name}"
+            stop_reason = stop_reason or "workflow_fallback"
+            refined = {**refined, "stop_reason": stop_reason}
         return {
             "analysis": refined,
             "runtime_name": runtime_name,
+            "stop_reason": stop_reason or "",
             "context_stats": context_stats,
             "trace": [
                 *state.get("trace", []),
@@ -1353,6 +2716,95 @@ class HealthDeskRuntime:
                     requested_knowledge_response_mode=state.get(
                         "knowledge_response_mode", "llm_refine"
                     ),
+                ),
+            ],
+        }
+
+    def _planner_response_node(
+        self,
+        state: AgentGraphState,
+        intent: IntentBundle,
+        decision: PlannerDecision,
+    ) -> AgentGraphState:
+        raw_analysis = state.get("observations", {}).get("analyze_current_health")
+        base = (
+            dict(raw_analysis)
+            if isinstance(raw_analysis, dict) and not raw_analysis.get("error")
+            else {}
+        )
+        response = decision.response
+        if response is not None:
+            summary = response.summary
+            recommendations = response.recommendations
+            sources = list(
+                dict.fromkeys([*base.get("sources", []), *response.sources])
+            )
+        elif decision.action == "defer":
+            summary = "这次提醒已延后，届时会根据最新状态重新评估。"
+            recommendations = []
+            sources = list(base.get("sources", []))
+        elif decision.action == "suppress":
+            summary = "这次主动提醒已抑制，不会打断当前工作。"
+            recommendations = []
+            sources = list(base.get("sources", []))
+        else:
+            summary = "本次请求已经完成。"
+            recommendations = []
+            sources = list(base.get("sources", []))
+
+        if response is not None and response.pet_action is not None:
+            pet_action = response.pet_action.model_dump(mode="json")
+        elif isinstance(base.get("pet_action"), dict):
+            pet_action = dict(base["pet_action"])
+            pet_action["message"] = summary[:96]
+        else:
+            reminder = AgentInput.model_validate(state["agent_input"]).reminder_candidate
+            priority = reminder.priority if reminder is not None else 1
+            pet_action = PetActionOutput(
+                emotion=(
+                    "encouraging"
+                    if decision.action == "notify_now"
+                    else "concerned"
+                    if decision.action in {"clarify", "refuse"}
+                    else "calm"
+                ),
+                animation="stretch" if decision.action == "notify_now" else "wave",
+                message=summary[:96],
+                priority=priority,
+                reason=decision.action,
+            ).model_dump(mode="json")
+
+        task_type = analysis_task_type(intent)
+        external_route = ExternalRouteDecision.model_validate(
+            state.get("external_route") or {}
+        )
+        if external_route.mode == "weather":
+            task_type = "weather"
+        elif external_route.mode == "direct_web":
+            task_type = "external_information"
+        if decision.effect and decision.effect.effect_type == "reminder_policy_update":
+            task_type = "reminder_policy"
+        analysis = {
+            "task_type": task_type,
+            "risk_tags": list(base.get("risk_tags", [])),
+            "summary": summary,
+            "recommendations": recommendations,
+            "confidence": decision.confidence,
+            "sources": sources,
+            "pet_action": pet_action,
+            "decision": decision.action,
+            "stop_reason": state.get("stop_reason") or "planner_final_action",
+        }
+        return {
+            "analysis": analysis,
+            "runtime_name": state.get("planner_runtime") or "model_planner",
+            "trace": [
+                *state.get("trace", []),
+                self._trace(
+                    "reason",
+                    runtime=state.get("planner_runtime") or "model_planner",
+                    action=decision.action,
+                    source="planner_response",
                 ),
             ],
         }
@@ -1470,22 +2922,39 @@ class HealthDeskRuntime:
                 }
             )
         result["pet_action"] = pet
-        result["guardrail_notice"] = "仅用于办公健康趋势参考，不用于医疗诊断。"
+        result["guardrail_notice"] = health_disclaimer_notice(task, result)
         result["orchestration"] = "langgraph" if StateGraph is not None else "sequential_fallback"
         result["stop"] = True
         return result
 
     def _guardrail_node(self, state: AgentGraphState) -> AgentGraphState:
+        guarded = self._guardrail(state["analysis"], state["task"])
         return {
-            "guarded": self._guardrail(state["analysis"], state["task"]),
+            "guarded": guarded,
             "trace": [
                 *state.get("trace", []),
-                self._trace("guardrail", status="passed"),
+                self._trace(
+                    "guardrail",
+                    status="passed",
+                    disclaimer_status=(
+                        "shown" if guarded.get("guardrail_notice") else "hidden"
+                    ),
+                ),
             ],
         }
 
     def _write_memory_node(self, state: AgentGraphState) -> AgentGraphState:
-        guarded = state["guarded"]
+        receipt = self.memory.process_user_message(
+            user_id=state["user_id"],
+            thread_id=state["thread_id"],
+            message_id=state["user_message_id"],
+            text=state["task"],
+        )
+        guarded = dict(state["guarded"])
+        guarded["memory_receipt"] = receipt.model_dump(mode="json")
+        if receipt.message:
+            guarded["summary"] = receipt.message
+            guarded["recommendations"] = []
         recommendations = [str(item) for item in guarded.get("recommendations", [])]
         assistant_text = str(guarded.get("summary", "")).strip()
         if recommendations:
@@ -1501,23 +2970,38 @@ class HealthDeskRuntime:
                 "task_type": guarded.get("task_type"),
                 "risk_tags": guarded.get("risk_tags", []),
                 "sources": guarded.get("sources", []),
+                "memory_receipt_status": receipt.status,
             },
         )
-        memories = self.memory.extract_explicit_memories(
-            state["user_id"],
-            state["thread_id"],
-            state["user_message_id"],
-            state["task"],
-        )
+        memory_ids = [item.memory_id for item in receipt.stored_facts]
         return {
+            "guarded": guarded,
             "assistant_message_id": assistant["message_id"],
-            "extracted_memory_ids": [item["memory_id"] for item in memories],
+            "extracted_memory_ids": memory_ids,
             "trace": [
                 *state.get("trace", []),
                 self._trace(
                     "write_memory",
                     assistant_message_id=assistant["message_id"],
-                    extracted_memory_ids=[item["memory_id"] for item in memories],
+                    extracted_memory_ids=memory_ids,
+                    profile_item_ids=[
+                        item.profile_item_id for item in receipt.stored_facts
+                    ],
+                    receipt_status=receipt.status,
+                    extraction_runtime=receipt.extraction_runtime,
+                    skipped_reasons=[item.reason for item in receipt.skipped_facts],
+                    memory_review_event_ids=receipt.review_event_ids,
+                    memory_review_decisions=[
+                        {
+                            "tier": item.tier,
+                            "status": item.status,
+                            "decision": item.decision,
+                            "reason_code": item.reason_code,
+                            "runtime": item.runtime,
+                            "reviewed": item.reviewed,
+                        }
+                        for item in receipt.review_outcomes
+                    ],
                 ),
             ],
         }
@@ -1563,6 +3047,8 @@ class HealthDeskRuntime:
             trace_id=state["trace_id"],
         )
         self.repository.save_run(state["task"], output, trace)
+        trace_events = self._structured_trace_events(trace)
+        self.repository.save_trace_events(state["trace_id"], trace_events)
         return {"output": output.model_dump(mode="json"), "trace": trace}
 
     def run(
@@ -1572,12 +3058,40 @@ class HealthDeskRuntime:
         knowledge_response_mode: str = "llm_refine",
         thread_id: str = "default",
     ) -> AgentRunResponse:
-        task = str(task).strip()
-        user_id = str(user_id).strip()
-        thread_id = str(thread_id).strip()
-        if not task or not user_id or not thread_id:
-            raise ValueError("task, user_id and thread_id are required")
+        return self.run_input(
+            AgentInput(
+                task=str(task).strip(),
+                user_id=str(user_id).strip(),
+                thread_id=str(thread_id).strip(),
+                knowledge_response_mode=knowledge_response_mode,
+            )
+        )
+
+    def run_reminder_candidate(
+        self,
+        candidate: ReminderCandidate,
+        *,
+        thread_id: str = "proactive-reminders",
+    ) -> AgentRunResponse:
+        return self.run_input(
+            AgentInput(
+                mode="reminder_candidate",
+                task=(
+                    f"评估办公健康提醒候选 {candidate.kind}。"
+                    "请根据结构化证据决定立即提醒、延迟后重评估或抑制。"
+                ),
+                user_id=candidate.user_id,
+                thread_id=thread_id,
+                reminder_candidate=candidate,
+            )
+        )
+
+    def run_input(self, agent_input: AgentInput) -> AgentRunResponse:
+        task = agent_input.task
+        user_id = agent_input.user_id
+        thread_id = agent_input.thread_id
         trace_id = uuid4().hex
+        started = time.perf_counter()
         self.memory.ensure_thread(user_id, thread_id, title=task[:80])
         user_message = self.repository.save_conversation_message(
             user_id,
@@ -1587,12 +3101,14 @@ class HealthDeskRuntime:
             token_count=estimate_tokens(task),
             trace_id=trace_id,
         )
+        execution_budget = build_execution_budget(agent_input.mode)
         initial: AgentGraphState = {
+            "agent_input": agent_input.model_dump(mode="json"),
             "task": task,
             "user_id": user_id,
             "thread_id": thread_id,
             "user_message_id": user_message["message_id"],
-            "knowledge_response_mode": knowledge_response_mode,
+            "knowledge_response_mode": agent_input.knowledge_response_mode,
             "trace_id": trace_id,
             "intent_bundle": {},
             "evidence_requirements": [],
@@ -1600,9 +3116,23 @@ class HealthDeskRuntime:
             "selected_tools": [],
             "tool_plan": [],
             "called_tool_specs": [],
+            "called_fingerprints": [],
+            "tool_observations": [],
+            "latest_tool_observations": [],
             "tool_round": 0,
-            "max_tool_rounds": self.max_tool_rounds,
             "evidence_sufficient": False,
+            "evidence_progress": EvidenceProgress().model_dump(mode="json"),
+            "external_route": ExternalRouteDecision().model_dump(mode="json"),
+            "local_evidence_decision": LocalEvidenceDecision().model_dump(mode="json"),
+            "automatic_web_attempted": False,
+            "automatic_web_batches": 0,
+            "execution_budget": execution_budget.model_dump(mode="json"),
+            "planner_decision": {},
+            "planner_mode": "",
+            "planner_runtime": "",
+            "planner_error": "",
+            "stop_reason": "",
+            "effect_result": {},
             "conversation_context": {},
             "recalled_memories": [],
             "context_stats": {},
@@ -1611,21 +3141,59 @@ class HealthDeskRuntime:
             "trace": [],
         }
         with self._invoke_lock:
-            if self.checkpointer is None or isinstance(self.graph, _SequentialFallback):
-                state = self.graph.invoke(initial)
-            else:
-                state = self.graph.invoke(
-                    initial,
-                    config={"configurable": {"thread_id": f"{user_id}\x1f{thread_id}"}},
-                )
+            self.tools.set_active_user(user_id)
+            try:
+                if self.checkpointer is None or isinstance(self.graph, _SequentialFallback):
+                    state = self.graph.invoke(initial)
+                else:
+                    try:
+                        state = self.graph.invoke(
+                            initial,
+                            config={
+                                "configurable": {"thread_id": f"{user_id}\x1f{thread_id}"},
+                                "recursion_limit": self.recursion_limit,
+                            },
+                        )
+                    except GraphRecursionError:
+                        state = _SequentialFallback(self).invoke(initial)
+                        state["stop_reason"] = "graph_recursion_limit"
+                        guard_event = self._trace(
+                            "graph_guard",
+                            status="graph_recursion_limit",
+                            recursion_limit=self.recursion_limit,
+                        )
+                        prior_trace = list(state.get("trace", []))
+                        state["trace"] = [*prior_trace, guard_event]
+                        self.repository.save_trace_events(
+                            trace_id,
+                            self._structured_trace_events(
+                                [guard_event],
+                                start_sequence=len(prior_trace) + 1,
+                            ),
+                        )
+            finally:
+                self.tools.set_active_user(None)
         context = dict(state.get("context_stats", {}))
+        final_budget = ExecutionBudget.model_validate(
+            state.get("execution_budget") or execution_budget
+        )
         context.update(
             {
                 "recalled_memory_count": len(state.get("recalled_memories", [])),
                 "tool_rounds": int(state.get("tool_round", 0)),
+                "model_calls": final_budget.model_calls,
+                "tool_calls": final_budget.tool_calls,
+                "supersteps": final_budget.supersteps,
+                "total_model_tokens": final_budget.total_tokens,
+                "automatic_web_attempted": bool(
+                    state.get("automatic_web_attempted", False)
+                ),
+                "automatic_web_batches": int(state.get("automatic_web_batches", 0)),
+                "elapsed_ms": round((time.perf_counter() - started) * 1000),
                 "compressed": bool(state.get("compressed", False)),
             }
         )
+        decision_value = state.get("planner_decision") or None
         return AgentRunResponse(
             output=AgentFinalOutput.model_validate(state["output"]),
             trace=state["trace"],
@@ -1637,6 +3205,17 @@ class HealthDeskRuntime:
                 for item in state.get("evidence_requirements", [])
             ],
             evidence=EvidenceReport.model_validate(state.get("evidence_report") or {}),
+            decision=(
+                PlannerDecision.model_validate(decision_value)
+                if decision_value
+                else None
+            ),
+            stop_reason=(
+                state.get("stop_reason")
+                or AgentFinalOutput.model_validate(state["output"]).stop_reason
+                or None
+            ),
+            execution_budget=final_budget,
         )
 
     def graph_mermaid(self) -> str:
@@ -1644,9 +3223,9 @@ class HealthDeskRuntime:
         if StateGraph is None:
             return (
                 "graph LR; A[load_context]-->B[parse_intent]-->C[recall_memory]"
-                "-->D[budget_context]-->E[execute_tools]-->F{assess_evidence}; F--补充证据-->E;"
-                "F--充分或到达上限-->G[reason]-->H[guardrail]-->I[write_memory]"
-                "-->J[compact_context]-->K[persist_trace]"
+                "-->D[budget_context]-->E{agent_plan}; E--call_tools-->F[agent_execute_tools]"
+                "-->G[agent_assess_progress]; G--new_evidence-->E; E--final_action-->H[authorize_effect]"
+                "-->I[reason]-->J[guardrail]-->K[write_memory]-->L[compact_context]-->M[persist_trace]"
             )
         return self.graph.get_graph().draw_mermaid()
 

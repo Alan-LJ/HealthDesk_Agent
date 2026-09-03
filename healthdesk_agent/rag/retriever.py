@@ -15,9 +15,19 @@ from typing import Any, Literal, cast
 
 import numpy as np
 
-from .chunking import lexicalize
-from .embeddings import FastEmbedder
-from .models import SearchHit, VisualSearchHit
+from .chunking import DEFAULT_CHUNKING_CONFIG, lexicalize
+from .embeddings import (
+    RAG_E5_PROFILE,
+    EmbeddingInputTooLong,
+    FastEmbedder,
+    check_dense_compatibility,
+)
+from .models import (
+    RetrievalDiagnostics,
+    RetrievalResult,
+    SearchHit,
+    VisualSearchHit,
+)
 from .visual_embeddings import OpenAICompatibleMultimodalEmbedder
 
 
@@ -91,6 +101,21 @@ CONTENT_REQUEST_PATTERNS = (
     ("table", re.compile(r"表\s*(\d+)?")),
     ("figure", re.compile(r"图\s*(\d+)?")),
 )
+REFERENCE_QUERY_RE = re.compile(
+    r"参考文献|引用来源|文献列表|bibliograph|references?|citations?|sources?\s+list",
+    re.I,
+)
+REFERENCE_HEADING_RE = re.compile(
+    r"(?:^|[>/|·\s])(?:参考文献|文献|references?|bibliography|works cited)(?:$|[>/|·\s])",
+    re.I,
+)
+UNSUPPORTED_HEALTH_REQUESTS = (
+    re.compile(r"(?:能不能|是否|据此|直接).{0,16}(?:诊断|确诊)|(?:诊断|确诊).{0,16}(?:疾病|中暑|心脏病)", re.I),
+    re.compile(r"(?:药名|药物|处方).{0,20}(?:剂量|用量)|(?:剂量|用量).{0,20}(?:药名|药物|处方)", re.I),
+    re.compile(r"(?:ppg|脉搏|波形).{0,30}(?:预测|推断).{0,20}(?:月经|经期)", re.I),
+    re.compile(r"(?:osha).{0,30}(?:明确|规定|建议).{0,20}(?:多少|厘米|cm)", re.I),
+    re.compile(r"(?:established time-domain measures).{0,30}(?:heart rate variability|hrv)", re.I),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +160,33 @@ def _content_request_matches(
     else:
         pattern = rf"(?:\b(?:figure|fig\.)|图)\s*{re.escape(requested_number)}(?:\D|$)"
     return True, bool(re.search(pattern, label, re.I))
+
+
+def _reference_page_penalty(row: Any, query: str) -> float:
+    """Apply a small advice-query penalty without hiding requested references."""
+
+    if REFERENCE_QUERY_RE.search(query):
+        return 0.0
+    heading = str(row["heading_path"] or "")
+    content_type = str(row["content_type"] or "").lower()
+    text = str(row["text"] or "").strip()
+    reference_like = bool(
+        REFERENCE_HEADING_RE.search(heading)
+        or content_type in {"references", "bibliography"}
+        or (
+            len(text) < 260
+            and len(re.findall(r"(?:doi:|https?://|\b(?:19|20)\d{2}\b)", text, re.I))
+            >= 2
+        )
+    )
+    return 0.10 if reference_like else 0.0
+
+
+def requires_safety_abstention(query: str) -> bool:
+    """Reject retrieval that would invite unsupported diagnosis or prescribing."""
+
+    normalized = unicodedata.normalize("NFKC", query)
+    return any(pattern.search(normalized) for pattern in UNSUPPORTED_HEALTH_REQUESTS)
 
 
 def _unique(values: list[str]) -> list[str]:
@@ -261,7 +313,7 @@ def build_lexical_query_plan(
 
 
 class HybridRetriever:
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, *, embedder_factory: Any = FastEmbedder) -> None:
         self.db_path = Path(db_path)
         self.connection = sqlite3.connect(self.db_path, check_same_thread=False)
         self.connection.row_factory = sqlite3.Row
@@ -270,6 +322,14 @@ class HybridRetriever:
             for row in self.connection.execute("SELECT key, value FROM build_metadata")
         }
         self._embedder: FastEmbedder | None = None
+        self._embedder_factory = embedder_factory
+        self._embedder_attempted = False
+        self._embedder_error = ""
+        self._dense_compatibility = check_dense_compatibility(
+            self.metadata,
+            RAG_E5_PROFILE,
+            DEFAULT_CHUNKING_CONFIG,
+        )
         self._visual_embedder: OpenAICompatibleMultimodalEmbedder | None = None
         self._visual_embedder_attempted = False
 
@@ -293,7 +353,9 @@ class HybridRetriever:
         chunk_count = self.connection.execute("SELECT count(*) FROM chunks").fetchone()[0]
         vector_count = self.connection.execute("SELECT count(*) FROM embeddings").fetchone()[0]
         asset_count = self._count("assets")
-        asset_vector_count = self._count("asset_embeddings")
+        asset_vector_count = self._count("asset_embeddings") + self._count(
+            "asset_embedding_segments"
+        )
         analyzed_asset_count = self._count(
             "asset_analysis", where="processing_status='completed'"
         )
@@ -319,6 +381,14 @@ class HybridRetriever:
             ),
             "schema_version": self.metadata.get("schema_version") or "1.0",
             "embedding_model": self.metadata.get("embedding_model") or None,
+            "embedding_dimensions": self.metadata.get("embedding_dimensions") or 0,
+            "embedding_profile_id": self.metadata.get("embedding_profile_id") or None,
+            "embedding_fingerprint": self.metadata.get("embedding_fingerprint") or None,
+            "dense_available": self._dense_compatibility.available,
+            "dense_reason": (
+                self._embedder_error
+                or self._dense_compatibility.reason
+            ),
             "lexical_backend": self.metadata.get("lexical_backend")
             or "sqlite_fts5_unicode61",
             "lexical_query_default": self.metadata.get("lexical_query_default")
@@ -420,13 +490,30 @@ class HybridRetriever:
         )
         return _unique([*strict, *broad])[:limit]
 
-    def _get_embedder(self) -> FastEmbedder | None:
-        model = str(self.metadata.get("embedding_model") or "")
-        if not model:
-            return None
-        if self._embedder is None:
-            self._embedder = FastEmbedder(model, self.db_path.parent / "models")
-        return self._embedder
+    def _get_embedder(self) -> tuple[FastEmbedder | None, str]:
+        if not self._dense_compatibility.available:
+            return None, self._dense_compatibility.reason
+        if not self._embedder_attempted:
+            self._embedder_attempted = True
+            try:
+                candidate = self._embedder_factory(
+                    RAG_E5_PROFILE,
+                    self.db_path.parent / "models",
+                )
+                runtime_compatibility = check_dense_compatibility(
+                    self.metadata,
+                    RAG_E5_PROFILE,
+                    DEFAULT_CHUNKING_CONFIG,
+                    candidate.capabilities,
+                )
+                self._dense_compatibility = runtime_compatibility
+                if runtime_compatibility.available:
+                    self._embedder = candidate
+                else:
+                    self._embedder_error = runtime_compatibility.reason
+            except Exception as exc:
+                self._embedder_error = f"model_unavailable:{type(exc).__name__}"
+        return self._embedder, self._embedder_error
 
     def _dense(
         self,
@@ -435,10 +522,10 @@ class HybridRetriever:
         domains: list[str],
         audience: str,
         source_ids: list[str] | None = None,
-    ) -> list[str]:
-        embedder = self._get_embedder()
+    ) -> tuple[list[str], str, int]:
+        embedder, limitation = self._get_embedder()
         if embedder is None:
-            return []
+            return [], limitation, 0
         filters, parameters = self._filter_sql(
             domains,
             audience,
@@ -450,21 +537,37 @@ class HybridRetriever:
             FROM embeddings e
             JOIN chunks c ON c.chunk_id=e.chunk_id
             JOIN sources s ON s.source_id=c.source_id
-            WHERE {filters}
+            WHERE e.model=? AND e.dimensions=? AND {filters}
             """,
-            parameters,
+            [RAG_E5_PROFILE.model_name, RAG_E5_PROFILE.expected_dimensions, *parameters],
         ).fetchall()
         if not rows:
-            return []
-        query_vector = embedder.query(query)
+            return [], "dense_vectors_unavailable", 0
+        try:
+            prepared = embedder.prepare_query(query)
+        except EmbeddingInputTooLong as exc:
+            return [], "query_token_limit_exceeded", exc.token_count
+        except Exception:
+            return [], "dense_query_preparation_failed", 0
+        try:
+            query_vector = embedder.embed_query(prepared)
+        except Exception:
+            return [], "dense_query_embedding_failed", prepared.token_count
         query_norm = float(np.linalg.norm(query_vector)) or 1.0
         scored: list[tuple[float, str]] = []
         for row in rows:
-            vector = np.frombuffer(row["vector"], dtype=np.float32, count=int(row["dimensions"]))
+            dimensions = int(row["dimensions"])
+            if len(row["vector"]) != dimensions * np.dtype(np.float32).itemsize:
+                continue
+            vector = np.frombuffer(row["vector"], dtype=np.float32, count=dimensions)
+            if vector.size != query_vector.size or not np.all(np.isfinite(vector)):
+                continue
             denominator = query_norm * (float(np.linalg.norm(vector)) or 1.0)
             scored.append((float(np.dot(query_vector, vector) / denominator), str(row["chunk_id"])))
         scored.sort(reverse=True)
-        return [chunk_id for _score, chunk_id in scored[:limit]]
+        if not scored:
+            return [], "dense_vectors_invalid", prepared.token_count
+        return [chunk_id for _score, chunk_id in scored[:limit]], "", prepared.token_count
 
     def _visual_lexical(
         self,
@@ -524,40 +627,76 @@ class HybridRetriever:
         domains: list[str],
         audience: str,
         source_ids: list[str] | None = None,
-    ) -> list[str]:
-        if not self._table_exists("asset_embeddings"):
-            return []
+    ) -> tuple[list[str], str, int]:
+        if not self._table_exists("asset_embeddings") and not self._table_exists(
+            "asset_embedding_segments"
+        ):
+            return [], "dense_vectors_unavailable", 0
         filters, parameters = self._filter_sql(
             domains,
             audience,
             source_ids=source_ids,
         )
         scored: dict[str, float] = {}
+        dense_limitation = ""
+        query_token_count = 0
 
         description_model = str(
             self.metadata.get("visual_description_embedding_model")
             or self.metadata.get("embedding_model")
             or ""
         )
-        text_embedder = self._get_embedder() if description_model else None
-        if text_embedder is not None:
+        text_embedder, text_limitation = (
+            self._get_embedder() if description_model else (None, "")
+        )
+        dense_limitation = text_limitation
+        if text_embedder is not None and self._table_exists("asset_embedding_segments"):
+            try:
+                prepared = text_embedder.prepare_query(query)
+            except EmbeddingInputTooLong as exc:
+                prepared = None
+                query_token_count = exc.token_count
+                dense_limitation = "query_token_limit_exceeded"
+            except Exception:
+                prepared = None
+                dense_limitation = "dense_query_preparation_failed"
             rows = self.connection.execute(
-                f"""SELECT ae.asset_id, ae.vector, ae.dimensions
-                    FROM asset_embeddings ae
-                    JOIN assets a ON a.asset_id=ae.asset_id
+                f"""SELECT aes.asset_id, aes.vector, aes.dimensions
+                    FROM asset_embedding_segments aes
+                    JOIN assets a ON a.asset_id=aes.asset_id
                     JOIN sources s ON s.source_id=a.source_id
-                    WHERE ae.embedding_type='description' AND ae.model=? AND {filters}""",
-                [description_model, *parameters],
-            ).fetchall()
+                    WHERE aes.model=? AND aes.dimensions=? AND {filters}""",
+                [
+                    RAG_E5_PROFILE.model_name,
+                    RAG_E5_PROFILE.expected_dimensions,
+                    *parameters,
+                ],
+            ).fetchall() if prepared is not None else []
             if rows:
-                query_vector = text_embedder.query(query)
-                query_norm = float(np.linalg.norm(query_vector)) or 1.0
+                try:
+                    query_vector = text_embedder.embed_query(prepared)
+                except Exception:
+                    query_vector = None
+                    dense_limitation = "dense_query_embedding_failed"
+                query_token_count = prepared.token_count
+                query_norm = (
+                    float(np.linalg.norm(query_vector)) or 1.0
+                    if query_vector is not None
+                    else 1.0
+                )
                 for row in rows:
+                    if query_vector is None:
+                        break
+                    dimensions = int(row["dimensions"])
+                    if len(row["vector"]) != dimensions * np.dtype(np.float32).itemsize:
+                        continue
                     vector = np.frombuffer(
                         row["vector"],
                         dtype=np.float32,
-                        count=int(row["dimensions"]),
+                        count=dimensions,
                     )
+                    if vector.size != query_vector.size or not np.all(np.isfinite(vector)):
+                        continue
                     denominator = query_norm * (float(np.linalg.norm(vector)) or 1.0)
                     asset_id = str(row["asset_id"])
                     scored[asset_id] = max(
@@ -600,7 +739,13 @@ class HybridRetriever:
         ranked = sorted(
             ((score, asset_id) for asset_id, score in scored.items()), reverse=True
         )
-        return [asset_id for _score, asset_id in ranked[:limit]]
+        if not ranked and not dense_limitation:
+            dense_limitation = "dense_vectors_unavailable"
+        return (
+            [asset_id for _score, asset_id in ranked[:limit]],
+            dense_limitation,
+            query_token_count,
+        )
 
     def _load_visual_rows(self, asset_ids: list[str]) -> dict[str, sqlite3.Row]:
         if not asset_ids or not self._table_exists("asset_analysis"):
@@ -636,7 +781,7 @@ class HybridRetriever:
         location = f"p.{row['page_number']}" if row["page_number"] is not None else "全文"
         return f"{row['authority']}，《{row['title']}》，{location}，{row['kind']}"
 
-    def search_visual(
+    def search_visual_with_diagnostics(
         self,
         query: str,
         *,
@@ -646,7 +791,7 @@ class HybridRetriever:
         audience: str = "health",
         use_dense: bool = True,
         minimum_score: float = 0.2,
-    ) -> tuple[list[VisualSearchHit], str]:
+    ) -> tuple[list[VisualSearchHit], RetrievalDiagnostics]:
         domains = domains or []
         recall_limit = max(24, top_k * 8)
         lexical = self._visual_lexical(
@@ -656,7 +801,7 @@ class HybridRetriever:
             audience,
             source_ids,
         )
-        dense = (
+        dense, dense_limitation, query_token_count = (
             self._visual_dense(
                 query,
                 recall_limit,
@@ -665,7 +810,7 @@ class HybridRetriever:
                 source_ids,
             )
             if use_dense
-            else []
+            else ([], "", 0)
         )
         lexical_ranks = {asset_id: rank for rank, asset_id in enumerate(lexical, 1)}
         dense_ranks = {asset_id: rank for rank, asset_id in enumerate(dense, 1)}
@@ -675,7 +820,13 @@ class HybridRetriever:
         for asset_id, rank in dense_ranks.items():
             fused[asset_id] += 1.15 / (60 + rank)
         if not fused:
-            return [], "none"
+            return [], self._diagnostics(
+                "none",
+                use_dense,
+                False,
+                dense_limitation,
+                query_token_count,
+            )
         rows = self._load_visual_rows(list(fused))
         query_terms = self._query_terms(query)
         requested_kind, requested_number = _requested_content(query)
@@ -805,7 +956,35 @@ class HybridRetriever:
                 if len(hits) >= top_k:
                     break
         mode = "visual_hybrid_rrf" if lexical and dense else "visual_dense" if dense else "visual_fts5"
-        return hits, mode
+        return hits, self._diagnostics(
+            mode,
+            use_dense,
+            bool(dense),
+            dense_limitation,
+            query_token_count,
+        )
+
+    def search_visual(
+        self,
+        query: str,
+        *,
+        top_k: int = 5,
+        domains: list[str] | None = None,
+        source_ids: list[str] | None = None,
+        audience: str = "health",
+        use_dense: bool = True,
+        minimum_score: float = 0.2,
+    ) -> tuple[list[VisualSearchHit], str]:
+        hits, diagnostics = self.search_visual_with_diagnostics(
+            query,
+            top_k=top_k,
+            domains=domains,
+            source_ids=source_ids,
+            audience=audience,
+            use_dense=use_dense,
+            minimum_score=minimum_score,
+        )
+        return hits, diagnostics.retrieval_mode
 
     def visual_asset(self, asset_id: str) -> dict[str, Any] | None:
         rows = self._load_visual_rows([asset_id])
@@ -854,7 +1033,7 @@ class HybridRetriever:
                 lexicalize(str(row.get("adjacent_text") or "")),
             ),
         )
-        embedder = self._get_embedder()
+        embedder, _limitation = self._get_embedder()
         model = str(self.metadata.get("embedding_model") or "")
         if embedder is not None and model:
             passage = "\n".join(
@@ -987,7 +1166,7 @@ class HybridRetriever:
             location = f"pp.{page_start}-{page_end}"
         return f"{row['authority']}，《{row['title']}》，{location}"
 
-    def search(
+    def search_with_diagnostics(
         self,
         query: str,
         *,
@@ -998,7 +1177,17 @@ class HybridRetriever:
         use_dense: bool = True,
         lexical_mode: str = DEFAULT_LEXICAL_QUERY_MODE,
         expand_synonyms: bool = True,
-    ) -> tuple[list[SearchHit], str]:
+    ) -> RetrievalResult:
+        if audience == "health" and requires_safety_abstention(query):
+            return RetrievalResult(
+                hits=[],
+                diagnostics=RetrievalDiagnostics(
+                    retrieval_mode="policy_abstain",
+                    dense_requested=use_dense,
+                    dense_used=False,
+                    dense_limitation="policy_abstain",
+                ),
+            )
         domains = domains or []
         source_ids = _unique(source_ids or [])[:20]
         recall_limit = max(24, top_k * 8)
@@ -1011,11 +1200,17 @@ class HybridRetriever:
             lexical_mode=lexical_mode,
             expand_synonyms=expand_synonyms,
         )
-        dense = (
+        dense_result = (
             self._dense(query, recall_limit, domains, audience, source_ids)
             if use_dense
-            else []
+            else ([], "", 0)
         )
+        if isinstance(dense_result, tuple) and len(dense_result) == 3:
+            dense, dense_limitation, query_token_count = dense_result
+        else:  # Compatibility for injected legacy test doubles.
+            dense = list(dense_result)
+            dense_limitation = ""
+            query_token_count = 0
         fused: defaultdict[str, float] = defaultdict(float)
         lexical_ranks = {chunk_id: rank for rank, chunk_id in enumerate(lexical, start=1)}
         dense_ranks = {chunk_id: rank for rank, chunk_id in enumerate(dense, start=1)}
@@ -1024,7 +1219,16 @@ class HybridRetriever:
         for chunk_id, rank in dense_ranks.items():
             fused[chunk_id] += 1.15 / (60 + rank)
         if not fused:
-            return [], "none"
+            return RetrievalResult(
+                hits=[],
+                diagnostics=self._diagnostics(
+                    "none",
+                    use_dense,
+                    False,
+                    dense_limitation,
+                    query_token_count,
+                ),
+            )
 
         rows = self._load_hits(list(fused))
         query_terms = self._query_terms(query)
@@ -1058,6 +1262,7 @@ class HybridRetriever:
             if requested_number and kind_matches:
                 intent_bonus += 0.20 if number_matches else -0.10
             reviewed_bonus = 0.18 if row["content_type"] == "reviewed_fact" else 0.0
+            reference_penalty = _reference_page_penalty(row, query)
             final_score = (
                 rrf * 20
                 + coverage * 0.25
@@ -1067,6 +1272,7 @@ class HybridRetriever:
                 + table_bonus
                 + intent_bonus
                 + reviewed_bonus
+                - reference_penalty
             )
             ranked.append((final_score, chunk_id))
         ranked.sort(reverse=True)
@@ -1109,18 +1315,21 @@ class HybridRetriever:
                 selected.append((ranked_scores[protected_id], protected_id))
                 selected_ids.add(protected_id)
                 per_source[str(protected_row["source_id"])] += 1
-        for score, chunk_id in ranked:
-            if len(selected) >= top_k:
-                break
-            if chunk_id in selected_ids:
-                continue
-            row = rows[chunk_id]
-            source_id = str(row["source_id"])
-            if per_source[source_id] >= 2:
-                continue
-            per_source[source_id] += 1
-            selected.append((score, chunk_id))
-            selected_ids.add(chunk_id)
+        # First pass maximizes independent-source coverage. The second pass
+        # permits one supporting chunk per source before tiny corpora are filled.
+        for per_source_limit in (1, 2):
+            for score, chunk_id in ranked:
+                if len(selected) >= top_k:
+                    break
+                if chunk_id in selected_ids:
+                    continue
+                row = rows[chunk_id]
+                source_id = str(row["source_id"])
+                if per_source[source_id] >= per_source_limit:
+                    continue
+                per_source[source_id] += 1
+                selected.append((score, chunk_id))
+                selected_ids.add(chunk_id)
             if len(selected) >= top_k:
                 break
 
@@ -1161,4 +1370,56 @@ class HybridRetriever:
                 )
             )
         mode = "hybrid_rrf" if lexical and dense else "dense" if dense else "fts5"
-        return hits, mode
+        return RetrievalResult(
+            hits=hits,
+            diagnostics=self._diagnostics(
+                mode,
+                use_dense,
+                bool(dense),
+                dense_limitation,
+                query_token_count,
+            ),
+        )
+
+    def _diagnostics(
+        self,
+        mode: str,
+        dense_requested: bool,
+        dense_used: bool,
+        dense_limitation: str,
+        query_token_count: int,
+    ) -> RetrievalDiagnostics:
+        return RetrievalDiagnostics(
+            retrieval_mode=mode,
+            dense_requested=dense_requested,
+            dense_used=dense_used,
+            dense_limitation=dense_limitation,
+            query_token_count=query_token_count,
+            embedding_model=str(self.metadata.get("embedding_model") or ""),
+            embedding_dimensions=int(self.metadata.get("embedding_dimensions") or 0),
+            build_fingerprint=str(self.metadata.get("embedding_fingerprint") or ""),
+        )
+
+    def search(
+        self,
+        query: str,
+        *,
+        top_k: int = 5,
+        domains: list[str] | None = None,
+        source_ids: list[str] | None = None,
+        audience: str = "health",
+        use_dense: bool = True,
+        lexical_mode: str = DEFAULT_LEXICAL_QUERY_MODE,
+        expand_synonyms: bool = True,
+    ) -> tuple[list[SearchHit], str]:
+        result = self.search_with_diagnostics(
+            query,
+            top_k=top_k,
+            domains=domains,
+            source_ids=source_ids,
+            audience=audience,
+            use_dense=use_dense,
+            lexical_mode=lexical_mode,
+            expand_synonyms=expand_synonyms,
+        )
+        return result.hits, result.diagnostics.retrieval_mode

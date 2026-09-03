@@ -66,6 +66,17 @@ class AssetRecord:
     confidence: float = 0.0
 
 
+@dataclass(frozen=True, slots=True)
+class AssetEmbeddingSegment:
+    segment_id: str
+    asset_id: str
+    ordinal: int
+    source_id: str
+    page_number: int | None
+    text: str
+    token_count: int
+
+
 @dataclass(slots=True)
 class ParentRecord:
     parent_id: str
@@ -137,6 +148,24 @@ class SearchHit:
             "source_url": self.source_url,
             "relative_path": self.relative_path,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class RetrievalDiagnostics:
+    retrieval_mode: str
+    dense_requested: bool
+    dense_used: bool
+    dense_limitation: str = ""
+    query_token_count: int = 0
+    embedding_model: str = ""
+    embedding_dimensions: int = 0
+    build_fingerprint: str = ""
+
+
+@dataclass(slots=True)
+class RetrievalResult:
+    hits: list[SearchHit]
+    diagnostics: RetrievalDiagnostics
 
 
 @dataclass(slots=True)
@@ -228,6 +257,8 @@ class KnowledgeSearchResponse(BaseModel):
     lexical_mode: Literal["all_or", "balanced", "core_required"] = "balanced"
     synonym_expansion: bool = True
     hits: list[dict[str, Any]]
+    limitations: list[str] = Field(default_factory=list)
+    embedding: dict[str, Any] = Field(default_factory=dict)
     safety_notice: str = "资料用于健康教育和办公健康趋势解释，不用于医疗诊断。"
 
 
@@ -249,6 +280,8 @@ class VisualSearchResponse(BaseModel):
     query: str
     retrieval_mode: str
     hits: list[dict[str, Any]]
+    limitations: list[str] = Field(default_factory=list)
+    embedding: dict[str, Any] = Field(default_factory=dict)
     vlm_ready: bool = False
     remote_processing_enabled: bool = False
     privacy_notice: str

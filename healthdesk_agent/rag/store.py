@@ -11,7 +11,13 @@ from typing import Iterable
 import numpy as np
 
 from .chunking import lexicalize
-from .models import AssetRecord, ChunkRecord, ParentRecord, SourceRecord
+from .models import (
+    AssetEmbeddingSegment,
+    AssetRecord,
+    ChunkRecord,
+    ParentRecord,
+    SourceRecord,
+)
 
 
 SCHEMA = """
@@ -79,6 +85,7 @@ CREATE TABLE IF NOT EXISTS embeddings (
     chunk_id TEXT PRIMARY KEY REFERENCES chunks(chunk_id),
     model TEXT NOT NULL,
     dimensions INTEGER NOT NULL,
+    token_count INTEGER NOT NULL,
     vector BLOB NOT NULL
 );
 
@@ -122,6 +129,17 @@ CREATE TABLE IF NOT EXISTS asset_embeddings (
     PRIMARY KEY(asset_id, embedding_type, model)
 );
 
+CREATE TABLE IF NOT EXISTS asset_embedding_segments (
+    segment_id TEXT PRIMARY KEY,
+    asset_id TEXT NOT NULL REFERENCES assets(asset_id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    model TEXT NOT NULL,
+    dimensions INTEGER NOT NULL,
+    token_count INTEGER NOT NULL,
+    vector BLOB NOT NULL,
+    UNIQUE(asset_id, ordinal, model)
+);
+
 CREATE TABLE IF NOT EXISTS chart_calibrations (
     asset_id TEXT NOT NULL REFERENCES assets(asset_id) ON DELETE CASCADE,
     request_hash TEXT NOT NULL,
@@ -138,6 +156,8 @@ CREATE INDEX IF NOT EXISTS idx_chunks_source ON chunks(source_id, ordinal);
 CREATE INDEX IF NOT EXISTS idx_chunks_parent ON chunks(parent_id);
 CREATE INDEX IF NOT EXISTS idx_assets_source_page ON assets(source_id, page_number);
 CREATE INDEX IF NOT EXISTS idx_asset_embeddings_type ON asset_embeddings(embedding_type, model);
+CREATE INDEX IF NOT EXISTS idx_asset_embedding_segments_asset
+    ON asset_embedding_segments(asset_id, model, ordinal);
 CREATE INDEX IF NOT EXISTS idx_chart_calibrations_status ON chart_calibrations(status);
 """
 
@@ -305,19 +325,66 @@ class KnowledgeStoreWriter:
         chunks: list[ChunkRecord],
         vectors: list[np.ndarray],
         model_name: str,
+        token_counts: list[int] | None = None,
     ) -> None:
         if len(chunks) != len(vectors):
             raise ValueError("Chunk/vector count mismatch")
+        counts = token_counts or [max(1, int(chunk.token_estimate)) for chunk in chunks]
+        if len(chunks) != len(counts):
+            raise ValueError("Chunk/token count mismatch")
+        dimensions = {int(np.asarray(vector).size) for vector in vectors}
+        if len(dimensions) > 1:
+            raise ValueError("Embedding dimensions are inconsistent")
+        if any(not np.all(np.isfinite(np.asarray(vector))) for vector in vectors):
+            raise ValueError("Embedding vectors must be finite")
         self.connection.executemany(
-            "INSERT INTO embeddings VALUES (?, ?, ?, ?)",
+            "INSERT INTO embeddings VALUES (?, ?, ?, ?, ?)",
             [
                 (
                     chunk.chunk_id,
                     model_name,
                     int(vector.size),
+                    int(token_count),
                     np.asarray(vector, dtype=np.float32).tobytes(),
                 )
-                for chunk, vector in zip(chunks, vectors, strict=True)
+                for chunk, vector, token_count in zip(
+                    chunks,
+                    vectors,
+                    counts,
+                    strict=True,
+                )
+            ],
+        )
+
+    def add_asset_embedding_segments(
+        self,
+        segments: list[AssetEmbeddingSegment],
+        vectors: list[np.ndarray],
+        model_name: str,
+    ) -> None:
+        if len(segments) != len(vectors):
+            raise ValueError("Asset segment/vector count mismatch")
+        dimensions = {int(np.asarray(vector).size) for vector in vectors}
+        if len(dimensions) > 1:
+            raise ValueError("Asset segment dimensions are inconsistent")
+        if any(not np.all(np.isfinite(np.asarray(vector))) for vector in vectors):
+            raise ValueError("Asset segment vectors must be finite")
+        self.connection.executemany(
+            """INSERT INTO asset_embedding_segments(
+                   segment_id, asset_id, ordinal, model, dimensions,
+                   token_count, vector
+               ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            [
+                (
+                    segment.segment_id,
+                    segment.asset_id,
+                    segment.ordinal,
+                    model_name,
+                    int(vector.size),
+                    int(segment.token_count),
+                    np.asarray(vector, dtype=np.float32).tobytes(),
+                )
+                for segment, vector in zip(segments, vectors, strict=True)
             ],
         )
 
@@ -348,4 +415,50 @@ class KnowledgeStoreWriter:
         )
 
     def finalize_metadata(self) -> None:
-        self.set_metadata(built_at=datetime.now(timezone.utc).isoformat(), schema_version="3.2")
+        self.set_metadata(built_at=datetime.now(timezone.utc).isoformat(), schema_version="3.3")
+
+
+def validate_candidate_database(
+    path: str | Path,
+    *,
+    expected_model: str,
+    expected_dimensions: int,
+    max_tokens: int,
+    expected_chunk_vectors: int,
+    expected_asset_segment_vectors: int,
+) -> dict[str, int | str]:
+    connection = sqlite3.connect(Path(path))
+    try:
+        integrity = str(connection.execute("PRAGMA integrity_check").fetchone()[0])
+        if integrity.lower() != "ok":
+            raise ValueError(f"SQLite integrity check failed: {integrity}")
+        chunk_rows = connection.execute(
+            "SELECT model, dimensions, token_count, vector FROM embeddings"
+        ).fetchall()
+        asset_rows = connection.execute(
+            """SELECT model, dimensions, token_count, vector
+               FROM asset_embedding_segments"""
+        ).fetchall()
+        if len(chunk_rows) != expected_chunk_vectors:
+            raise ValueError("Candidate chunk vector count mismatch")
+        if len(asset_rows) != expected_asset_segment_vectors:
+            raise ValueError("Candidate asset segment vector count mismatch")
+        for model, dimensions, token_count, blob in [*chunk_rows, *asset_rows]:
+            if str(model) != expected_model:
+                raise ValueError("Candidate embedding model mismatch")
+            if int(dimensions) != expected_dimensions:
+                raise ValueError("Candidate embedding dimension mismatch")
+            if int(token_count) <= 0 or int(token_count) > max_tokens:
+                raise ValueError("Candidate embedding token count out of range")
+            if len(blob) != int(dimensions) * np.dtype(np.float32).itemsize:
+                raise ValueError("Candidate embedding vector byte length is invalid")
+            vector = np.frombuffer(blob, dtype=np.float32, count=int(dimensions))
+            if vector.size != expected_dimensions or not np.all(np.isfinite(vector)):
+                raise ValueError("Candidate embedding vector is invalid")
+        return {
+            "integrity": integrity,
+            "chunk_vectors": len(chunk_rows),
+            "asset_segment_vectors": len(asset_rows),
+        }
+    finally:
+        connection.close()

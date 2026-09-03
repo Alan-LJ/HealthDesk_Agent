@@ -20,6 +20,13 @@ def main() -> None:
     parser.add_argument("--lexical-only", action="store_true")
     parser.add_argument("--no-ocr", action="store_true")
     parser.add_argument(
+        "--local-files-only",
+        action="store_true",
+        help="Require the E5 model to exist in the local cache; never download it.",
+    )
+    parser.add_argument("--report-dir")
+    parser.add_argument("--embedding-batch-size", type=int, default=8)
+    parser.add_argument(
         "--visual-embeddings",
         action="store_true",
         default=None,
@@ -32,6 +39,9 @@ def main() -> None:
         enable_dense=not args.lexical_only,
         enable_ocr=not args.no_ocr,
         enable_visual_embeddings=args.visual_embeddings,
+        local_files_only=args.local_files_only,
+        report_dir=args.report_dir,
+        embedding_batch_size=max(1, args.embedding_batch_size),
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
 

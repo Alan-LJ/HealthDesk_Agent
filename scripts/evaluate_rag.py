@@ -14,7 +14,11 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from healthdesk_agent.rag.answer_evaluation import evaluate_agent_answers, summarise_human_review
-from healthdesk_agent.rag.evaluation import evaluate_retrieval, write_retrieval_report
+from healthdesk_agent.rag.evaluation import (
+    check_retrieval_thresholds,
+    evaluate_retrieval,
+    write_retrieval_report,
+)
 from healthdesk_agent.rag.service import HealthKnowledgeService
 
 
@@ -47,6 +51,15 @@ def main() -> None:
     parser.add_argument("--answer-mode", choices=("raw_chunks", "llm_refine"), default="llm_refine")
     parser.add_argument("--output-root", default="rag_evaluation/runs")
     parser.add_argument("--run-name")
+    parser.add_argument(
+        "--baseline-report",
+        help="Frozen retrieval_metrics.json from the pre-migration MiniLM run.",
+    )
+    parser.add_argument(
+        "--check-thresholds",
+        action="store_true",
+        help="Require the frozen test split Hybrid acceptance thresholds.",
+    )
     parser.add_argument("--summarise-review", help="Summarise an already completed review JSONL.")
     args = parser.parse_args()
 
@@ -100,6 +113,55 @@ def main() -> None:
                 for mode, report in reports.items()
             },
         }
+        if args.baseline_report:
+            baseline_path = Path(args.baseline_report).resolve()
+            baseline_payload = json.loads(baseline_path.read_text(encoding="utf-8"))
+            baseline_modes = dict(baseline_payload.get("modes") or {})
+            baseline_hybrid = dict(baseline_modes.get("hybrid") or {})
+            summary["baseline"] = {
+                "path": str(baseline_path),
+                "database_sha256": baseline_hybrid.get("system", {}).get(
+                    "database_sha256"
+                ),
+                "embedding_model": baseline_hybrid.get("system", {})
+                .get("knowledge_status", {})
+                .get("embedding_model"),
+                "metrics_at_5": baseline_hybrid.get("metrics_by_k", {}).get("5"),
+                "latency_ms": baseline_hybrid.get("latency_ms"),
+            }
+            comparison_path = output_dir / "migration_comparison.json"
+            comparison_path.write_text(
+                json.dumps(
+                    {
+                        "baseline": summary["baseline"],
+                        "current": {
+                            mode: {
+                                "database_sha256": report["system"]["database_sha256"],
+                                "embedding_model": report["system"]["knowledge_status"].get(
+                                    "embedding_model"
+                                ),
+                                "metrics_at_5": report["metrics_by_k"].get("5"),
+                                "latency_ms": report["latency_ms"],
+                            }
+                            for mode, report in reports.items()
+                        },
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            summary["migration_comparison"] = str(comparison_path.resolve())
+        threshold_check = None
+        if args.check_thresholds:
+            threshold_check = check_retrieval_thresholds(reports, top_k=args.top_k)
+            if args.split != "test":
+                threshold_check["passed"] = False
+                threshold_check["failures"] = [
+                    *threshold_check["failures"],
+                    "threshold_check_requires_split_test",
+                ]
+            summary["threshold_check"] = threshold_check
         if args.with_answers:
             answer_report = output["answers"]
             summary["answers"] = {
@@ -110,6 +172,8 @@ def main() -> None:
                 "files": answer_report["files"],
             }
         print(json.dumps(summary, ensure_ascii=False, indent=2))
+        if threshold_check is not None and not threshold_check["passed"]:
+            raise SystemExit(2)
     finally:
         service.close()
 

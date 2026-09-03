@@ -1,8 +1,14 @@
+import json
+import queue
+
+from healthdesk_agent.disclaimer_policy import HEALTH_DISCLAIMER
 from healthdesk_agent.desktop_pet import (
     HealthDeskPet,
+    LocalAgentClient,
     PetAction,
     build_health_dashboard_view,
     calculate_bubble_placement,
+    format_agent_chat_output,
     knowledge_response_mode_label,
     normalize_knowledge_response_mode,
 )
@@ -70,6 +76,37 @@ def test_pet_reports_existing_collector_activation():
     pet._finish_data_collector_launch(ExistingInstanceSignal())
 
     assert "正在运行" in bubbles[-1][0]
+
+
+def test_pet_launches_profile_graph_as_single_child_process(monkeypatch):
+    calls = []
+
+    class FakeProcess:
+        @staticmethod
+        def poll():
+            return None
+
+    def fake_popen(command, **kwargs):
+        calls.append((command, kwargs))
+        return FakeProcess()
+
+    monkeypatch.setattr("healthdesk_agent.desktop_pet.subprocess.Popen", fake_popen)
+    monkeypatch.setattr("healthdesk_agent.desktop_pet.sys.executable", "pythonw.exe")
+    pet = HealthDeskPet.__new__(HealthDeskPet)
+    pet.profile = type("Profile", (), {"pet_name": "小加"})()
+    pet.agent_client = type("Client", (), {"base_url": "http://127.0.0.1:8000"})()
+    pet.profile_graph_process = None
+    pet.play_state = lambda *_args: None
+    pet.show_bubble = lambda *_args: None
+
+    pet.open_profile_graph()
+
+    assert len(calls) == 1
+    assert calls[0][0][:3] == [
+        "pythonw.exe", "-m", "healthdesk_agent.profile_graph_ui"
+    ]
+    assert "desktop-pet-chat" in calls[0][0]
+    assert calls[0][1]["close_fds"] is True
 
 
 def test_pet_health_menu_delegates_posture_controls_to_collector(monkeypatch):
@@ -143,9 +180,161 @@ def test_pet_auto_hide_clamps_to_monitor_work_area():
 
 def test_knowledge_response_mode_maps_ui_labels_and_safe_default():
     assert normalize_knowledge_response_mode("原始切块") == "raw_chunks"
+    assert normalize_knowledge_response_mode("LLM + 自动 RAG") == "llm_refine"
     assert normalize_knowledge_response_mode("LLM 提炼") == "llm_refine"
     assert normalize_knowledge_response_mode("unknown") == "llm_refine"
     assert knowledge_response_mode_label("raw_chunks") == "原始切块"
+    assert knowledge_response_mode_label("llm_refine") == "LLM + 自动 RAG"
+
+
+def test_external_chat_sources_are_visible_deduplicated_and_limited():
+    answer = format_agent_chat_output(
+        {
+            "task_type": "external_information",
+            "summary": "已整理实时公开信息。",
+            "sources": [
+                "https://example.com/one",
+                "https://example.com/one",
+                "https://example.com/two",
+                "https://example.com/three",
+                "https://example.com/four",
+            ],
+            "guardrail_notice": "",
+        }
+    )
+
+    assert "参考来源：" in answer
+    assert answer.count("https://example.com/one") == 1
+    assert "https://example.com/three" in answer
+    assert "https://example.com/four" not in answer
+    assert "医疗诊断" not in answer
+
+
+def test_empty_guardrail_notice_adds_no_blank_line_or_suffix():
+    answer = format_agent_chat_output(
+        {
+            "task_type": "general_chat",
+            "summary": "你好，我是小加。",
+            "recommendations": [],
+            "sources": [],
+            "guardrail_notice": "",
+        }
+    )
+
+    assert answer == "你好，我是小加。"
+
+
+def test_health_guardrail_notice_remains_the_last_paragraph():
+    answer = format_agent_chat_output(
+        {
+            "task_type": "health_snapshot",
+            "summary": "当前办公健康状态已整理。",
+            "recommendations": ["起身活动两分钟。"],
+            "sources": [],
+            "guardrail_notice": HEALTH_DISCLAIMER,
+        }
+    )
+
+    assert answer.endswith(HEALTH_DISCLAIMER)
+    assert answer.splitlines()[-1] == HEALTH_DISCLAIMER
+
+
+def test_agent_event_polling_continues_after_one_ui_callback_fails():
+    scheduled = []
+    completed = []
+
+    class FakeRoot:
+        @staticmethod
+        def after(delay, callback):
+            scheduled.append((delay, callback))
+
+    def failed_callback(_value, _error):
+        raise RuntimeError("render failed")
+
+    pet = HealthDeskPet.__new__(HealthDeskPet)
+    pet._exiting = False
+    pet.root = FakeRoot()
+    pet._poll_posture_events = lambda: None
+    pet.agent_ui_callbacks = queue.Queue()
+    pet.agent_actions = queue.Queue()
+    pet.agent_ui_callbacks.put((failed_callback, None, None))
+    pet.agent_ui_callbacks.put(
+        (lambda value, error: completed.append((value, error)), "answer", None)
+    )
+
+    pet._poll_agent_events()
+
+    assert completed == [("answer", None)]
+    assert scheduled and scheduled[0][0] == 100
+
+
+def test_chat_completion_restores_input_status_and_controls():
+    class FakeVariable:
+        value = "小加正在思考…"
+
+        def set(self, value):
+            self.value = value
+
+    class FakeWidget:
+        state = "disabled"
+        focused = False
+
+        @staticmethod
+        def winfo_exists():
+            return True
+
+        def configure(self, **values):
+            self.state = values.get("state", self.state)
+
+        def focus_set(self):
+            self.focused = True
+
+    pet = HealthDeskPet.__new__(HealthDeskPet)
+    pet.chat_status_var = FakeVariable()
+    pet.chat_entry = FakeWidget()
+    pet.chat_send = FakeWidget()
+
+    pet._enable_chat_input()
+
+    assert pet.chat_status_var.value == "输入消息"
+    assert pet.chat_entry.state == "normal"
+    assert pet.chat_entry.focused is True
+    assert pet.chat_send.state == "normal"
+
+
+def test_local_agent_client_waits_for_full_rag_workflow(monkeypatch):
+    captured = {}
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        @staticmethod
+        def read():
+            return json.dumps({"output": {"summary": "ok"}}).encode("utf-8")
+
+    def fake_urlopen(request, timeout):
+        captured["url"] = request.full_url
+        captured["timeout"] = timeout
+        return FakeResponse()
+
+    monkeypatch.setattr(
+        "healthdesk_agent.desktop_pet.read_environment_variable",
+        lambda _name: "",
+    )
+    monkeypatch.setattr(
+        "healthdesk_agent.desktop_pet.urllib.request.urlopen",
+        fake_urlopen,
+    )
+
+    result = LocalAgentClient("http://127.0.0.1:8000").run_agent("空气质量标准")
+
+    assert result["output"]["summary"] == "ok"
+    assert captured["url"].endswith("/api/v1/agent/run")
+    assert captured["timeout"] == 75.0
 
 
 def test_health_dashboard_shows_current_heart_rate_without_llm():

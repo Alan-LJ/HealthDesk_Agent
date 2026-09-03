@@ -1,0 +1,22 @@
+name: windows-ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install software test dependencies
+        run: python -m pip install -e ".[rag,dev]"
+      - name: Run unit tests
+        run: python -m pytest
+      - name: Run deterministic Agent evaluation
+        run: python scripts/evaluate_agent.py --mode mock --check-thresholds --output agent_evaluation/runs/ci

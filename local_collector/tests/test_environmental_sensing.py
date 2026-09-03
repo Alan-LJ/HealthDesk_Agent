@@ -76,6 +76,27 @@ def test_environment_aggregator_freezes_first_complete_point_per_connection():
     assert replacement.humidity_percent == 50.0
 
 
+def test_environment_aggregator_marks_periodic_snapshot_metadata():
+    aggregator = EnvironmentAggregator(
+        measurement_mode="periodic_snapshot",
+        refresh_interval_sec=600,
+    )
+    aggregator.begin_point_measurement("session-1", device_address="AA")
+    aggregator.update(
+        temperature_c=24.0,
+        measurement_session_id="session-1",
+        at=100,
+    )
+    reading = aggregator.update(
+        humidity_percent=50.0,
+        measurement_session_id="session-1",
+        at=101,
+    )
+
+    assert reading.measurement_mode == "periodic_snapshot"
+    assert reading.refresh_interval_sec == 600
+
+
 def test_classifies_optical_and_chest_strap_sources():
     assert classify_heart_rate_source("Polar Verity Sense 123") == ("polar_verity_sense", "optical_ppg")
     assert classify_heart_rate_source("Polar H10 456") == ("polar_h10", "ecg_chest_strap")

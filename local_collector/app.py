@@ -27,6 +27,11 @@ def configure_logging(log_dir: str | Path) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="HealthDesk Local Data Collector")
     parser.add_argument("--data-dir", default="data", help="SQLite、接收文件和日志的目录")
+    parser.add_argument(
+        "--enable-agent-push",
+        action="store_true",
+        help="Push normalized sensor features to the local HealthDesk Agent API",
+    )
     args = parser.parse_args(argv)
     configure_logging(Path(args.data_dir) / "logs")
     try:
@@ -70,7 +75,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 3
 
-    window = MainWindow(args.data_dir)
+    window = MainWindow(
+        args.data_dir,
+        enable_agent_push=args.enable_agent_push,
+    )
 
     def activate_window() -> None:
         while instance_server.hasPendingConnections():

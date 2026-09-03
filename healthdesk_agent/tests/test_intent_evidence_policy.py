@@ -1,10 +1,17 @@
 from datetime import datetime, timedelta, timezone
 
+import json
 from fastapi.testclient import TestClient
 
 from healthdesk_agent.api import create_app
 from healthdesk_agent.desktop_pet import HealthDeskPet
-from healthdesk_agent.intent import analysis_task_type, initial_tool_plan, parse_intent
+from healthdesk_agent.intent import (
+    analysis_task_type,
+    extract_weather_days,
+    extract_weather_locations,
+    initial_tool_plan,
+    parse_intent,
+)
 from healthdesk_agent.repository import AgentRepository
 from healthdesk_agent.runtime import HealthDeskRuntime
 from healthdesk_agent.schemas import FeatureEnvelope
@@ -35,6 +42,20 @@ class _Knowledge:
         return {"query": query, "retrieval_mode": "test", "hits": hits}
 
 
+class _DiagnosticKnowledge(_Knowledge):
+    def search(self, query: str, **kwargs):
+        result = super().search(query, **kwargs)
+        result["retrieval_mode"] = "hybrid_rrf"
+        result["embedding"] = {
+            "dense_requested": True,
+            "dense_used": True,
+            "dense_limitation": "",
+            "query_token_count": 17,
+            "build_fingerprint": "abcdef0123456789" * 4,
+        }
+        return result
+
+
 def _heart_rate(repository: AgentRepository, observed_at: datetime, value: int, sequence: int) -> None:
     repository.save_feature(
         FeatureEnvelope(
@@ -54,6 +75,12 @@ def _heart_rate(repository: AgentRepository, observed_at: datetime, value: int, 
 
 
 def test_representative_questions_produce_structured_intents():
+    greeting = parse_intent("你好，你是谁？")
+    assert greeting.intents == ["general_chat"]
+    assert greeting.requires_current_state is False
+    assert initial_tool_plan(greeting) == []
+    assert analysis_task_type(greeting) == "general_chat"
+
     rest = parse_intent("我现在需要休息吗？")
     assert rest.intents == ["current_state", "wellness_forecast"]
     assert "get_wellness_forecast" in [item["name"] for item in initial_tool_plan(rest)]
@@ -80,6 +107,19 @@ def test_representative_questions_produce_structured_intents():
     assert reminder.reminder_change is not None
     assert reminder.reminder_change.interval_minutes == 45
     assert analysis_task_type(reminder) == "reminder_policy"
+
+
+def test_multi_city_weather_scope_is_extracted_from_chinese_request():
+    task = "西安和深圳未来三天的天气情况如何？"
+
+    assert extract_weather_locations(task) == ["西安", "深圳"]
+    assert extract_weather_days(task) == 3
+    assert extract_weather_locations("未来一周北京、上海天气预报") == [
+        "北京",
+        "上海",
+    ]
+    assert extract_weather_days("未来一周北京、上海天气预报") == 7
+    assert extract_weather_locations("和田天气怎么样") == ["和田"]
 
 
 def test_evidence_report_uses_requested_comparison_window(tmp_path, monkeypatch):
@@ -128,6 +168,34 @@ def test_contextual_knowledge_question_retries_with_thread_context(tmp_path, mon
     assert len(knowledge.calls) == 2
     assert "RMSSD" in knowledge.calls[1]["query"]
 
+    runtime.close()
+    repository.close()
+
+
+def test_knowledge_trace_persists_dense_diagnostics_without_query_text(tmp_path, monkeypatch):
+    monkeypatch.setenv("HDA_MEMORY_DENSE", "0")
+    repository = AgentRepository(tmp_path / "trace.db")
+    runtime = HealthDeskRuntime(
+        repository,
+        HealthDeskTools(repository, _DiagnosticKnowledge()),
+    )
+    question = "长期久坐对健康有什么影响"
+
+    result = runtime.run(question, thread_id="diagnostic-trace")
+    tool_trace = next(
+        item
+        for item in result.trace
+        if item["node"] == "tool" and item.get("tool") == "search_health_knowledge"
+    )
+    persisted = repository.trace_events(result.output.trace_id)
+
+    assert tool_trace["retrieval_mode"] == "hybrid_rrf"
+    assert tool_trace["dense_used"] is True
+    assert tool_trace["dense_limitation"] == ""
+    assert tool_trace["query_token_count"] == 17
+    assert tool_trace["embedding_fingerprint"] == "abcdef0123456789"
+    assert "query" not in tool_trace["arguments"]
+    assert question not in json.dumps(persisted, ensure_ascii=False)
     runtime.close()
     repository.close()
 

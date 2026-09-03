@@ -28,6 +28,41 @@ class _Unit:
     text: str
 
 
+@dataclass(frozen=True, slots=True)
+class ChunkingConfig:
+    target_estimated_tokens: int = 420
+    max_estimated_tokens: int = 600
+    overlap_estimated_tokens: int = 55
+    parent_estimated_tokens: int = 1500
+    tokenizer_split_version: str = "e5-token-aware-v1"
+
+
+DEFAULT_CHUNKING_CONFIG = ChunkingConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class ChunkDraft:
+    source_id: str
+    source_ordinal: int
+    split_path: tuple[int, ...]
+    page_start: int | None
+    page_end: int | None
+    heading_path: str
+    content_type: str
+    language: str
+    text: str
+    repeated_header: str = ""
+
+
+@dataclass(slots=True)
+class ChunkAlignmentResult:
+    drafts: list[ChunkDraft]
+    original_count: int
+    over_limit_count: int
+    resplit_count: int
+    token_counts: list[int]
+
+
 def estimate_tokens(text: str) -> int:
     cjk = sum(1 for char in text if "\u3400" <= char <= "\u9fff")
     other = sum(1 for char in text if not char.isspace()) - cjk
@@ -184,16 +219,13 @@ def _stable_id(*values: object) -> str:
     return hashlib.sha1(raw).hexdigest()[:24]
 
 
-def chunk_document(
+def structure_document(
     source: SourceRecord,
-    pages: list[ParsedPage],
+    pages: Iterable[ParsedPage],
     *,
-    target_tokens: int = 420,
-    max_tokens: int = 600,
-    overlap_tokens: int = 55,
-    parent_tokens: int = 1500,
-) -> tuple[list[ParentRecord], list[ChunkRecord]]:
-    raw_units = _page_units(pages, max_tokens)
+    config: ChunkingConfig = DEFAULT_CHUNKING_CONFIG,
+) -> list[ChunkDraft]:
+    raw_units = _page_units(pages, config.max_estimated_tokens)
     units: list[_Unit] = []
     for unit in raw_units:
         if unit.kind in {"table", "figure"}:
@@ -201,7 +233,7 @@ def chunk_document(
         else:
             units.extend(
                 _Unit(unit.page, unit.heading_path, unit.kind, part)
-                for part in _split_long(unit.text, max_tokens)
+                for part in _split_long(unit.text, config.max_estimated_tokens)
             )
 
     assembled: list[tuple[list[_Unit], str]] = []
@@ -210,7 +242,11 @@ def chunk_document(
         same_heading = not current or current[-1].heading_path == unit.heading_path
         candidate = "\n\n".join(item.text for item in [*current, unit])
         atomic_region = unit.kind in {"table", "figure"}
-        if current and (not same_heading or atomic_region or estimate_tokens(candidate) > target_tokens):
+        if current and (
+            not same_heading
+            or atomic_region
+            or estimate_tokens(candidate) > config.target_estimated_tokens
+        ):
             assembled.append(
                 (
                     current,
@@ -222,8 +258,11 @@ def chunk_document(
             )
             overlap: list[_Unit] = []
             if current[-1].kind not in {"table", "figure"} and same_heading and not atomic_region:
-                tail = _split_long(current[-1].text, overlap_tokens)[-1]
-                if estimate_tokens(tail) <= overlap_tokens * 2:
+                tail = _split_long(
+                    current[-1].text,
+                    config.overlap_estimated_tokens,
+                )[-1]
+                if estimate_tokens(tail) <= config.overlap_estimated_tokens * 2:
                     overlap = [_Unit(current[-1].page, current[-1].heading_path, "text", tail)]
             current = overlap
         current.append(unit)
@@ -233,7 +272,7 @@ def chunk_document(
     if current:
         assembled.append((current, "text"))
 
-    chunks: list[ChunkRecord] = []
+    drafts: list[ChunkDraft] = []
     for ordinal, (group, kind) in enumerate(assembled):
         text = "\n\n".join(item.text for item in group).strip()
         navigation_only = bool(
@@ -247,23 +286,64 @@ def chunk_document(
             continue
         pages_present = [item.page for item in group if item.page is not None]
         heading = " > ".join(group[-1].heading_path)
-        chunk_id = _stable_id(source.source_id, ordinal, heading, text)
-        chunks.append(
-            ChunkRecord(
-                chunk_id=chunk_id,
-                parent_id="",
+        lines = text.splitlines()
+        repeated_header = "\n".join(lines[:2]) if kind == "table" and len(lines) >= 2 else ""
+        drafts.append(
+            ChunkDraft(
                 source_id=source.source_id,
-                ordinal=ordinal,
+                source_ordinal=ordinal,
+                split_path=(0,),
                 page_start=min(pages_present) if pages_present else None,
                 page_end=max(pages_present) if pages_present else None,
                 heading_path=heading,
                 content_type=kind,
                 language=source.language,
                 text=text,
+                repeated_header=repeated_header,
+            )
+        )
+    return drafts
+
+
+def finalize_document_chunks(
+    source: SourceRecord,
+    drafts: Iterable[ChunkDraft],
+    *,
+    config: ChunkingConfig = DEFAULT_CHUNKING_CONFIG,
+) -> tuple[list[ParentRecord], list[ChunkRecord]]:
+    chunks: list[ChunkRecord] = []
+    for ordinal, draft in enumerate(drafts):
+        if draft.split_path == (0,):
+            chunk_id = _stable_id(
+                source.source_id,
+                draft.source_ordinal,
+                draft.heading_path,
+                draft.text,
+            )
+        else:
+            chunk_id = _stable_id(
+                source.source_id,
+                draft.source_ordinal,
+                ".".join(str(value) for value in draft.split_path),
+                draft.heading_path,
+                draft.text,
+            )
+        chunks.append(
+            ChunkRecord(
+                chunk_id=chunk_id,
+                parent_id="",
+                source_id=source.source_id,
+                ordinal=ordinal,
+                page_start=draft.page_start,
+                page_end=draft.page_end,
+                heading_path=draft.heading_path,
+                content_type=draft.content_type,
+                language=draft.language,
+                text=draft.text,
                 title_lexical=lexicalize(source.title),
-                heading_lexical=lexicalize(heading),
-                body_lexical=lexicalize(text),
-                token_estimate=estimate_tokens(text),
+                heading_lexical=lexicalize(draft.heading_path),
+                body_lexical=lexicalize(draft.text),
+                token_estimate=estimate_tokens(draft.text),
             )
         )
 
@@ -307,9 +387,30 @@ def chunk_document(
         candidate = "\n\n".join(item.text for item in [*parent_group, chunk])
         if parent_group and (
             parent_group[-1].heading_path != chunk.heading_path
-            or estimate_tokens(candidate) > parent_tokens
+            or estimate_tokens(candidate) > config.parent_estimated_tokens
         ):
             flush_parent()
         parent_group.append(chunk)
     flush_parent()
     return parents, chunks
+
+
+def chunk_document(
+    source: SourceRecord,
+    pages: list[ParsedPage],
+    *,
+    target_tokens: int = 420,
+    max_tokens: int = 600,
+    overlap_tokens: int = 55,
+    parent_tokens: int = 1500,
+) -> tuple[list[ParentRecord], list[ChunkRecord]]:
+    """Compatibility wrapper for lexical-only and existing callers."""
+
+    config = ChunkingConfig(
+        target_estimated_tokens=target_tokens,
+        max_estimated_tokens=max_tokens,
+        overlap_estimated_tokens=overlap_tokens,
+        parent_estimated_tokens=parent_tokens,
+    )
+    drafts = structure_document(source, pages, config=config)
+    return finalize_document_chunks(source, drafts, config=config)

@@ -456,10 +456,16 @@ class WellnessForecastService:
     ) -> _Evidence:
         temperature = _metric(window, "temperature_c")
         humidity = _metric(window, "humidity_percent")
+        environment_metadata = window.context_metadata.get("environment", {})
+        point_measurement = (
+            environment_metadata.get("measurement_mode") == "point_measurement"
+        )
+        if point_measurement and not environment_metadata.get("valid_for_context", True):
+            return _unknown("environment_point_too_old")
         if temperature is None and humidity is None:
             return _unknown("environment_missing")
         carried_age = float(window.carried_forward_age_seconds.get("environment", 0.0))
-        if carried_age > self.config.max_environment_age_sec:
+        if point_measurement and carried_age > self.config.max_environment_age_sec:
             return _unknown("environment_point_too_old")
         confidence = _minimum_confidence(temperature, humidity)
         if confidence < self.config.min_metric_confidence:
@@ -496,11 +502,12 @@ class WellnessForecastService:
                 or humid < thresholds.humidity_low_percent + 5.0
             ))
         )
+        label = "环境点测值" if point_measurement else "连续环境读数"
         if high or high_hold:
-            return _Evidence("high", confidence, factors, "温湿度达到明显不舒适区间。")
+            return _Evidence("high", confidence, factors, f"{label}达到明显不舒适区间。")
         if medium or medium_hold:
-            return _Evidence("medium", confidence, factors, "温湿度超出本地舒适区间。")
-        return _Evidence("low", confidence, factors, "温湿度点测值处于本地舒适区间。")
+            return _Evidence("medium", confidence, factors, f"{label}超出本地舒适区间。")
+        return _Evidence("low", confidence, factors, f"{label}处于本地舒适区间。")
 
     def _physiological(
         self,

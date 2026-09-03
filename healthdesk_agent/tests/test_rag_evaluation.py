@@ -61,6 +61,36 @@ def test_loader_excludes_drafts_and_validates_answerable_cases(tmp_path: Path):
     ]
 
 
+def test_loader_selects_chunk_labels_for_active_embedding_profile(tmp_path: Path):
+    gold = tmp_path / "profile-gold.jsonl"
+    _write_jsonl(
+        gold,
+        [
+            {
+                "id": "profile-labels",
+                "query": "profile-aware labels",
+                "answerable": True,
+                "relevant_source_ids": ["source-a"],
+                "relevant_chunk_ids": ["legacy-chunk"],
+                "chunk_relevance": {"legacy-chunk": 3},
+                "chunk_relevance_by_profile": {
+                    "rag-multilingual-e5-large-v1": {"e5-child-a": 3, "e5-child-b": 2}
+                },
+            }
+        ],
+    )
+
+    legacy = load_evaluation_cases(gold)
+    e5 = load_evaluation_cases(
+        gold,
+        chunk_label_profile="rag-multilingual-e5-large-v1",
+    )
+
+    assert legacy[0]["relevant_chunk_ids"] == ["legacy-chunk"]
+    assert e5[0]["relevant_chunk_ids"] == ["e5-child-a", "e5-child-b"]
+    assert e5[0]["chunk_relevance"]["e5-child-a"] == 3
+
+
 def test_evaluator_separates_source_page_chunk_and_abstention(tmp_path: Path):
     db = tmp_path / "knowledge.db"
     db.write_bytes(b"evaluation fixture")
