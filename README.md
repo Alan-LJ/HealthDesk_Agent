@@ -29,6 +29,8 @@
 
 ## Demo
 
+快速定位：[桌宠设置与阈值](#桌宠设置与阈值) · [用户画像知识图谱](#用户画像知识图谱)
+
 <table>
   <tr>
     <td width="28%" align="center">
@@ -77,6 +79,23 @@
 ### 桌宠设置与阈值
 
 桌宠右键菜单的“设置”窗口集中管理提醒策略与健康阈值，保存后立即同步到 Agent，并在后续启动时继续生效。
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/assets/demo/desktop-pet-settings-reminders.png" alt="桌宠基础设置：活动提醒、确认宽限、自动隐身和主动提醒静音" />
+      <br />
+      <strong>提醒与低打扰设置</strong><br />
+      <sub>活动提醒间隔、确认宽限、主动提醒静音、动画与贴边隐身</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/assets/demo/desktop-pet-settings-environment-thresholds.png" alt="桌宠环境阈值设置：温度与湿度舒适区间" />
+      <br />
+      <strong>温湿度舒适区间</strong><br />
+      <sub>温度 22–26 °C、湿度 40%–60% RH，保存后同步到 Agent</sub>
+    </td>
+  </tr>
+</table>
 
 | 设置页 | 可配置项 | 默认值与行为 |
 |---|---|---|
@@ -145,19 +164,12 @@
 
 ### 用户画像知识图谱
 
-```mermaid
-graph LR
-    User((示例用户))
-    Sport[运动偏好]
-    Routine[日常习惯]
-    Injury[受伤经历]
-    Topic[环境关注]
-    User -->|喜欢| Sport
-    User -->|习惯| Routine
-    User -->|经历过| Injury
-    Injury -->|由相关活动导致| Sport
-    User -.->|关注| Topic
-```
+<p align="center">
+  <img src="./docs/assets/demo/user-profile-knowledge-graph-latest.png" alt="最新版用户画像知识图谱：关系图、筛选、证据与节点关系编辑" />
+  <br />
+  <strong>最新版用户画像关系图与编辑界面</strong><br />
+  <sub>图中使用匿名示例数据，展示 14 个节点、14 条关系、因果关联、推断标记和节点编辑能力。</sub>
+</p>
 
 已确认的偏好、习惯、健康约束、经历、目标和设备信息会从现有 SQLite 记忆账本投影为本地属性图。图谱不仅保存孤立标签，也保存“受伤经历由某项活动导致”等有证据支撑的因果关系。桌宠聊天顶部或右键菜单的“画像”入口可打开关系图、时间线和证据视图；节点和关系支持点击查看、版本化更正、失效与彻底删除。Agent 只在个人事实、经历、原因或个性化建议问题中查询最多三跳的相关路径，实时传感器问题仍使用实时工具，通用健康依据仍来自 RAG。
 
