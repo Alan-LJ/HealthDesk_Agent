@@ -1,7 +1,8 @@
 <div align="center">
   <img src="./docs/assets/demo/xiaoling-character.png" alt="HealthDesk Agent 桌宠小灵" width="150" />
   <h1>HealthDesk Agent</h1>
-  <p><strong>面向办公人群的本地健康监测与情绪陪伴 Agent</strong></p>
+  <p><strong>HealthDesk remembers your workday, understands your wellbeing, and cares when it matters.</strong></p>
+  <p><strong>HealthDesk 记住你的工作日，理解你的身心状态，在真正需要时主动关心。</strong></p>
   <p>真实 BLE 生理数据 · 本地坐姿评估 · 可审计 Agent · 健康知识 RAG · 桌宠主动交互</p>
 
   <p>
@@ -16,6 +17,10 @@
 > HealthDesk Agent 用于办公健康趋势观察与健康教育，不是医疗器械，不提供疾病诊断或治疗建议。
 
 ## 项目简介
+
+HealthDesk 从电脑前的八小时开始，记录一个人的身体与行为变化，逐渐理解他的习惯、状态和需要。它不只是告诉用户发生了什么，而是在真正需要的时候出现，帮助他以更健康的方式工作和生活。今天它是一名工作日健康伴侣，长期则会成为用户拥有的 Personal Health Context Layer。
+
+HealthDesk starts with the eight hours a person spends at a computer. It records changes in their body and behavior, gradually learning their habits, state, and needs. Rather than merely telling users what happened, it shows up when it matters to help them work and live more healthily. Today, it is a workday wellbeing companion; over time, it aims to become a user-owned Personal Health Context Layer.
 
 普通久坐提醒只看时间，容易被忽略，也无法理解用户当下的生理和行为状态。HealthDesk Agent 将真实传感器数据、本地视觉评估和健康知识检索接入同一条可解释工作流，再由桌宠“小灵”以动作、气泡和对话完成低打扰反馈。
 
