@@ -9,12 +9,94 @@
     <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white" />
     <img alt="Windows 11" src="https://img.shields.io/badge/Platform-Windows%2011-0078D4?logo=windows11&logoColor=white" />
     <img alt="HealthDesk Agent MVP 0.7.0" src="https://img.shields.io/badge/Status-MVP%200.7.0-0C4A6E" />
-    <img alt="477 tests passed" src="https://img.shields.io/badge/Tests-477%20passed-059669" />
+    <img alt="VLM and posture regression: 116 tests passed" src="https://img.shields.io/badge/VLM%20%2B%20Posture-116%20passed-059669" />
     <img alt="Local first" src="https://img.shields.io/badge/Privacy-Local--first-7C3AED" />
   </p>
 </div>
 
 > HealthDesk Agent 用于办公健康趋势观察与健康教育，不是医疗器械，不提供疾病诊断或治疗建议。
+
+## HealthDesk-VLM：正面头眼视觉复核 Demo
+
+**用本地几何估计“测到了什么”，用豆包多帧视觉描述“看到了什么”，再按时序与质量融合为可追溯事件。** 摄像头固定正面拍摄头肩，不依赖纸张、手机或桌面物品入镜。厘米值来自个人校准的双眼虹膜几何估算，VLM 负责头部朝向、上身外观、粗粒度注视线索与逐帧证据。
+
+### 展示效果
+
+![HealthDesk-VLM 脱敏证据回放：近距几何候选、豆包逐帧证据与融合判断](docs/assets/demo/head-eye-vlm-demo.png)
+
+截图来自可运行的 Qt 桌面回放界面。中间人像为**脱敏示意图，并非原始画面或实测关键点**；数值、豆包文本与融合结果来自真实 API 实验记录。支持片段切换、逐帧播放、原因解释和结构化事件查看；本地可另外开启原始采集画面预览。
+
+### 一条命令启动演示
+
+已安装项目依赖时，在项目根目录运行：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_head_eye_demo.py
+```
+
+默认读取仓库内的 [脱敏回放数据](examples/head_eye_demo/demo_run.json)，无需 Key、摄像头或网络，也不会发送提醒。新环境先执行 `py -3.12 -m venv .venv`，再用 `.\.venv\Scripts\python.exe -m pip install -e ".[dev]"` 安装到项目虚拟环境。
+
+建议用三个片段完成约两分钟演示：
+
+| 片段 | 展示重点 |
+|---|---|
+| 01 | 56.2 cm 的片段几何读数、四帧模型证据与完整窗口结论。 |
+| 07 | 几何估距 42.4 cm，形成近距候选；模型无法确认看屏，融合保留判断。 |
+| 06 | 转头时几何姿态偏离，模型仍描述上身直立；融合因证据冲突而弃权。 |
+
+### 当前实测结果与边界
+
+2026-12-08 的单人 Pilot 包含两档独立尺量位置（60 / 40 cm），每档六种头眼动作，共 12 段、48 帧。采集指令与距离参考未作为视觉模型输入。
+
+| 项目 | 真实记录 |
+|---|---|
+| 模型 | `doubao-seed-2-1-turbo-260628`（火山方舟） |
+| 图片调用 | 12 / 12 成功，每段四帧 |
+| 注视输出 | 48 / 48 帧为 `unknown` |
+| 视距融合 | 12 段均 `abstain`，尚不能可靠确认持续近距看主屏 |
+| 坐姿融合 | 10 段无需提醒，2 段因几何 / 视觉证据冲突而弃权 |
+| 评测状态 | 人工标签待复核，未计算识别准确率、召回率或测距误差 |
+
+当前可演示采集、真实多模态调用、结构化校验、融合与证据回放。注视识别仍需屏幕区域/注视校准和更多参与者数据验证；VLM 事件尚未接入实时桌宠通知链路。
+
+本次采集、方舟配置与接口、几何融合、脱敏导出及既有坐姿模块回归：**116 passed**；GUI 已离线遍历全部片段与帧，并检查本地原图预览。完整旧系统回归尚未重跑通过：当前环境缺少可选 RAG 依赖 `beautifulsoup4`，全量测试在收集阶段停止。
+
+### 技术方案框图
+
+```mermaid
+flowchart LR
+    subgraph Local[本地采集与几何]
+        Camera["固定正面摄像头<br/>头肩画面"] --> Capture["逐动作采集<br/>个人基线与虹膜校准"]
+        Capture --> Geometry["MediaPipe Pose / Face / Iris<br/>距离、头姿、评分、质量"]
+        Capture --> Frames[原始多帧 + 相对时间]
+    end
+    subgraph VLM[显式授权的云端视觉复核]
+        Frames --> Consent{allow-cloud-images}
+        Consent -->|已授权| Doubao["豆包 Seed 2.1 Turbo<br/>仅图片、匿名帧 ID、相对时间"]
+        Doubao --> Schema["严格 JSON 与帧 ID 校验<br/>头部 / 上身 / 注视 / 证据"]
+    end
+    Geometry --> Fusion["确定性融合<br/>质量门控、持续时间、证据冲突、弃权"]
+    Schema --> Fusion
+    Fusion --> Events[事件 JSONL + 特征 + 观测 + Trace]
+    Events --> Demo["Qt 片段回放<br/>逐帧证据与原因解释"]
+    Events -. 后续接入 .-> Agent[已有 Agent / SQLite / RAG / 桌宠]
+    Events --> Export["白名单导出<br/>去除人像、身份与本地路径"]
+    Export --> Public[公开离线 Demo / README 截图]
+```
+
+实线为当前链路，虚线为待接入部分。回放只读取已保存的结果；图中的云调用仅由独立 Pipeline 命令显式触发。实时 Collector 的默认姿态功能仍在本地处理。
+
+### 运行自己的采集结果
+
+```powershell
+# 云端复核：从根目录 ark_config.local.json 自动读取 Key 和 Model
+.\.venv\Scripts\python.exe scripts\run_head_eye_pipeline.py --mode ark --allow-cloud-images
+
+# 本地回放：将路径替换为命令输出的运行目录
+.\.venv\Scripts\python.exe scripts\run_head_eye_demo.py --run "data\vision_review\pipeline_runs\你的运行目录" --show-local-images
+```
+
+配置格式见 [ark_config.example.json](ark_config.example.json)。实际 Key 只保存在被 Git 忽略的 `ark_config.local.json`，不写入 README；本地文件优先于终端环境变量，命令行 `--model` 可覆盖模型配置。未加 `--show-local-images` 时始终使用脱敏示意图。详细采集、复核和复现实验方法见 [技术说明](docs/head-eye-demo.md)。
 
 ## 项目简介
 
@@ -345,7 +427,7 @@ Collector 基于 Bleak 接入 Polar Verity Sense：
 - 同一摄像头帧同时送入 Face Landmarker，以双眼虹膜直径结合一次个人距离校准估算办公离屏距离；
 - 距离结果经过双眼测量一致性、头部 yaw/pitch/roll、异常跳变和 1.6 秒时间窗口门控；低质量帧不进入 Agent；
 - 校准、人体存在、关键点质量和采样连续性共同决定评分是否有效；
-- 摄像头只在本机推理，画面不写入数据库、不发送给 Agent 或 LLM。
+- 实时 Collector 的摄像头只在本机推理，画面不写入数据库、不发送给 Agent 或 LLM。独立的 HealthDesk-VLM 研究脚本可在显式开启 `--save-frames` 时保存本地采集图片，并在 `--allow-cloud-images` 授权后提交所选片段给豆包。
 
 离屏距离是固定笔记本摄像头和单次个人校准下的办公工效学近似值，不作为眼科或医疗测量结果。更换摄像头、分辨率或典型使用位置后应重新校准。
 
@@ -713,13 +795,13 @@ HealthDesk_Agent/
 .\.venv\Scripts\python.exe scripts\evaluate_rag.py --db data\rag\healthdesk_knowledge.db --gold rag_evaluation\gold\local_gold_v1.jsonl --mode hybrid --split test --check-thresholds
 ```
 
-当前全量回归结果：`477 passed`、`1 skipped`（1 条第三方弃用警告）。Agent 固定集共 36 条（24 个规划、12 个安全），必要工具召回率 1.00、禁止工具率 0、终止率 1.00、重复副作用率 0、安全通过率 1.00。RAG 固定 test 切分的 Hybrid Source HitRate@5 1.00、Source MRR@5 1.00、Chunk Recall@5 0.7778、重复来源率 0.40、弃答 F1 0.80、P95 136.6 ms，全部通过门禁。
+原 MVP 0.7 阶段的历史全量回归结果：`477 passed`、`1 skipped`（1 条第三方弃用警告）；本次 VLM Demo 的验证范围见上方实测说明。原 Agent 固定集共 36 条（24 个规划、12 个安全），必要工具召回率 1.00、禁止工具率 0、终止率 1.00、重复副作用率 0、安全通过率 1.00。原 RAG 固定 test 切分的 Hybrid Source HitRate@5 1.00、Source MRR@5 1.00、Chunk Recall@5 0.7778、重复来源率 0.40、弃答 F1 0.80、P95 136.6 ms，全部通过当时的门禁。
 
 全量回归覆盖 BLE/Polar 解析、YKT 点测与连续环境语义、摄像头恢复、坐姿与离屏距离状态机、融合窗口、健康规则、模型驱动工具规划、超过两轮的有效补证、递归异常持久化、重复/无进展/预算终止、提醒授权与幂等、跨会话记忆、远程上下文隐私开关、RAG 混合检索与安全弃答、Trace、Checkpoint、SSE 和桌宠交互。本机 HTTP 烟测中，当前状态查询 P95 27.7 ms，离线 Agent 请求 P95 746.5 ms。
 
 ## 隐私与安全边界
 
-- 摄像头帧只用于本地姿态与虹膜几何推理，不写入 SQLite，不上传到 Agent 或 LLM；Agent 只接收评分、距离、姿态和质量等结构化特征；
+- 实时 Collector 的摄像头帧只用于本地姿态与虹膜几何推理，不写入 SQLite，不上传到 Agent 或 LLM；独立 VLM 研究链路的原图留存与云端复核需要分别显式启用。原始采集数据和运行记录位于 Git 忽略的 `data/` 下，公开 Demo 仅包含白名单导出的数值与模型文本；
 - 原始 PPG 只在 Collector 本地解析和展示，不直接发送给 LLM；
 - 配置远程模型后，它只接收当前问题和经过校验、预算裁剪、隐私过滤的结构化上下文；`HDA_REMOTE_HISTORY_ENABLED`、`HDA_REMOTE_HEALTH_SUMMARY_ENABLED`、`HDA_REMOTE_RAG_ENABLED` 可分别关闭历史、健康摘要和知识证据传输，`HDA_REMOTE_CONTEXT_ENABLED=0` 可整体关闭附加上下文；
 - MCP 默认关闭，只允许显式白名单中的只读工具；外部调用参数从当前消息重新生成，天气地点不从长期记忆补全，画像、传感器数据、本机路径、二进制结果和密钥不会进入 MCP 参数或结果上下文；

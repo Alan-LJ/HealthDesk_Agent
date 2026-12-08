@@ -1,0 +1,2 @@
+{"clip_id":"synthetic_clip_01","observation":{"activity":"screen_work","posture":"upright","evidence_frame_ids":["f0","f1","f2","f3","f4","f5"]},"vlm":{"posture":"no_reminder","screen_distance":"abstain"}}
+{"clip_id":"synthetic_clip_02","observation":{"activity":"desk_work","posture":"upright","evidence_frame_ids":["f0","f1","f2","f3","f4","f5"]},"vlm":{"posture":"no_reminder","screen_distance":"no_reminder"}}

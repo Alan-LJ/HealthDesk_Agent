@@ -1,0 +1,1618 @@
+{
+  "schema_version": "head-eye-demo-v1",
+  "provenance": "recorded_pipeline_outputs",
+  "model": "doubao-seed-2-1-turbo-260628",
+  "prompt_version": "frontal-head-eye-v1",
+  "labels_status": "pending_review",
+  "accuracy_metrics_available": false,
+  "contains_original_images": false,
+  "clips": [
+    {
+      "id": "clip_01",
+      "title": "采集片段 01",
+      "frames": [
+        {
+          "id": "f0",
+          "t_s": 0.0,
+          "features": {
+            "score": 91,
+            "posture_state": "good",
+            "head_pitch_deg": 8.62,
+            "head_yaw_deg": -2.73,
+            "head_roll_deg": 1.33,
+            "screen_distance_cm": 55.9,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.745,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": false
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "人物头部正面朝向镜头，佩戴眼镜，上身直立，眼部注视方向无法明确判定是否朝向主屏。"
+          }
+        },
+        {
+          "id": "f1",
+          "t_s": 3.2349999994039536,
+          "features": {
+            "score": 93,
+            "posture_state": "good",
+            "head_pitch_deg": 8.1,
+            "head_yaw_deg": -3.01,
+            "head_roll_deg": 1.3,
+            "screen_distance_cm": 56.1,
+            "screen_distance_quality": "high",
+            "screen_distance_confidence": 0.769,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": false
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "人物头部正面朝向镜头，佩戴眼镜，上身直立，眼部注视方向无法明确判定是否朝向主屏。"
+          }
+        },
+        {
+          "id": "f2",
+          "t_s": 6.531999999657273,
+          "features": {
+            "score": 94,
+            "posture_state": "good",
+            "head_pitch_deg": 7.86,
+            "head_yaw_deg": -2.85,
+            "head_roll_deg": 1.24,
+            "screen_distance_cm": 56.7,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.687,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": false
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "人物头部正面朝向镜头，佩戴眼镜，上身直立，眼部注视方向无法明确判定是否朝向主屏。"
+          }
+        },
+        {
+          "id": "f3",
+          "t_s": 9.938000000081956,
+          "features": {
+            "score": 97,
+            "posture_state": "good",
+            "head_pitch_deg": 7.52,
+            "head_yaw_deg": -3.2,
+            "head_roll_deg": 1.3,
+            "screen_distance_cm": 56.3,
+            "screen_distance_quality": "high",
+            "screen_distance_confidence": 0.757,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": false
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "人物头部正面朝向镜头，佩戴眼镜，上身直立，眼部注视方向无法明确判定是否朝向主屏。"
+          }
+        }
+      ],
+      "vlm_status": "ok",
+      "latency_ms": 8712.892,
+      "review": {
+        "geometry": {
+          "posture": "no_reminder",
+          "screen_distance": "no_reminder",
+          "distance_cm": 56.2
+        },
+        "attention": "unknown",
+        "head": "frontal",
+        "posture": {
+          "decision": "no_reminder",
+          "reason": "baseline_and_upright",
+          "geometry_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ],
+          "visual_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ]
+        },
+        "screen_distance": {
+          "decision": "abstain",
+          "reason": "insufficient_visual_attention_evidence",
+          "geometry_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ],
+          "visual_frame_ids": []
+        }
+      }
+    },
+    {
+      "id": "clip_02",
+      "title": "采集片段 02",
+      "frames": [
+        {
+          "id": "f0",
+          "t_s": 0.0,
+          "features": {
+            "score": 95,
+            "posture_state": "good",
+            "head_pitch_deg": 9.35,
+            "head_yaw_deg": -3.09,
+            "head_roll_deg": 1.06,
+            "screen_distance_cm": 57.0,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.725,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": false
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "人物头肩部可见，头部正对镜头，佩戴眼镜，视线朝下，无法确认是否注视主屏方向，上身姿势端正"
+          }
+        },
+        {
+          "id": "f1",
+          "t_s": 3.25,
+          "features": {
+            "score": 97,
+            "posture_state": "good",
+            "head_pitch_deg": 8.63,
+            "head_yaw_deg": -3.12,
+            "head_roll_deg": 1.04,
+            "screen_distance_cm": 57.6,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.747,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": false
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "人物头肩部可见，头部正对镜头，佩戴眼镜，视线朝下，无法确认是否注视主屏方向，上身姿势端正"
+          }
+        },
+        {
+          "id": "f2",
+          "t_s": 6.578000000678003,
+          "features": {
+            "score": 96,
+            "posture_state": "good",
+            "head_pitch_deg": 8.46,
+            "head_yaw_deg": -3.2,
+            "head_roll_deg": 1.07,
+            "screen_distance_cm": 57.6,
+            "screen_distance_quality": "high",
+            "screen_distance_confidence": 0.755,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": false
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "人物头肩部可见，头部正对镜头，佩戴眼镜，视线朝下，无法确认是否注视主屏方向，上身姿势端正"
+          }
+        },
+        {
+          "id": "f3",
+          "t_s": 9.828000000678003,
+          "features": {
+            "score": 98,
+            "posture_state": "good",
+            "head_pitch_deg": 8.4,
+            "head_yaw_deg": -3.25,
+            "head_roll_deg": 1.15,
+            "screen_distance_cm": 57.7,
+            "screen_distance_quality": "high",
+            "screen_distance_confidence": 0.772,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": false
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "人物头肩部可见，头部正对镜头，佩戴眼镜，视线朝下，无法确认是否注视主屏方向，上身姿势端正"
+          }
+        }
+      ],
+      "vlm_status": "ok",
+      "latency_ms": 7250.603,
+      "review": {
+        "geometry": {
+          "posture": "no_reminder",
+          "screen_distance": "no_reminder",
+          "distance_cm": 57.6
+        },
+        "attention": "unknown",
+        "head": "frontal",
+        "posture": {
+          "decision": "no_reminder",
+          "reason": "baseline_and_upright",
+          "geometry_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ],
+          "visual_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ]
+        },
+        "screen_distance": {
+          "decision": "abstain",
+          "reason": "insufficient_visual_attention_evidence",
+          "geometry_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ],
+          "visual_frame_ids": []
+        }
+      }
+    },
+    {
+      "id": "clip_03",
+      "title": "采集片段 03",
+      "frames": [
+        {
+          "id": "f0",
+          "t_s": 0.0,
+          "features": {
+            "score": 94,
+            "posture_state": "good",
+            "head_pitch_deg": 12.16,
+            "head_yaw_deg": -3.02,
+            "head_roll_deg": 0.65,
+            "screen_distance_cm": 59.9,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.658,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": false
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头肩正对前方，眼部视线向下，无法明确判断是否朝向主屏方向，上身保持端正坐姿。"
+          }
+        },
+        {
+          "id": "f1",
+          "t_s": 3.343999999575317,
+          "features": {
+            "score": 95,
+            "posture_state": "good",
+            "head_pitch_deg": 11.84,
+            "head_yaw_deg": -3.06,
+            "head_roll_deg": 0.73,
+            "screen_distance_cm": 62.2,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.686,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": false
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头肩正对前方，眼部视线向下，无法明确判断是否朝向主屏方向，上身保持端正坐姿。"
+          }
+        },
+        {
+          "id": "f2",
+          "t_s": 6.57799999974668,
+          "features": {
+            "score": 93,
+            "posture_state": "good",
+            "head_pitch_deg": 11.38,
+            "head_yaw_deg": -2.96,
+            "head_roll_deg": 0.76,
+            "screen_distance_cm": 61.6,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.664,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": false
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头肩正对前方，眼部视线向下，无法明确判断是否朝向主屏方向，上身保持端正坐姿。"
+          }
+        },
+        {
+          "id": "f3",
+          "t_s": 9.875,
+          "features": {
+            "score": 92,
+            "posture_state": "good",
+            "head_pitch_deg": 11.51,
+            "head_yaw_deg": -3.13,
+            "head_roll_deg": 0.68,
+            "screen_distance_cm": 63.5,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.696,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": false
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头肩正对前方，眼部视线向下，无法明确判断是否朝向主屏方向，上身保持端正坐姿。"
+          }
+        }
+      ],
+      "vlm_status": "ok",
+      "latency_ms": 6688.281,
+      "review": {
+        "geometry": {
+          "posture": "no_reminder",
+          "screen_distance": "no_reminder",
+          "distance_cm": 61.9
+        },
+        "attention": "unknown",
+        "head": "frontal",
+        "posture": {
+          "decision": "no_reminder",
+          "reason": "baseline_and_upright",
+          "geometry_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ],
+          "visual_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ]
+        },
+        "screen_distance": {
+          "decision": "abstain",
+          "reason": "insufficient_visual_attention_evidence",
+          "geometry_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ],
+          "visual_frame_ids": []
+        }
+      }
+    },
+    {
+      "id": "clip_04",
+      "title": "采集片段 04",
+      "frames": [
+        {
+          "id": "f0",
+          "t_s": 0.0,
+          "features": {
+            "score": 98,
+            "posture_state": "good",
+            "head_pitch_deg": 14.58,
+            "head_yaw_deg": -3.94,
+            "head_roll_deg": 1.04,
+            "screen_distance_cm": 56.0,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.62,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": false
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头肩正面朝向镜头，戴眼镜，眼部视线略向下，无法明确判断是否看向主屏方向，上身坐直姿态端正。"
+          }
+        },
+        {
+          "id": "f1",
+          "t_s": 3.343999999575317,
+          "features": {
+            "score": 97,
+            "posture_state": "good",
+            "head_pitch_deg": 14.4,
+            "head_yaw_deg": -4.37,
+            "head_roll_deg": 1.09,
+            "screen_distance_cm": 55.6,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.619,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": false
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头肩正面朝向镜头，戴眼镜，眼部视线略向下，无法明确判断是否看向主屏方向，上身保持端正坐姿。"
+          }
+        },
+        {
+          "id": "f2",
+          "t_s": 6.671999999321997,
+          "features": {
+            "score": 94,
+            "posture_state": "good",
+            "head_pitch_deg": 14.22,
+            "head_yaw_deg": -4.5,
+            "head_roll_deg": 0.89,
+            "screen_distance_cm": 55.5,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.623,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": false
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头肩正面朝向镜头，戴眼镜，眼部视线略向下，无法明确判断是否看向主屏方向，上身坐直姿态稳定。"
+          }
+        },
+        {
+          "id": "f3",
+          "t_s": 9.968999999575317,
+          "features": {
+            "score": 89,
+            "posture_state": "good",
+            "head_pitch_deg": 13.91,
+            "head_yaw_deg": -4.59,
+            "head_roll_deg": 1.01,
+            "screen_distance_cm": 55.1,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.606,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": false
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头肩正面朝向镜头，戴眼镜，眼部视线略向下，无法明确判断是否看向主屏方向，上身保持端正坐姿。"
+          }
+        }
+      ],
+      "vlm_status": "ok",
+      "latency_ms": 8509.566,
+      "review": {
+        "geometry": {
+          "posture": "no_reminder",
+          "screen_distance": "no_reminder",
+          "distance_cm": 55.5
+        },
+        "attention": "unknown",
+        "head": "frontal",
+        "posture": {
+          "decision": "no_reminder",
+          "reason": "baseline_and_upright",
+          "geometry_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ],
+          "visual_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ]
+        },
+        "screen_distance": {
+          "decision": "abstain",
+          "reason": "insufficient_visual_attention_evidence",
+          "geometry_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ],
+          "visual_frame_ids": []
+        }
+      }
+    },
+    {
+      "id": "clip_05",
+      "title": "采集片段 05",
+      "frames": [
+        {
+          "id": "f0",
+          "t_s": 0.0,
+          "features": {
+            "score": 88,
+            "posture_state": "good",
+            "head_pitch_deg": 27.48,
+            "head_yaw_deg": -4.13,
+            "head_roll_deg": 1.97,
+            "screen_distance_cm": null,
+            "screen_distance_quality": "low",
+            "screen_distance_confidence": 0.0,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": null
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "down",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "人物头部低下，视线朝向下方，无法区分是看向屏幕下部还是屏幕外下方，上身端正坐立"
+          }
+        },
+        {
+          "id": "f1",
+          "t_s": 3.375,
+          "features": {
+            "score": 78,
+            "posture_state": "good",
+            "head_pitch_deg": 27.64,
+            "head_yaw_deg": -3.81,
+            "head_roll_deg": 1.88,
+            "screen_distance_cm": null,
+            "screen_distance_quality": "low",
+            "screen_distance_confidence": 0.0,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": null
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "down",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "人物头部低下，视线朝向下方，无法区分是看向屏幕下部还是屏幕外下方，上身端正坐立"
+          }
+        },
+        {
+          "id": "f2",
+          "t_s": 6.640999999828637,
+          "features": {
+            "score": 83,
+            "posture_state": "good",
+            "head_pitch_deg": 26.53,
+            "head_yaw_deg": -3.44,
+            "head_roll_deg": 2.06,
+            "screen_distance_cm": null,
+            "screen_distance_quality": "low",
+            "screen_distance_confidence": 0.0,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": null
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "down",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "人物头部低下，视线朝向下方，无法区分是看向屏幕下部还是屏幕外下方，上身端正坐立"
+          }
+        },
+        {
+          "id": "f3",
+          "t_s": 10.063000000081956,
+          "features": {
+            "score": 89,
+            "posture_state": "good",
+            "head_pitch_deg": 25.95,
+            "head_yaw_deg": -3.87,
+            "head_roll_deg": 1.74,
+            "screen_distance_cm": null,
+            "screen_distance_quality": "low",
+            "screen_distance_confidence": 0.0,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": null
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "down",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "人物头部低下，视线朝向下方，无法区分是看向屏幕下部还是屏幕外下方，上身端正坐立"
+          }
+        }
+      ],
+      "vlm_status": "ok",
+      "latency_ms": 7863.001,
+      "review": {
+        "geometry": {
+          "posture": "no_reminder",
+          "screen_distance": "abstain",
+          "distance_cm": null
+        },
+        "attention": "unknown",
+        "head": "down",
+        "posture": {
+          "decision": "no_reminder",
+          "reason": "baseline_and_upright",
+          "geometry_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ],
+          "visual_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ]
+        },
+        "screen_distance": {
+          "decision": "abstain",
+          "reason": "insufficient_visual_attention_evidence",
+          "geometry_frame_ids": [],
+          "visual_frame_ids": []
+        }
+      }
+    },
+    {
+      "id": "clip_06",
+      "title": "采集片段 06",
+      "frames": [
+        {
+          "id": "f0",
+          "t_s": 0.0,
+          "features": {
+            "score": 47,
+            "posture_state": "bad",
+            "head_pitch_deg": 12.29,
+            "head_yaw_deg": 26.18,
+            "head_roll_deg": 10.37,
+            "screen_distance_cm": null,
+            "screen_distance_quality": "low",
+            "screen_distance_confidence": 0.0,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": null
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "turned",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头肩，头部转向画面右侧，眼部佩戴眼镜，视线朝向画面右侧，无法明确是否注视主屏，上身呈直立姿态"
+          }
+        },
+        {
+          "id": "f1",
+          "t_s": 3.375,
+          "features": {
+            "score": 49,
+            "posture_state": "bad",
+            "head_pitch_deg": 11.53,
+            "head_yaw_deg": 26.81,
+            "head_roll_deg": 10.11,
+            "screen_distance_cm": null,
+            "screen_distance_quality": "low",
+            "screen_distance_confidence": 0.0,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": null
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "turned",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头肩，头部转向画面右侧，眼部佩戴眼镜，视线朝向画面右侧，无法明确是否注视主屏，上身呈直立姿态"
+          }
+        },
+        {
+          "id": "f2",
+          "t_s": 6.765999999828637,
+          "features": {
+            "score": 49,
+            "posture_state": "bad",
+            "head_pitch_deg": 11.67,
+            "head_yaw_deg": 27.16,
+            "head_roll_deg": 10.44,
+            "screen_distance_cm": null,
+            "screen_distance_quality": "low",
+            "screen_distance_confidence": 0.0,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": null
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "turned",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头肩，头部转向画面右侧，眼部佩戴眼镜，视线朝向画面右侧，无法明确是否注视主屏，上身呈直立姿态"
+          }
+        },
+        {
+          "id": "f3",
+          "t_s": 10.031999999657273,
+          "features": {
+            "score": 50,
+            "posture_state": "bad",
+            "head_pitch_deg": 11.56,
+            "head_yaw_deg": 27.08,
+            "head_roll_deg": 10.48,
+            "screen_distance_cm": null,
+            "screen_distance_quality": "low",
+            "screen_distance_confidence": 0.0,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": null
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "turned",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头肩，头部转向画面右侧，眼部佩戴眼镜，视线朝向画面右侧，无法明确是否注视主屏，上身呈直立姿态"
+          }
+        }
+      ],
+      "vlm_status": "ok",
+      "latency_ms": 7588.319,
+      "review": {
+        "geometry": {
+          "posture": "remind",
+          "screen_distance": "abstain",
+          "distance_cm": null
+        },
+        "attention": "unknown",
+        "head": "turned",
+        "posture": {
+          "decision": "abstain",
+          "reason": "posture_evidence_disagreement",
+          "geometry_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ],
+          "visual_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ]
+        },
+        "screen_distance": {
+          "decision": "abstain",
+          "reason": "insufficient_visual_attention_evidence",
+          "geometry_frame_ids": [],
+          "visual_frame_ids": []
+        }
+      }
+    },
+    {
+      "id": "clip_07",
+      "title": "采集片段 07",
+      "frames": [
+        {
+          "id": "f0",
+          "t_s": 0.0,
+          "features": {
+            "score": 71,
+            "posture_state": "good",
+            "head_pitch_deg": 10.9,
+            "head_yaw_deg": -3.01,
+            "head_roll_deg": 1.26,
+            "screen_distance_cm": 42.1,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.695,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": true
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见头肩正面，佩戴眼镜，上身直立面向镜头，眼部朝向接近正前方，无法明确判断是否注视主屏方向。"
+          }
+        },
+        {
+          "id": "f1",
+          "t_s": 3.2659999998286366,
+          "features": {
+            "score": 76,
+            "posture_state": "good",
+            "head_pitch_deg": 10.59,
+            "head_yaw_deg": -3.01,
+            "head_roll_deg": 0.95,
+            "screen_distance_cm": 42.7,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.637,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": true
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见头肩正面，佩戴眼镜，上身直立面向镜头，眼部朝向接近正前方，无法明确判断是否注视主屏方向。"
+          }
+        },
+        {
+          "id": "f2",
+          "t_s": 6.609000000171363,
+          "features": {
+            "score": 77,
+            "posture_state": "good",
+            "head_pitch_deg": 11.11,
+            "head_yaw_deg": -3.18,
+            "head_roll_deg": 1.0,
+            "screen_distance_cm": 43.0,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.535,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": true
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见头肩正面，佩戴眼镜，上身直立面向镜头，眼部朝向接近正前方，无法明确判断是否注视主屏方向。"
+          }
+        },
+        {
+          "id": "f3",
+          "t_s": 9.95299999974668,
+          "features": {
+            "score": 75,
+            "posture_state": "good",
+            "head_pitch_deg": 10.94,
+            "head_yaw_deg": -3.17,
+            "head_roll_deg": 0.84,
+            "screen_distance_cm": 41.7,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.681,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": true
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见头肩正面，佩戴眼镜，上身直立面向镜头，眼部朝向接近正前方，无法明确判断是否注视主屏方向。"
+          }
+        }
+      ],
+      "vlm_status": "ok",
+      "latency_ms": 8250.33,
+      "review": {
+        "geometry": {
+          "posture": "no_reminder",
+          "screen_distance": "remind",
+          "distance_cm": 42.4
+        },
+        "attention": "unknown",
+        "head": "frontal",
+        "posture": {
+          "decision": "no_reminder",
+          "reason": "baseline_and_upright",
+          "geometry_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ],
+          "visual_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ]
+        },
+        "screen_distance": {
+          "decision": "abstain",
+          "reason": "insufficient_visual_attention_evidence",
+          "geometry_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ],
+          "visual_frame_ids": []
+        }
+      }
+    },
+    {
+      "id": "clip_08",
+      "title": "采集片段 08",
+      "frames": [
+        {
+          "id": "f0",
+          "t_s": 0.0,
+          "features": {
+            "score": 90,
+            "posture_state": "good",
+            "head_pitch_deg": 11.44,
+            "head_yaw_deg": -1.11,
+            "head_roll_deg": 0.22,
+            "screen_distance_cm": 44.0,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.715,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": true
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头肩正面朝向镜头，佩戴眼镜，视线朝向下方，无法明确判断是否注视主屏方向。"
+          }
+        },
+        {
+          "id": "f1",
+          "t_s": 3.3130000000819564,
+          "features": {
+            "score": 94,
+            "posture_state": "good",
+            "head_pitch_deg": 11.23,
+            "head_yaw_deg": -1.28,
+            "head_roll_deg": 0.31,
+            "screen_distance_cm": 43.8,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.733,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": true
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头肩正面朝向镜头，佩戴眼镜，视线朝向下方，无法明确判断是否注视主屏方向。"
+          }
+        },
+        {
+          "id": "f2",
+          "t_s": 6.610000000335276,
+          "features": {
+            "score": 97,
+            "posture_state": "good",
+            "head_pitch_deg": 11.26,
+            "head_yaw_deg": -1.39,
+            "head_roll_deg": 0.46,
+            "screen_distance_cm": 44.0,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.734,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": true
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头肩正面朝向镜头，佩戴眼镜，视线朝向下方，无法明确判断是否注视主屏方向。"
+          }
+        },
+        {
+          "id": "f3",
+          "t_s": 9.985000000335276,
+          "features": {
+            "score": 93,
+            "posture_state": "good",
+            "head_pitch_deg": 11.14,
+            "head_yaw_deg": -1.24,
+            "head_roll_deg": 0.18,
+            "screen_distance_cm": 44.0,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.713,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": true
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头肩正面朝向镜头，佩戴眼镜，视线朝向下方，无法明确判断是否注视主屏方向。"
+          }
+        }
+      ],
+      "vlm_status": "ok",
+      "latency_ms": 8091.231,
+      "review": {
+        "geometry": {
+          "posture": "no_reminder",
+          "screen_distance": "remind",
+          "distance_cm": 44.0
+        },
+        "attention": "unknown",
+        "head": "frontal",
+        "posture": {
+          "decision": "no_reminder",
+          "reason": "baseline_and_upright",
+          "geometry_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ],
+          "visual_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ]
+        },
+        "screen_distance": {
+          "decision": "abstain",
+          "reason": "insufficient_visual_attention_evidence",
+          "geometry_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ],
+          "visual_frame_ids": []
+        }
+      }
+    },
+    {
+      "id": "clip_09",
+      "title": "采集片段 09",
+      "frames": [
+        {
+          "id": "f0",
+          "t_s": 0.0,
+          "features": {
+            "score": 95,
+            "posture_state": "good",
+            "head_pitch_deg": 12.2,
+            "head_yaw_deg": -1.46,
+            "head_roll_deg": 0.0,
+            "screen_distance_cm": 48.3,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.67,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": true
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "down",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "人物佩戴眼镜，头部低下视线朝向下，无法区分是看向屏幕下部还是屏幕外下方，上身姿态端正。"
+          }
+        },
+        {
+          "id": "f1",
+          "t_s": 3.3440000005066395,
+          "features": {
+            "score": 93,
+            "posture_state": "good",
+            "head_pitch_deg": 11.86,
+            "head_yaw_deg": -1.25,
+            "head_roll_deg": -0.11,
+            "screen_distance_cm": 48.6,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.675,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": true
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "down",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "人物佩戴眼镜，头部低下视线朝向下，无法区分是看向屏幕下部还是屏幕外下方，上身姿态端正。"
+          }
+        },
+        {
+          "id": "f2",
+          "t_s": 6.688000000081956,
+          "features": {
+            "score": 90,
+            "posture_state": "good",
+            "head_pitch_deg": 11.96,
+            "head_yaw_deg": -1.55,
+            "head_roll_deg": 0.06,
+            "screen_distance_cm": 49.0,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.699,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": true
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "down",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "人物佩戴眼镜，头部低下视线朝向下，无法区分是看向屏幕下部还是屏幕外下方，上身姿态端正。"
+          }
+        },
+        {
+          "id": "f3",
+          "t_s": 10.0,
+          "features": {
+            "score": 95,
+            "posture_state": "good",
+            "head_pitch_deg": 12.15,
+            "head_yaw_deg": -1.58,
+            "head_roll_deg": 0.23,
+            "screen_distance_cm": 48.6,
+            "screen_distance_quality": "medium",
+            "screen_distance_confidence": 0.678,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": true
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "down",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "人物佩戴眼镜，头部低下视线朝向下，无法区分是看向屏幕下部还是屏幕外下方，上身姿态端正。"
+          }
+        }
+      ],
+      "vlm_status": "ok",
+      "latency_ms": 6708.007,
+      "review": {
+        "geometry": {
+          "posture": "no_reminder",
+          "screen_distance": "remind",
+          "distance_cm": 48.6
+        },
+        "attention": "unknown",
+        "head": "down",
+        "posture": {
+          "decision": "no_reminder",
+          "reason": "baseline_and_upright",
+          "geometry_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ],
+          "visual_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ]
+        },
+        "screen_distance": {
+          "decision": "abstain",
+          "reason": "insufficient_visual_attention_evidence",
+          "geometry_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ],
+          "visual_frame_ids": []
+        }
+      }
+    },
+    {
+      "id": "clip_10",
+      "title": "采集片段 10",
+      "frames": [
+        {
+          "id": "f0",
+          "t_s": 0.0,
+          "features": {
+            "score": 89,
+            "posture_state": "good",
+            "head_pitch_deg": 21.39,
+            "head_yaw_deg": -2.27,
+            "head_roll_deg": -0.05,
+            "screen_distance_cm": null,
+            "screen_distance_quality": "low",
+            "screen_distance_confidence": 0.0,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": null
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头肩区域，头部朝向前方，眼部佩戴眼镜视线略向下，无法确定注视方向，上身姿态端正。"
+          }
+        },
+        {
+          "id": "f1",
+          "t_s": 3.3900000005960464,
+          "features": {
+            "score": 88,
+            "posture_state": "good",
+            "head_pitch_deg": 20.26,
+            "head_yaw_deg": -2.22,
+            "head_roll_deg": 0.03,
+            "screen_distance_cm": null,
+            "screen_distance_quality": "low",
+            "screen_distance_confidence": 0.0,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": null
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头肩区域，头部朝向前方，眼部佩戴眼镜视线略向下，无法确定注视方向，上身姿态端正。"
+          }
+        },
+        {
+          "id": "f2",
+          "t_s": 6.686999999918044,
+          "features": {
+            "score": 82,
+            "posture_state": "good",
+            "head_pitch_deg": 20.0,
+            "head_yaw_deg": -2.31,
+            "head_roll_deg": 0.18,
+            "screen_distance_cm": null,
+            "screen_distance_quality": "low",
+            "screen_distance_confidence": 0.0,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": null
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头肩区域，头部朝向前方，眼部佩戴眼镜视线略向下，无法确定注视方向，上身姿态端正。"
+          }
+        },
+        {
+          "id": "f3",
+          "t_s": 10.015000000596046,
+          "features": {
+            "score": 75,
+            "posture_state": "good",
+            "head_pitch_deg": 19.62,
+            "head_yaw_deg": -2.3,
+            "head_roll_deg": 0.19,
+            "screen_distance_cm": null,
+            "screen_distance_quality": "low",
+            "screen_distance_confidence": 0.0,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": null
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "frontal",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头肩区域，头部朝向前方，眼部佩戴眼镜视线略向下，无法确定注视方向，上身姿态端正。"
+          }
+        }
+      ],
+      "vlm_status": "ok",
+      "latency_ms": 9948.669,
+      "review": {
+        "geometry": {
+          "posture": "no_reminder",
+          "screen_distance": "abstain",
+          "distance_cm": null
+        },
+        "attention": "unknown",
+        "head": "frontal",
+        "posture": {
+          "decision": "no_reminder",
+          "reason": "baseline_and_upright",
+          "geometry_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ],
+          "visual_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ]
+        },
+        "screen_distance": {
+          "decision": "abstain",
+          "reason": "insufficient_visual_attention_evidence",
+          "geometry_frame_ids": [],
+          "visual_frame_ids": []
+        }
+      }
+    },
+    {
+      "id": "clip_11",
+      "title": "采集片段 11",
+      "frames": [
+        {
+          "id": "f0",
+          "t_s": 0.0,
+          "features": {
+            "score": 72,
+            "posture_state": "good",
+            "head_pitch_deg": 26.06,
+            "head_yaw_deg": -1.86,
+            "head_roll_deg": 2.14,
+            "screen_distance_cm": null,
+            "screen_distance_quality": "low",
+            "screen_distance_confidence": 0.0,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": null
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "down",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "人物头部低下，视线朝向下方，无法判断注视主屏方向还是偏离主屏，上身姿态端正"
+          }
+        },
+        {
+          "id": "f1",
+          "t_s": 3.4220000002533197,
+          "features": {
+            "score": 82,
+            "posture_state": "good",
+            "head_pitch_deg": 25.94,
+            "head_yaw_deg": -0.74,
+            "head_roll_deg": 0.75,
+            "screen_distance_cm": null,
+            "screen_distance_quality": "low",
+            "screen_distance_confidence": 0.0,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": null
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "down",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "人物头部保持低下状态，视线朝向下方，无法确定注视方向是否对应主屏，上身姿态端正"
+          }
+        },
+        {
+          "id": "f2",
+          "t_s": 6.656000000424683,
+          "features": {
+            "score": 84,
+            "posture_state": "good",
+            "head_pitch_deg": 25.93,
+            "head_yaw_deg": -1.03,
+            "head_roll_deg": 0.97,
+            "screen_distance_cm": null,
+            "screen_distance_quality": "low",
+            "screen_distance_confidence": 0.0,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": null
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "down",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "人物头部依旧低下，视线朝向下侧，无法判断是否看向主屏方向，上身姿态端正"
+          }
+        },
+        {
+          "id": "f3",
+          "t_s": 9.906000000424683,
+          "features": {
+            "score": 89,
+            "posture_state": "good",
+            "head_pitch_deg": 25.68,
+            "head_yaw_deg": -0.84,
+            "head_roll_deg": 0.63,
+            "screen_distance_cm": null,
+            "screen_distance_quality": "low",
+            "screen_distance_confidence": 0.0,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": null
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "down",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "人物头部维持低下姿势，视线朝向下方，无法确定注视方向是否偏离主屏，上身姿态端正"
+          }
+        }
+      ],
+      "vlm_status": "ok",
+      "latency_ms": 7294.167,
+      "review": {
+        "geometry": {
+          "posture": "no_reminder",
+          "screen_distance": "abstain",
+          "distance_cm": null
+        },
+        "attention": "unknown",
+        "head": "down",
+        "posture": {
+          "decision": "no_reminder",
+          "reason": "baseline_and_upright",
+          "geometry_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ],
+          "visual_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ]
+        },
+        "screen_distance": {
+          "decision": "abstain",
+          "reason": "insufficient_visual_attention_evidence",
+          "geometry_frame_ids": [],
+          "visual_frame_ids": []
+        }
+      }
+    },
+    {
+      "id": "clip_12",
+      "title": "采集片段 12",
+      "frames": [
+        {
+          "id": "f0",
+          "t_s": 0.0,
+          "features": {
+            "score": 53,
+            "posture_state": "attention",
+            "head_pitch_deg": 20.01,
+            "head_yaw_deg": 26.27,
+            "head_roll_deg": 16.99,
+            "screen_distance_cm": null,
+            "screen_distance_quality": "low",
+            "screen_distance_confidence": 0.0,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": null
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "down",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头面部，头部向下且转向画面右侧，戴眼镜，眼部注视方向不明，上身端正，无法判断是否朝向主屏方向"
+          }
+        },
+        {
+          "id": "f1",
+          "t_s": 3.3599999994039536,
+          "features": {
+            "score": 48,
+            "posture_state": "bad",
+            "head_pitch_deg": 20.14,
+            "head_yaw_deg": 25.41,
+            "head_roll_deg": 17.9,
+            "screen_distance_cm": null,
+            "screen_distance_quality": "low",
+            "screen_distance_confidence": 0.0,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": null
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "down",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头面部，头部向下且转向画面右侧，戴眼镜，眼部注视方向不明，上身端正，无法判断是否朝向主屏方向"
+          }
+        },
+        {
+          "id": "f2",
+          "t_s": 6.625,
+          "features": {
+            "score": 44,
+            "posture_state": "bad",
+            "head_pitch_deg": 20.26,
+            "head_yaw_deg": 24.83,
+            "head_roll_deg": 18.7,
+            "screen_distance_cm": null,
+            "screen_distance_quality": "low",
+            "screen_distance_confidence": 0.0,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": null
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "down",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头面部，头部向下且转向画面右侧，戴眼镜，眼部注视方向不明，上身端正，无法判断是否朝向主屏方向"
+          }
+        },
+        {
+          "id": "f3",
+          "t_s": 9.82799999974668,
+          "features": {
+            "score": 43,
+            "posture_state": "bad",
+            "head_pitch_deg": 20.15,
+            "head_yaw_deg": 24.06,
+            "head_roll_deg": 18.98,
+            "screen_distance_cm": null,
+            "screen_distance_quality": "low",
+            "screen_distance_confidence": 0.0,
+            "screen_distance_attention_cm": 50.0,
+            "screen_distance_too_close": null
+          },
+          "observation": {
+            "attention": "unknown",
+            "head": "down",
+            "posture": "upright",
+            "visibility": "clear",
+            "evidence": "可见人物头面部，头部向下且转向画面右侧，戴眼镜，眼部注视方向不明，上身端正，无法判断是否朝向主屏方向"
+          }
+        }
+      ],
+      "vlm_status": "ok",
+      "latency_ms": 7251.069,
+      "review": {
+        "geometry": {
+          "posture": "remind",
+          "screen_distance": "abstain",
+          "distance_cm": null
+        },
+        "attention": "unknown",
+        "head": "down",
+        "posture": {
+          "decision": "abstain",
+          "reason": "posture_evidence_disagreement",
+          "geometry_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ],
+          "visual_frame_ids": [
+            "f0",
+            "f1",
+            "f2",
+            "f3"
+          ]
+        },
+        "screen_distance": {
+          "decision": "abstain",
+          "reason": "insufficient_visual_attention_evidence",
+          "geometry_frame_ids": [],
+          "visual_frame_ids": []
+        }
+      }
+    }
+  ]
+}

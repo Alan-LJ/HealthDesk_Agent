@@ -1,4 +1,7 @@
 .venv/
+# Project-local credentials and atomic-write temporary files.
+/ark_config.local.json
+/.ark_config.*.tmp
 __pycache__/
 *.py[cod]
 *.egg-info/

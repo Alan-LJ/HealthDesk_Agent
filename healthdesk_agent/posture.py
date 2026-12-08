@@ -2,7 +2,8 @@
 
 Pose and face/iris landmarks are derived from one in-memory camera frame. Only
 compact scores, distance and quality metadata are sent to HealthDesk Agent;
-frames are used for the optional local preview and are never saved or sent.
+the default worker only uses frames in memory. An opt-in research callback can
+consume the original frame when a new post-calibration observation is emitted.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from collections import deque
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -1087,9 +1088,12 @@ class CameraPostureWorker:
         self,
         config: PostureMonitorConfig,
         event_queue: queue.Queue[tuple[str, Any]],
+        *,
+        on_observation: Callable[[Any, PostureSnapshot, float], None] | None = None,
     ) -> None:
         self.config = config
         self.event_queue = event_queue
+        self._on_observation = on_observation
         self._stop_event = threading.Event()
         self._recalibrate_event = threading.Event()
         self._preview_enabled = threading.Event()
@@ -1144,6 +1148,12 @@ class CameraPostureWorker:
 
     def _emit(self, kind: str, payload: Any = None) -> None:
         self.event_queue.put((kind, payload))
+
+    def _emit_observation(self, frame: Any, snapshot: PostureSnapshot, timestamp: float) -> None:
+        """Publish a fresh result with its window-ending BGR frame and monotonic time."""
+        self._emit("snapshot", snapshot)
+        if self._on_observation is not None and snapshot.calibrated:
+            self._on_observation(frame, snapshot, timestamp)
 
     @staticmethod
     def _median_calibration(
@@ -1478,7 +1488,7 @@ class CameraPostureWorker:
                             ),
                             screen_distance_attention_cm=self.config.screen_distance_attention_cm,
                         )
-                        self._emit("snapshot", latest_snapshot)
+                        self._emit_observation(frame, latest_snapshot, loop_started)
                         last_no_pose_emit = loop_started
                 else:
                     last_usable_pose_at = loop_started
@@ -1582,7 +1592,7 @@ class CameraPostureWorker:
                                 bool(scorer.baseline.screen_distance),
                                 self.config.screen_distance_attention_cm,
                             )
-                            self._emit("snapshot", latest_snapshot)
+                            self._emit_observation(frame, latest_snapshot, loop_started)
                             if alert:
                                 self._emit("alert", latest_snapshot)
 
