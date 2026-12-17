@@ -19,7 +19,7 @@ class SessionTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         from posture import ScreenDistanceCalibration
         self.baseline = clip.CalibrationData(1, 2, 3, 42, 0.3,
             screen_distance=ScreenDistanceCalibration(60, 11, 640, 480, 42))

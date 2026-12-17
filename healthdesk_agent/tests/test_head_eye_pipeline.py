@@ -88,7 +88,7 @@ class PipelineTests(unittest.TestCase):
         self.addCleanup(config.stop)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.clip = self.root / "session" / "01_Alice_offscreen_truth_secret"
         self.clip.mkdir(parents=True)
         self.png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"

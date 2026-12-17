@@ -29,7 +29,9 @@ def test_environment_context_budget_is_a_hard_partition(monkeypatch):
     assert allocated == budget.total_input
 
 
-def test_memory_dense_requires_exact_model_and_dimensions_without_rewriting(tmp_path):
+def test_memory_dense_requires_exact_model_and_dimensions_without_rewriting(tmp_path, monkeypatch):
+    # Exercise dense retrieval with the in-memory embedder below.
+    monkeypatch.setenv("HDA_MEMORY_DENSE", "1")
     repository = AgentRepository(tmp_path / "agent.db")
     records = []
     for key, content in (

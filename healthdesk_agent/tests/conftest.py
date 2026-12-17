@@ -7,6 +7,9 @@ import pytest
 def disable_external_llm_by_default(monkeypatch, tmp_path):
     """Keep tests offline even when the developer shell has model credentials."""
 
+    # Avoid downloading the memory model during an agent's timed planning loop.
+    monkeypatch.setenv("HDA_MEMORY_DENSE", "0")
+
     for name in (
         "HDA_LLM_BASE_URL",
         "HDA_LLM_API_KEY",
