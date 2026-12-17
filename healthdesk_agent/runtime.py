@@ -585,6 +585,11 @@ class HealthDeskRuntime:
         )
         agent_input = AgentInput.model_validate(state["agent_input"])
         budget = ExecutionBudget.model_validate(state["execution_budget"])
+        if "desktop_activity" in intent.intents and agent_input.mode == "user_request":
+            plan = initial_tool_plan(intent)
+            return {"planner_mode": "offline", "planner_runtime": "desktop_local",
+                    "tool_plan": plan, "selected_tools": [item["name"] for item in plan],
+                    "trace": [*trace, self._trace("agent_plan", status="desktop_local")]}
         if "personal_context" in intent.intents and not intent.requires_knowledge:
             return {
                 "planner_mode": "stopped",
@@ -1675,6 +1680,11 @@ class HealthDeskRuntime:
                 satisfied.append("external_public_information_loaded")
             else:
                 missing.append("external_tool_unavailable")
+        if "desktop_activity" in intents:
+            if observations.get("get_desktop_context", {}).get("enabled"):
+                satisfied.append("desktop_state_loaded")
+            else:
+                limitations.append("desktop_monitor_disabled_or_missing")
         if "reminder_policy_write" in intents:
             result = observations.get("set_reminder_policy")
             if isinstance(result, dict) and not result.get("error"):
@@ -2351,6 +2361,23 @@ class HealthDeskRuntime:
             for raw in state.get("tool_observations", [])
         ):
             return self._external_result_analysis(state, intent)
+        if "desktop_activity" in intents:
+            from .desktop_context import describe_desktop
+            observations = state.get("observations", {})
+            summary = describe_desktop(observations)
+            active = observations.get("get_desktop_context", {}).get("source") in {
+                "windows", "activitywatch", "combined"
+            }
+            return {
+                "analysis": {
+                    "task_type": "desktop_activity", "summary": summary,
+                    "confidence": 0.8 if active else 0.0, "sources": ["local:desktop_summary"],
+                    "pet_action": {"emotion": "happy", "animation": "wave", "message": summary[:90],
+                                   "priority": 1, "interruptible": True, "reason": "desktop_activity"},
+                },
+                "runtime_name": "local_deterministic",
+                "trace": [*state.get("trace", []), self._trace("reason", runtime="desktop_local")],
+            }
         if {"reminder_policy_read", "reminder_policy_write"} & intents:
             tool_name = (
                 "set_reminder_policy"

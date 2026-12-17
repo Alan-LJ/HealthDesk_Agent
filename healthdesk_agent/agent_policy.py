@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from . import desktop_context
 from .external_routing import ExternalRoutingPolicy
 from .intent import parse_intent
 from .mcp.privacy import ExternalToolPrivacyGuard
@@ -375,6 +376,8 @@ class SideEffectController:
                 return AuthorizationResult(False, "candidate_mismatch")
             if current >= candidate.expires_at:
                 return AuthorizationResult(False, "candidate_expired")
+            if desktop_context.desktop_blocked(self.repository):
+                return AuthorizationResult(False, "desktop_blocked")
             previous = self.repository.last_completed_effect(candidate.cooldown_key)
             if previous and previous.get("completed_at"):
                 completed = datetime.fromisoformat(

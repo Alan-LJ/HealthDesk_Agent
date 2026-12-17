@@ -126,6 +126,7 @@ _FACT_QUESTION_CUES = (
     "where",
 )
 _LOCAL_ONLY_INTENTS = {
+    "desktop_activity",
     "wellness_forecast",
     "metric_trend",
     "metric_comparison",

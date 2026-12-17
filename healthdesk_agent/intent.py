@@ -8,6 +8,7 @@ intent rather than arbitrary model-selected tool calls.
 from __future__ import annotations
 
 import re
+from datetime import date
 from typing import Any
 
 from .schemas import (
@@ -265,6 +266,16 @@ def parse_intent(task: str) -> IntentBundle:
 
     value = str(task).strip()
     lowered = value.lower()
+    desktop_query = (
+        _contains(lowered, ("桌面活动", "电脑活动", "办公活动", "现在适合打扰", "现在可以打扰",
+                            "可打扰状态", "当前会议状态", "我在开会吗", "现在在开会吗", "现在能提醒吗",
+                            "现在能打扰", "现在是否在开会", "现在是否在会议中", "现在在会议中吗",
+                            "应用切换", "切换了几次应用", "会议时长", "编程时长", "为什么暂缓提醒"))
+        or bool(re.search(r"(今天|近七天|近7天|这周).{0,8}(编程|开会|参会|办公|查资料|写代码).{0,6}(多久|多长|时间|时长)", lowered))
+    )
+    if desktop_query and not _contains(lowered, ("设置", "改为", "关闭", "开启", "取消", "以后每")):
+        return IntentBundle(raw_task=value, intents=["desktop_activity"],
+                            requires_current_state=False, matched_cues=["desktop_activity"])
     reminder = _reminder_intent(value, lowered)
     if reminder is not None:
         return reminder
@@ -445,6 +456,8 @@ def apply_personal_context(
 def analysis_task_type(intent: IntentBundle | dict[str, Any]) -> str:
     bundle = intent if isinstance(intent, IntentBundle) else IntentBundle.model_validate(intent)
     intents = set(bundle.intents)
+    if "desktop_activity" in intents:
+        return "desktop_activity"
     if "weather_query" in intents:
         return "weather"
     if "external_search" in intents:
@@ -477,6 +490,14 @@ def initial_tool_plan(intent: IntentBundle | dict[str, Any]) -> list[dict[str, A
 
     bundle = intent if isinstance(intent, IntentBundle) else IntentBundle.model_validate(intent)
     intents = set(bundle.intents)
+    if "desktop_activity" in intents:
+        plan = [{"name": "get_desktop_context", "arguments": {}}]
+        if _contains(bundle.raw_task, ("今天", "近七天", "近7天", "这周", "累计", "时长", "统计")):
+            days = 7 if _contains(bundle.raw_task, ("近七天", "近7天")) else 1
+            if "这周" in bundle.raw_task:
+                days = date.today().weekday() + 1
+            plan.append({"name": "get_desktop_activity_summary", "arguments": {"days": days}})
+        return plan
     if "reminder_policy_write" in intents:
         change = bundle.reminder_change or ReminderPolicyChange()
         return [{"name": "set_reminder_policy", "arguments": change.model_dump(exclude_none=True)}]
@@ -565,6 +586,8 @@ def build_evidence_requirements(
             requirements.append(
                 EvidenceRequirement(intent=name, required_tools=["get_sensor_health"])
             )
+        elif name == "desktop_activity":
+            requirements.append(EvidenceRequirement(intent=name, required_tools=["get_desktop_context"]))
         elif name == "reminder_policy_read":
             requirements.append(
                 EvidenceRequirement(intent=name, required_tools=["get_reminder_policy"])

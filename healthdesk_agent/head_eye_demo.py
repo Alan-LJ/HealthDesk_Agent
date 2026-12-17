@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+from string import Template
 import sys
 
 from PySide6.QtCore import QRectF, Qt, QTimer
@@ -14,34 +15,50 @@ from PySide6.QtWidgets import (
     QPlainTextEdit, QPushButton, QSlider, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from head_eye_demo_data import (
-    CATEGORIES, DECISIONS, DEFAULT_DEMO, REASONS, export_run, load_demo, local_images, summary,
-)
+if __package__:
+    from .head_eye_demo_data import (
+        CATEGORIES, DECISIONS, DEFAULT_DEMO, REASONS, export_run, load_demo, local_images, summary,
+    )
+    from .qt_theme import PALETTES, QtTheme
+else:
+    from head_eye_demo_data import (
+        CATEGORIES, DECISIONS, DEFAULT_DEMO, REASONS, export_run, load_demo, local_images, summary,
+    )
+    from qt_theme import PALETTES, QtTheme
 
-STYLE = """
-QWidget { background: #0b1220; color: #e8edf6; font-family: 'Microsoft YaHei'; font-size: 13px; }
-QFrame#panel { background: #121e30; border: 1px solid #233249; border-radius: 12px; }
+_STYLE = Template("""
+QWidget { background: $bg; color: $ink; font-family: 'Microsoft YaHei'; font-size: 13px; }
+QFrame#panel { background: $card; border: 1px solid $line; border-radius: 12px; }
 QFrame#panel QLabel { background: transparent; border: none; }
-QLabel#muted { color: #92a5be; font-size: 12px; }
-QLabel#eyebrow { color: #56dac9; font-size: 12px; font-weight: 600; }
+QLabel#muted { color: $muted; font-size: 12px; }
+QLabel#eyebrow { color: $brand; font-size: 12px; font-weight: 600; }
 QLabel#heading { font-size: 27px; font-weight: 700; }
-QLabel#number { font-size: 28px; color: #56dac9; font-weight: 700; }
+QLabel#number { font-size: 28px; color: $brand; font-weight: 700; }
 QLabel#section { font-size: 16px; font-weight: 600; }
-QLabel#verdict { font-size: 21px; color: #f3c878; font-weight: 600; }
-QListWidget { background: #121e30; border: none; outline: none; }
-QListWidget::item { padding: 13px 10px; border-radius: 6px; margin: 2px 0; color: #aebdd1; }
-QListWidget::item:selected { background: #203d4c; color: #75eedb; }
-QListWidget::item:hover { background: #1b2d43; }
-QPushButton { background: #20324a; border: 1px solid #36516b; border-radius: 7px; padding: 9px 14px; }
-QPushButton:hover { background: #2c4660; }
-QPushButton#primary { background: #167c75; border-color: #249e93; }
-QSlider::groove:horizontal { height: 5px; background: #2b3d55; border-radius: 2px; }
-QSlider::handle:horizontal { background: #66dfcb; width: 14px; margin: -5px 0; border-radius: 7px; }
+QLabel#verdict { font-size: 21px; color: $warn; font-weight: 600; }
+QListWidget { background: $card; border: none; outline: none; }
+QListWidget::item { padding: 13px 10px; border-radius: 6px; margin: 2px 0; color: $item; }
+QListWidget::item:selected { background: $tint; color: $hover; }
+QListWidget::item:hover { background: $soft; }
+QPushButton { background: $button; border: 1px solid $button_line; border-radius: 7px; padding: 9px 14px; }
+QPushButton:hover { background: $button_hover; }
+QPushButton#primary { color: $on; background: $primary; border-color: $primary_line; }
+QSlider::groove:horizontal { height: 5px; background: $groove; border-radius: 2px; }
+QSlider::handle:horizontal { background: $slider; width: 14px; margin: -5px 0; border-radius: 7px; }
 QTabWidget::pane { border: none; }
-QTabBar::tab { background: #121e30; color: #94a8c3; padding: 10px 15px; }
-QTabBar::tab:selected { color: #6fe2cf; border-bottom: 2px solid #6fe2cf; }
-QPlainTextEdit { background: #121e30; border: none; padding: 8px; color: #b8c9dc; }
-"""
+QTabBar::tab { background: $card; color: $tab; padding: 10px 15px; }
+QTabBar::tab:selected { color: $active; border-bottom: 2px solid $active; }
+QPlainTextEdit { background: $card; border: none; padding: 8px; color: $text; }
+""")
+# Original colors for the comparison gallery.
+STYLE = _STYLE.substitute(
+    bg="#0b1220", ink="#e8edf6", card="#121e30", line="#233249",
+    muted="#92a5be", brand="#56dac9", warn="#f3c878", item="#aebdd1",
+    tint="#203d4c", hover="#75eedb", soft="#1b2d43", button="#20324a",
+    button_line="#36516b", button_hover="#2c4660", primary="#167c75", primary_line="#249e93",
+    groove="#2b3d55", slider="#66dfcb", tab="#94a8c3", active="#6fe2cf",
+    text="#b8c9dc", on="#e8edf6",
+)
 
 
 def label(text="", name=None, wrap=False):
@@ -68,41 +85,42 @@ class EvidenceCanvas(QWidget):
         super().__init__()
         self.frame = None
         self.image_path = None
+        self.colors = {}
         self.setMinimumSize(380, 255)
 
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.fillRect(self.rect(), QColor("#0d1929"))
+        p.fillRect(self.rect(), QColor(self.colors.get("well", "#0d1929")))
         w, h = self.width(), self.height()
         if self.image_path:
             pix = QPixmap(str(self.image_path))
             pix = pix.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
             p.drawPixmap((w-pix.width())//2, (h-pix.height())//2, pix)
         else:
-            p.setPen(QPen(QColor("#182b3d"), 1))
+            p.setPen(QPen(QColor(self.colors.get("header", "#182b3d")), 1))
             for x in range(0, w, 32):
                 p.drawLine(x, 0, x, h)
             for y in range(0, h, 32):
                 p.drawLine(0, y, w, y)
-            p.setPen(QPen(QColor("#2c645f"), 2))
-            p.setBrush(QColor("#17353e"))
+            p.setPen(QPen(QColor(self.colors.get("accent", "#2c645f")), 2))
+            p.setBrush(QColor(self.colors.get("header", "#17353e")))
             p.drawRoundedRect(QRectF(w*.29, h*.60, w*.42, h*.25), 36, 36)
             head = (self.frame or {}).get("observation") or {}
             p.save()
             p.translate(w*.5, h*.41)
             p.rotate(14 if head.get("head") == "down" else (-15 if head.get("head") == "turned" else 0))
             p.drawEllipse(QRectF(-45, -63, 90, 114))
-            p.setPen(QPen(QColor("#62d7c3"), 3))
+            p.setPen(QPen(QColor(self.colors.get("glow", "#62d7c3")), 3))
             p.drawLine(-23, -10, -12, -10)
             p.drawLine(12, -10, 23, -10)
             p.drawLine(-12, 24, 12, 24)
             p.restore()
             p.setFont(QFont("Microsoft YaHei", 10))
-            p.setPen(QColor("#8da9bd"))
+            p.setPen(QColor(self.colors.get("sub", "#8da9bd")))
             p.drawText(QRectF(8, h-36, w-16, 25), Qt.AlignmentFlag.AlignCenter,
                        "脱敏示意 · 非原始画面 / 非实测关键点")
-        p.setPen(QColor("#70e4d1"))
+        p.setPen(QColor(self.colors.get("glow", "#70e4d1")))
         p.setFont(QFont("Consolas", 10))
         if self.frame:
             p.drawText(15, 25, f'{self.frame["id"].upper()}  /  t = {self.frame["t_s"]:.2f} s')
@@ -230,6 +248,18 @@ class DemoWindow(QMainWindow):
         layout.addWidget(footer)
         self.clip_list.currentRowChanged.connect(self.select_clip)
         self.clip_list.setCurrentRow(0)
+        self.theme = QtTheme(self, self._apply_theme)
+
+    def _apply_theme(self, name):
+        colors = PALETTES[name]
+        self.setStyleSheet(_STYLE.substitute(
+            colors, item=colors["muted"], button=colors["soft"], button_line=colors["line"],
+            button_hover=colors["tint"], primary=colors["brand"], primary_line=colors["brand"],
+            groove=colors["line"], slider=colors["brand"], tab=colors["muted"],
+            active=colors["brand"], text=colors["ink"],
+        ))
+        self.canvas.colors = colors
+        self.canvas.update()
 
     def stop(self):
         self.timer.stop()
@@ -329,7 +359,6 @@ def main(argv=None):
                 if (fonts / filename).is_file():
                     QFontDatabase.addApplicationFont(str(fonts / filename))
         app.setFont(QFont("Microsoft YaHei", 10))
-        app.setStyleSheet(STYLE)
         window = DemoWindow(data, images)
         window.clip_list.setCurrentRow(args.clip-1)
         window.show()

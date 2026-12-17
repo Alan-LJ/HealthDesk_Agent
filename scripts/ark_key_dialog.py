@@ -1,11 +1,34 @@
 """Masked local key entry with an explicit Paste button; clipboard access is user-triggered."""
 from __future__ import annotations
 
+import sys
 import tkinter as tk
+from pathlib import Path
 from tkinter import simpledialog
 
 
 class ArkKeyDialog(simpledialog.Dialog):
+    def buttonbox(self):
+        super().buttonbox()
+        # The standalone connection check also runs without FastAPI or Qt.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "healthdesk_agent"))
+        try:
+            from tk_theme import TkTheme
+        finally:
+            sys.path.pop(0)
+
+        theme = TkTheme.for_window(self)
+        theme.paint(self, "window")
+        for frame in self.winfo_children():
+            theme.paint(frame, "window")
+            for control in frame.winfo_children():
+                if isinstance(control, tk.Entry):
+                    theme.paint(control, "entry")
+                elif isinstance(control, tk.Button):
+                    theme.paint(control, "primary" if control.cget("text") == "OK" else "secondary")
+                elif isinstance(control, tk.Label):
+                    theme.paint(control, "text")
+
     def body(self, master):
         self.attributes("-topmost", True)
         tk.Label(master, text="从火山方舟控制台复制 API Key，然后点击“粘贴密钥”或按 Ctrl+V。\n密钥仅用于本次运行，不写入文件。",

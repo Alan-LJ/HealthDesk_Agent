@@ -10,6 +10,7 @@ import queue
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from string import Template
 from typing import Any
 
 from PySide6.QtCore import Qt, QThreadPool, QTimer, QUrl
@@ -44,6 +45,7 @@ from PySide6.QtWidgets import (
 )
 
 from healthdesk_agent.companion import load_config, save_config
+from healthdesk_agent.qt_theme import PALETTES, QtTheme
 from healthdesk_agent.posture import (
     CalibrationData,
     CameraPostureWorker,
@@ -71,59 +73,73 @@ from ..transports.http_upload_transport import HttpUploadTransport
 from .widgets import EventBridge, FunctionWorker, PpgWaveformWidget, StatCard
 
 
-APP_STYLE = """
-QMainWindow, QWidget { background: #f0f9ff; color: #0c4a6e; font-family: "Segoe UI", "Microsoft YaHei UI"; font-size: 13px; }
+_APP_STYLE = Template("""
+QMainWindow, QWidget { background: $bg; color: $ink; font-family: "Segoe UI", "Microsoft YaHei UI"; font-size: 13px; }
 QLabel, QCheckBox { background: transparent; }
-QFrame#header { background: #0b2239; border-radius: 0; }
+QFrame#header { background: $header; border-radius: 0; }
 QFrame#header QLabel { background: transparent; }
-QLabel#brand { color: white; font-size: 22px; font-weight: 700; }
-QLabel#subtitle { color: #bae6fd; font-size: 12px; }
-QPushButton#modeButton { background: transparent; color: #d9eef9; border: 0; border-radius: 8px; padding: 10px 14px; min-height: 22px; }
-QPushButton#modeButton:hover { background: #123b5a; color: white; }
-QPushButton#modeButton:checked { background: #0284c7; color: white; font-weight: 600; }
-QPushButton { background: #ffffff; border: 1px solid #bae6fd; border-radius: 8px; padding: 8px 13px; min-height: 22px; }
-QPushButton:hover { border-color: #0284c7; color: #0369a1; background: #f0f9ff; }
-QPushButton:focus { border: 2px solid #0284c7; }
-QPushButton:disabled { background: #e8f2f8; color: #94a3b8; border-color: #d7e7ef; }
-QPushButton#primary { background: #0284c7; border-color: #0284c7; color: white; font-weight: 600; }
-QPushButton#primary:hover { background: #0369a1; border-color: #0369a1; color: white; }
-QPushButton#danger { background: #fff; border-color: #fca5a5; color: #dc2626; }
+QLabel#brand { color: $white; font-size: 22px; font-weight: 700; }
+QLabel#subtitle { color: $subtitle; font-size: 12px; }
+QPushButton#modeButton { background: transparent; color: $sub; border: 0; border-radius: 8px; padding: 10px 14px; min-height: 22px; }
+QPushButton#modeButton:hover { background: $well_hover; color: $white; }
+QPushButton#modeButton:checked { background: $accent; color: $active_text; font-weight: 600; }
+QPushButton { background: $card; border: 1px solid $line; border-radius: 8px; padding: 8px 13px; min-height: 22px; }
+QPushButton:hover { border-color: $brand; color: $link; background: $bg; }
+QPushButton:focus { border: 2px solid $brand; }
+QPushButton:disabled { background: $soft; color: $disabled; border-color: $weak_line; }
+QPushButton#primary { background: $brand; border-color: $brand; color: $on; font-weight: 600; }
+QPushButton#primary:hover { background: $hover; border-color: $hover; color: $on; }
+QPushButton#danger { background: $card; border-color: $bad_line; color: $bad; }
 QPushButton#compactButton { padding: 4px 9px; min-height: 18px; border-radius: 6px; }
-QFrame#actionBar, QFrame#sensorToolbar { background: #ffffff; border: 1px solid #bae6fd; border-radius: 10px; }
-QGroupBox { background: white; border: 1px solid #bae6fd; border-radius: 12px; margin-top: 14px; padding: 14px 12px 12px; font-weight: 600; }
-QGroupBox::title { subcontrol-origin: margin; left: 14px; padding: 0 6px; color: #0c4a6e; }
+QFrame#actionBar, QFrame#sensorToolbar { background: $card; border: 1px solid $line; border-radius: 10px; }
+QGroupBox { background: $card; border: 1px solid $line; border-radius: 12px; margin-top: 14px; padding: 14px 12px 12px; font-weight: 600; }
+QGroupBox::title { subcontrol-origin: margin; left: 14px; padding: 0 6px; color: $ink; }
 QGroupBox#realtimeGroup { margin-top: 10px; padding: 5px 4px 4px; }
 QGroupBox#realtimeGroup QTabBar::tab { padding: 5px 12px; }
-QLabel#sectionLabel { color: #0c4a6e; font-size: 13px; font-weight: 700; }
-QLabel#streamStatus { color: #0369a1; background: #e8f2f8; border-radius: 6px; padding: 5px 8px; }
-QLineEdit, QComboBox, QSpinBox { background: white; border: 1px solid #bae6fd; border-radius: 7px; padding: 7px; min-height: 20px; }
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border: 2px solid #0284c7; }
-QTableWidget, QTextEdit { background: white; border: 1px solid #bae6fd; border-radius: 8px; gridline-color: #e8f2f8; selection-background-color: #dbeafe; selection-color: #0c4a6e; }
+QLabel#sectionLabel { color: $ink; font-size: 13px; font-weight: 700; }
+QLabel#streamStatus { color: $link; background: $soft; border-radius: 6px; padding: 5px 8px; }
+QLineEdit, QComboBox, QSpinBox { background: $card; border: 1px solid $line; border-radius: 7px; padding: 7px; min-height: 20px; }
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border: 2px solid $brand; }
+QTableWidget, QTextEdit { background: $card; border: 1px solid $line; border-radius: 8px; gridline-color: $soft; selection-background-color: $tint; selection-color: $ink; }
+QTableWidget { alternate-background-color: $alternate; }
 QTableWidget::item { padding: 5px; }
-QHeaderView::section { background: #e8f2f8; color: #0c4a6e; padding: 7px; border: 0; border-bottom: 1px solid #bae6fd; font-weight: 600; }
-QFrame#statCard { background: white; border: 1px solid #bae6fd; border-radius: 10px; }
-QFrame#heroStatCard { background: #0c4a6e; border: 1px solid #0c4a6e; border-radius: 12px; }
+QHeaderView::section { background: $soft; color: $ink; padding: 7px; border: 0; border-bottom: 1px solid $line; font-weight: 600; }
+QFrame#statCard { background: $card; border: 1px solid $line; border-radius: 10px; }
+QFrame#heroStatCard { background: $hero; border: 1px solid $hero; border-radius: 12px; }
 QFrame#statCard QLabel, QFrame#heroStatCard QLabel { background: transparent; border: none; }
-QLabel#statTitle { color: #64748b; font-size: 11px; font-weight: 500; }
-QLabel#statValue { color: #0c4a6e; font-family: "Cascadia Mono", "Consolas"; font-size: 24px; font-weight: 700; }
-QLabel#statSuffix { color: #64748b; font-size: 10px; }
-QFrame#heroStatCard QLabel#statTitle { color: #bae6fd; font-size: 13px; font-weight: 600; }
-QFrame#heroStatCard QLabel#statValue { color: #ffffff; font-size: 42px; font-weight: 700; }
-QFrame#heroStatCard QLabel#statSuffix { color: #d9eef9; font-size: 12px; }
-QFrame#metricMeta { background: #f8fcff; border: 1px solid #d7e7ef; border-radius: 8px; }
-QLabel#statusPill { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; border-radius: 10px; padding: 6px 11px; }
-QLabel#warning { background: #fffbeb; color: #92400e; border: 1px solid #fcd34d; border-radius: 8px; padding: 10px; }
-QLabel#posturePreview { background: #0f172a; color: #cbd5e1; border: 1px solid #334155; border-radius: 8px; }
+QLabel#statTitle { color: $muted; font-size: 11px; font-weight: 500; }
+QLabel#statValue { color: $value; font-family: "Cascadia Mono", "Consolas"; font-size: 24px; font-weight: 700; }
+QLabel#statSuffix { color: $muted; font-size: 10px; }
+QFrame#heroStatCard QLabel#statTitle { color: $subtitle; font-size: 13px; font-weight: 600; }
+QFrame#heroStatCard QLabel#statValue { color: $glow; font-size: 42px; font-weight: 700; }
+QFrame#heroStatCard QLabel#statSuffix { color: $sub; font-size: 12px; }
+QFrame#metricMeta { background: $metric; border: 1px solid $weak_line; border-radius: 8px; }
+QLabel#statusPill { background: $positive_bg; color: $good; border: 1px solid $positive_line; border-radius: 10px; padding: 6px 11px; }
+QLabel#warning { background: $warning_bg; color: $warn; border: 1px solid $warning_line; border-radius: 8px; padding: 10px; }
+QLabel#posturePreview { background: $well; color: $preview_text; border: 1px solid $preview_line; border-radius: 8px; }
 QTextEdit#dataLog { font-family: "Cascadia Mono", "Consolas"; font-size: 11px; }
-QTabWidget::pane { background: white; border: 1px solid #bae6fd; border-radius: 8px; top: -1px; }
-QTabBar::tab { background: #e8f2f8; color: #475569; border: 1px solid #bae6fd; padding: 7px 14px; min-width: 72px; }
-QTabBar::tab:selected { background: white; color: #0369a1; font-weight: 600; border-bottom-color: white; }
-QTabBar::tab:focus { border: 2px solid #0284c7; }
+QTabWidget::pane { background: $card; border: 1px solid $line; border-radius: 8px; top: -1px; }
+QTabBar::tab { background: $soft; color: $tab; border: 1px solid $line; padding: 7px 14px; min-width: 72px; }
+QTabBar::tab:selected { background: $card; color: $link; font-weight: 600; border-bottom-color: $card; }
+QTabBar::tab:focus { border: 2px solid $brand; }
 QScrollArea#metricScroll { background: transparent; border: 0; }
 QScrollArea#metricScroll > QWidget > QWidget { background: transparent; }
-QSplitter::handle { background: #d7e7ef; }
-QSplitter::handle:hover { background: #7dd3fc; }
-"""
+QSplitter::handle { background: $weak_line; }
+QSplitter::handle:hover { background: $splitter; }
+""")
+# Keep the original for the design gallery's side-by-side comparison.
+APP_STYLE = _APP_STYLE.substitute(
+    bg="#f0f9ff", ink="#0c4a6e", header="#0b2239", white="#ffffff",
+    subtitle="#bae6fd", sub="#d9eef9", well_hover="#123b5a", accent="#0284c7",
+    active_text="#ffffff", card="#ffffff", line="#bae6fd", brand="#0284c7",
+    link="#0369a1", soft="#e8f2f8", disabled="#94a3b8", weak_line="#d7e7ef",
+    on="#ffffff", hover="#0369a1", bad_line="#fca5a5", bad="#dc2626",
+    tint="#dbeafe", hero="#0c4a6e", muted="#64748b", value="#0c4a6e",
+    glow="#ffffff", metric="#f8fcff", positive_bg="#ecfdf5", good="#047857",
+    positive_line="#a7f3d0", warning_bg="#fffbeb", warn="#92400e", warning_line="#fcd34d",
+    well="#0f172a", preview_text="#cbd5e1", preview_line="#334155", tab="#475569",
+    splitter="#7dd3fc", alternate="#f7f7f7",
+)
 
 
 BEIJING_TIMEZONE = timezone(timedelta(hours=8), name="UTC+08:00")
@@ -261,13 +277,29 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("HealthDesk Local Data Collector")
         self.setMinimumSize(1200, 760)
         self.resize(1440, 900)
-        self.setStyleSheet(APP_STYLE)
+        self.theme = QtTheme(self, self._apply_theme)
         QTimer.singleShot(0, self._apply_initial_workspace_split)
         QTimer.singleShot(0, self.refresh_ports)
         if enable_agent_push or self.agent.enabled_by_environment:
             self.push_checkbox.setChecked(True)
         if bool(self.posture_config.get("posture_enabled", False)):
             QTimer.singleShot(1000, self.start_posture_assessment)
+
+    def _apply_theme(self, name: str) -> None:
+        colors = PALETTES[name]
+        dark = name == "night"
+        self.setStyleSheet(_APP_STYLE.substitute(
+            colors, white="#ffffff", subtitle=colors["sub"], well_hover=colors["well"], alternate=colors["bg"],
+            active_text=colors["well"], link=colors["brand"], disabled=colors["muted"],
+            weak_line=colors["line"], bad_line=colors["bad"], hero=colors["header"],
+            value=colors["brand"], metric=colors["soft"], tab=colors["muted"],
+            positive_bg="#14393e" if dark else "#dbf3e6",
+            positive_line="#346562" if dark else "#9bd3b7",
+            warning_bg="#3e3030" if dark else "#fff3d4",
+            warning_line="#775a3c" if dark else "#eac179",
+            preview_text=colors["sub"], preview_line=colors["line"], splitter=colors["accent"],
+        ))
+        self.ppg_waveform.set_theme(name)
 
     def _wire_events(self) -> None:
         self.ble_events.subscribe("devices", self.bridge.ble_devices.emit)

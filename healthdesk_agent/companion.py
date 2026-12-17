@@ -1,4 +1,4 @@
-"""Small, focused Tkinter shell for the Xiao Ling desktop companion."""
+"""Small, focused Tkinter shell for the Xiao Jia desktop companion."""
 
 from __future__ import annotations
 
@@ -23,7 +23,9 @@ from .activity_state import (
 )
 from .pet_environment import read_environment_variable
 from .profile_ui import show_profile_editor
+from .tk_theme import TkTheme
 from .user_profile import (
+    DEFAULT_PET_NAME,
     UserProfile,
     UserProfileStore,
     default_profile,
@@ -52,7 +54,7 @@ ACTIVITY_FEEDBACK = {
     "work": ActivityFeedback(
         "review",
         3.5,
-        "工作状态已开始，小灵陪你专注。办公健康提醒已恢复。",
+        f"工作状态已开始，{DEFAULT_PET_NAME}陪你专注。办公健康提醒已恢复。",
     ),
     "rest": ActivityFeedback(
         "idle",
@@ -62,7 +64,7 @@ ACTIVITY_FEEDBACK = {
     "exercise": ActivityFeedback(
         "jumping",
         5.0,
-        "运动时间到！先从轻松活动开始，量力而行，小灵给你加油。",
+        f"运动时间到！先从轻松活动开始，量力而行，{DEFAULT_PET_NAME}给你加油。",
     ),
     "meal": ActivityFeedback(
         "waiting",
@@ -235,6 +237,7 @@ class CompanionPetBase:
         self.config["system_prompt"] = self.profile.system_prompt
         self.client = OpenAICompatibleClient(self.config)
         self.root = tk.Tk()
+        self.theme = TkTheme(self.root)
         self.root.title(f"{self.profile.pet_name} HealthDesk 健康桌宠")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
@@ -261,11 +264,11 @@ class CompanionPetBase:
             68,
             11,
             140,
-            fill="#0ea5a8",
-            outline="#ecfeff",
+            tags=("dock",),
             width=1,
             state="hidden",
         )
+        self.theme.paint(self.canvas, "dock")
         self.frames = self._load_frames()
         self.state = "idle"
         self.frame_index = 0
@@ -291,6 +294,7 @@ class CompanionPetBase:
         self._activity_panel_after_id: str | None = None
         self.reminder_window: tk.Toplevel | None = None
         self.reminder_after_id: str | None = None
+        self._bubbles: set[tk.Toplevel] = set()
         self._pointer_inside_pet = False
         self._auto_hide_after_id: str | None = None
         self._geometry_animation_after_id: str | None = None
@@ -310,7 +314,7 @@ class CompanionPetBase:
     @property
     def pet_name(self) -> str:
         profile = getattr(self, "profile", None)
-        return str(getattr(profile, "pet_name", None) or "小灵")
+        return str(getattr(profile, "pet_name", None) or DEFAULT_PET_NAME)
 
     def _load_frames(self) -> dict[str, list[tk.PhotoImage]]:
         if not ASSET_DIR.exists():
@@ -325,14 +329,14 @@ class CompanionPetBase:
         return frames
 
     def _build_menu(self) -> None:
-        self.menu = tk.Menu(self.root, tearoff=False)
+        self.menu = self.theme.make(tk.Menu, self.root, "menu", tearoff=False)
         self.menu.add_command(
             label=f"和{self.profile.pet_name}聊天", command=self.open_chat
         )
         self.chat_menu_index = int(self.menu.index("end"))
         self.menu.add_command(label="现在关心我一下", command=self.study_reminder)
         self.menu.add_separator()
-        self.activity_menu = tk.Menu(self.menu, tearoff=False)
+        self.activity_menu = self.theme.make(tk.Menu, self.menu, "menu", tearoff=False)
         self.activity_menu.add_command(
             label=f"当前状态：{ACTIVITY_LABELS[self.activity_mode]}",
             state="disabled",
@@ -359,6 +363,7 @@ class CompanionPetBase:
         self.menu.add_command(label="设置", command=self.open_settings)
         self.menu.add_separator()
         self.menu.add_command(label="退出", command=self.exit_app)
+        self.theme.add_menu(self.menu)
 
     def open_profile_editor(self, *, first_run: bool = False) -> None:
         show_profile_editor(
@@ -712,19 +717,15 @@ class CompanionPetBase:
 
     def show_bubble(self, text: str, duration_ms: int = 8000) -> None:
         self.wake_pet(hold_ms=duration_ms + 800, immediate=True)
-        bubble = tk.Toplevel(self.root)
+        bubble = self.theme.make(tk.Toplevel, self.root, "window")
         bubble.attributes("-topmost", True)
-        frame = tk.Frame(
-            bubble,
-            bg="#fff7fb",
-            highlightbackground="#e9a8c7",
+        frame = self.theme.make(
+            tk.Frame, bubble, "bubble",
             highlightthickness=2,
         )
-        tk.Label(
-            frame,
+        self.theme.make(
+            tk.Label, frame, "metric",
             text=text,
-            bg="#fff7fb",
-            fg="#3d2934",
             font=("Microsoft YaHei UI", 11),
             wraplength=280,
             justify="left",
@@ -732,7 +733,19 @@ class CompanionPetBase:
             pady=11,
         ).pack(fill="both", expand=True)
         self._place_bubble_beside_pet(bubble, frame)
-        bubble.after(duration_ms, bubble.destroy)
+        self._bubbles.add(bubble)
+        bubble.after(duration_ms, lambda: self._close_bubble(bubble))
+
+    def _close_bubble(self, bubble: tk.Toplevel) -> None:
+        self._bubbles.discard(bubble)
+        if bubble.winfo_exists():
+            bubble.destroy()
+
+    def _dismiss_bubbles(self) -> None:
+        for bubble in tuple(self._bubbles):
+            self._close_bubble(bubble)
+        self._visibility_hold_until = 0.0
+        self._schedule_auto_hide()
 
     def _schedule_next_reminder(self) -> None:
         if self.reminder_after_id is not None:
@@ -836,21 +849,18 @@ class CompanionPetBase:
             self._refresh_activity_summary()
             return
 
-        window = tk.Toplevel(self.root)
+        window = self.theme.make(tk.Toplevel, self.root, "window")
         self.activity_panel = window
         window.title(f"{self.pet_name} · 今日活动状态")
         window.geometry("520x390")
         window.minsize(480, 350)
         window.attributes("-topmost", True)
-        window.configure(bg="#f0f9ff")
 
-        header = tk.Frame(window, bg="#0c4a6e", padx=20, pady=16)
+        header = self.theme.make(tk.Frame, window, "header", padx=20, pady=16)
         header.pack(fill="x")
-        tk.Label(
-            header,
+        self.theme.make(
+            tk.Label, header, "title",
             text="今日活动状态",
-            bg="#0c4a6e",
-            fg="white",
             font=("Microsoft YaHei UI", 16, "bold"),
         ).pack(anchor="w")
         self.activity_panel_vars = {
@@ -858,23 +868,19 @@ class CompanionPetBase:
             **{state: tk.StringVar() for state in ACTIVITY_LABELS},
             "path": tk.StringVar(),
         }
-        tk.Label(
-            header,
+        self.theme.make(
+            tk.Label, header, "subtitle",
             textvariable=self.activity_panel_vars["current"],
-            bg="#0c4a6e",
-            fg="#bae6fd",
             font=("Microsoft YaHei UI", 10),
         ).pack(anchor="w", pady=(5, 0))
 
-        body = tk.Frame(window, bg="#f0f9ff", padx=18, pady=16)
+        body = self.theme.make(tk.Frame, window, "window", padx=18, pady=16)
         body.pack(fill="both", expand=True)
-        cards = tk.Frame(body, bg="#f0f9ff")
+        cards = self.theme.make(tk.Frame, body, "window")
         cards.pack(fill="both", expand=True)
         for index, (state, label) in enumerate(ACTIVITY_LABELS.items()):
-            card = tk.Frame(
-                cards,
-                bg="white",
-                highlightbackground="#bae6fd",
+            card = self.theme.make(
+                tk.Frame, cards, "card",
                 highlightthickness=1,
                 padx=16,
                 pady=14,
@@ -886,29 +892,23 @@ class CompanionPetBase:
                 padx=5,
                 pady=5,
             )
-            tk.Label(
-                card,
+            self.theme.make(
+                tk.Label, card, "caption",
                 text=label,
-                bg="white",
-                fg="#475569",
                 font=("Microsoft YaHei UI", 10),
             ).pack(anchor="w")
-            tk.Label(
-                card,
+            self.theme.make(
+                tk.Label, card, "metric",
                 textvariable=self.activity_panel_vars[state],
-                bg="white",
-                fg="#0c4a6e",
                 font=("Microsoft YaHei UI", 16, "bold"),
             ).pack(anchor="w", pady=(7, 0))
         for index in range(2):
             cards.grid_columnconfigure(index, weight=1, uniform="activity")
             cards.grid_rowconfigure(index, weight=1, uniform="activity")
 
-        tk.Label(
-            body,
+        self.theme.make(
+            tk.Label, body, "muted",
             textvariable=self.activity_panel_vars["path"],
-            bg="#f0f9ff",
-            fg="#64748b",
             wraplength=470,
             justify="left",
             font=("Microsoft YaHei UI", 9),

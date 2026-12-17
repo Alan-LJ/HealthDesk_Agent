@@ -11,6 +11,8 @@ from PySide6.QtCore import QObject, QPointF, QRunnable, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QFrame, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
+from healthdesk_agent.ui_theme import PALETTES
+
 
 class WorkerSignals(QObject):
     result = Signal(object)
@@ -106,6 +108,7 @@ class PpgWaveformWidget(QWidget):
     """
 
     _COLORS = (QColor("#0369a1"), QColor("#b45309"), QColor("#7c3aed"))
+    _NIGHT_COLORS = (QColor("#76c9fb"), QColor("#ffbe72"), QColor("#bea1ff"))
     _LINE_STYLES = (Qt.PenStyle.SolidLine, Qt.PenStyle.DashLine, Qt.PenStyle.DotLine)
 
     def __init__(self, parent=None, *, window_seconds: int = 8) -> None:
@@ -115,6 +118,8 @@ class PpgWaveformWidget(QWidget):
         self._channels: list[deque[int]] = []
         self._reset_buffers()
         self._paused = False
+        self._theme = {"card": "#f8fcff", "line": "#d7e7ef", "muted": "#64748b"}
+        self._traces = self._COLORS
         self._dirty = True
         self._empty_message = "启动“原始 PPG”数据流后显示波形；标准心率服务仅提供 BPM。"
         # This is an auxiliary preview below the primary sensor metrics. Keep
@@ -131,6 +136,11 @@ class PpgWaveformWidget(QWidget):
         self._paint_timer.setInterval(50)
         self._paint_timer.timeout.connect(self._repaint_if_needed)
         self._paint_timer.start()
+
+    def set_theme(self, name: str) -> None:
+        self._theme = PALETTES[name]
+        self._traces = self._NIGHT_COLORS if name == "night" else self._COLORS
+        self.update()
 
     @property
     def sample_rate_hz(self) -> int:
@@ -192,7 +202,7 @@ class PpgWaveformWidget(QWidget):
     def paintEvent(self, _event) -> None:  # noqa: N802 - Qt virtual method
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.fillRect(self.rect(), QColor("#f8fcff"))
+        painter.fillRect(self.rect(), QColor(self._theme["card"]))
 
         width = self.width()
         height = self.height()
@@ -204,7 +214,7 @@ class PpgWaveformWidget(QWidget):
         plot_width = max(1, width - left - right)
         plot_height = max(1, height - top - bottom)
 
-        painter.setPen(QPen(QColor("#d7e7ef"), 1))
+        painter.setPen(QPen(QColor(self._theme["line"]), 1))
         for second in range(self.window_seconds + 1):
             x = left + plot_width * second / self.window_seconds
             painter.drawLine(int(x), top, int(x), top + plot_height)
@@ -212,7 +222,7 @@ class PpgWaveformWidget(QWidget):
             y = top + plot_height * lane / 3
             painter.drawLine(left, int(y), left + plot_width, int(y))
 
-        painter.setPen(QColor("#64748b"))
+        painter.setPen(QColor(self._theme["muted"]))
         painter.drawText(left, height - 3, f"-{self.window_seconds} s")
         painter.drawText(left + plot_width - 20, height - 3, "0 s")
         status = "已暂停" if self._paused else f"{self._sample_rate_hz} Hz · {self.window_seconds} 秒窗口"
@@ -221,7 +231,6 @@ class PpgWaveformWidget(QWidget):
             painter.drawText(width - 235, 18, "各通道独立归一化 · 仅作波形预览")
 
         if not self.sample_count:
-            painter.setPen(QColor("#64748b"))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._empty_message)
             return
 
@@ -243,14 +252,14 @@ class PpgWaveformWidget(QWidget):
                 y = lane_top + lane_padding + (1.0 - normalized) * usable_height
                 points.append(QPointF(x, y))
 
-            pen = QPen(self._COLORS[channel_index], 1.6, self._LINE_STYLES[channel_index])
+            pen = QPen(self._traces[channel_index], 1.6, self._LINE_STYLES[channel_index])
             pen.setCosmetic(True)
             painter.setPen(pen)
             painter.drawPolyline(points)
-            painter.setPen(self._COLORS[channel_index])
+            painter.setPen(self._traces[channel_index])
             painter.drawText(7, int(lane_top + (13 if compact else 18)), f"CH{channel_index + 1}")
             if not compact:
-                painter.setPen(QColor("#64748b"))
+                painter.setPen(QColor(self._theme["muted"]))
                 painter.drawText(7, int(lane_top + 34), str(values[-1]))
 
 

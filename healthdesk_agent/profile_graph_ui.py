@@ -13,7 +13,7 @@ import urllib.request
 from typing import Any, Callable
 
 from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QPainter, QPainterPath, QPalette, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -41,6 +41,8 @@ from PySide6.QtWidgets import (
 )
 
 from .graph_rules import NODE_VISUALS, RELATION_LABELS
+from .qt_theme import PALETTES, QtTheme
+from .user_profile import DEFAULT_PET_NAME
 
 
 def install_ui_font() -> str:
@@ -171,9 +173,10 @@ class GraphNodeItem(QGraphicsObject):
     WIDTH = 132.0
     HEIGHT = 54.0
 
-    def __init__(self, node: dict[str, Any]) -> None:
+    def __init__(self, node: dict[str, Any], colors: dict[str, str] | None = None) -> None:
         super().__init__()
         self.node = node
+        self.colors = colors if colors is not None else {}
         self.edges: list[GraphEdgeItem] = []
         self.setFlags(
             self.GraphicsItemFlag.ItemIsMovable
@@ -191,8 +194,10 @@ class GraphNodeItem(QGraphicsObject):
         visual = NODE_VISUALS.get(str(self.node.get("node_type")), NODE_VISUALS["fact"])
         fill = QColor(str(visual["fill"]))
         outline = QColor(str(visual["outline"]))
+        if self.node.get("node_type") == "user" and self.colors:
+            fill = outline = QColor(self.colors["header"])
         if self.isSelected():
-            outline = QColor("#0284C7")
+            outline = QColor(self.colors.get("brand", "#0284C7"))
         pen = QPen(outline, 3.0 if self.isSelected() else 1.5)
         if self.node.get("inference_level") == "inferred" or self.node.get("properties", {}).get("candidate"):
             pen.setStyle(Qt.PenStyle.DashLine)
@@ -273,7 +278,9 @@ class GraphEdgeItem(QGraphicsPathItem):
         self.setPath(path)
 
     def paint(self, painter: QPainter, option: Any, widget: Any = None) -> None:
-        color = QColor("#0F6B78" if self.edge.get("status") != "contested" else "#B91C1C")
+        colors = self.source.colors
+        color = QColor(colors.get("bad", "#B91C1C") if self.edge.get("status") == "contested"
+                       else colors.get("brand", "#0F6B78"))
         pen = QPen(color, 2.6 if self.isSelected() else 1.5)
         if self.edge.get("inference_level") == "inferred" or self.edge.get("properties", {}).get("candidate"):
             pen.setStyle(Qt.PenStyle.DashLine)
@@ -299,10 +306,10 @@ class GraphEdgeItem(QGraphicsPathItem):
         metrics = painter.fontMetrics()
         width = min(92, metrics.horizontalAdvance(label) + 12)
         label_rect = QRectF(midpoint.x() - width / 2, midpoint.y() - 18, width, 18)
-        painter.setPen(QPen(QColor("#C5D5DC"), 1))
-        painter.setBrush(QColor("#FFFFFF"))
+        painter.setPen(QPen(QColor(colors.get("line", "#C5D5DC")), 1))
+        painter.setBrush(QColor(colors.get("card", "#FFFFFF")))
         painter.drawRoundedRect(label_rect, 3, 3)
-        painter.setPen(QColor("#294955"))
+        painter.setPen(QColor(colors.get("ink", "#294955")))
         painter.drawText(label_rect, Qt.AlignmentFlag.AlignCenter, label)
 
 
@@ -327,7 +334,7 @@ class ProfileGraphWindow(QMainWindow):
         client: ProfileGraphApiClient | None = None,
         *,
         initial_snapshot: dict[str, Any] | None = None,
-        title: str = "小加 · 用户画像",
+        title: str = f"{DEFAULT_PET_NAME} · 用户画像",
     ) -> None:
         super().__init__()
         self.client = client
@@ -344,6 +351,8 @@ class ProfileGraphWindow(QMainWindow):
         self.resize(960, 680)
         self.setMinimumSize(760, 520)
         self._build_ui()
+        self.graph_colors: dict[str, str] = {}
+        self.theme = QtTheme(self, self._apply_theme)
         self.layout_save_timer = QTimer(self)
         self.layout_save_timer.setSingleShot(True)
         self.layout_save_timer.setInterval(700)
@@ -357,6 +366,32 @@ class ProfileGraphWindow(QMainWindow):
             self._render_snapshot(initial_snapshot)
         elif client is not None:
             self.refresh()
+
+    def _apply_theme(self, name: str) -> None:
+        colors = PALETTES[name]
+        palette = self.palette()
+        for role, key in {
+            "Window": "bg", "WindowText": "ink", "Button": "card", "ButtonText": "ink",
+            "Base": "card", "AlternateBase": "bg", "Text": "ink", "PlaceholderText": "muted",
+            "Light": "card", "Midlight": "soft", "Dark": "line", "Mid": "line", "Shadow": "line",
+            "Highlight": "brand", "HighlightedText": "on",
+        }.items():
+            palette.setColor(getattr(QPalette.ColorRole, role), QColor(colors[key]))
+        for role in (QPalette.ColorRole.Text, QPalette.ColorRole.WindowText, QPalette.ColorRole.ButtonText):
+            palette.setColor(QPalette.ColorGroup.Disabled, role, QColor(colors["muted"]))
+        self.setPalette(palette)
+        # Keep the native black arrows legible without touching their icons or sizes.
+        tools = QPalette(palette)
+        if name == "night":
+            tools.setColor(QPalette.ColorRole.Button, QColor(colors["muted"]))
+        for button in self.findChildren(QToolButton):
+            button.setPalette(tools)
+        self.status_label.setStyleSheet(f'color:{colors["muted"]}; padding:4px;')
+        self.delete_button.setStyleSheet(f'background-color:{colors["card"]}; color:{colors["bad"]};')
+        # Repaint in place so zoom, positions, selection and unsaved edits survive.
+        self.graph_colors.update(colors)
+        self.canvas.setBackgroundBrush(QColor(colors["card"]))
+        self.scene.update()
 
     def _tool_button(self, icon: Any, tooltip: str, handler: Callable[[], None]) -> QToolButton:
         button = QToolButton()
@@ -534,7 +569,7 @@ class ProfileGraphWindow(QMainWindow):
         edges = list(snapshot.get("edges") or [])
         positions = dict(snapshot.get("layout") or {}) or self._fallback_positions(nodes)
         for node in nodes:
-            item = GraphNodeItem(node)
+            item = GraphNodeItem(node, self.graph_colors)
             item.moved.connect(self._layout_changed)
             position = positions.get(str(node["node_id"]), (0.0, 0.0))
             item.setPos(float(position[0]), float(position[1]))
@@ -768,7 +803,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="HealthDesk user profile graph")
     parser.add_argument("--api-url", default="http://127.0.0.1:8000")
     parser.add_argument("--user-id", default="desktop-pet-chat")
-    parser.add_argument("--pet-name", default="小加")
+    parser.add_argument("--pet-name", default=DEFAULT_PET_NAME)
     arguments = parser.parse_args()
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setApplicationName("HealthDesk 用户画像")

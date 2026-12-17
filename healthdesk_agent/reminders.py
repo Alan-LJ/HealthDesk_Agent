@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from .environment_policy import describe_environment_freshness
+from .fusion import WellnessForecastService
 from .repository import AgentRepository
 from .schemas import (
     AgentThresholds,
@@ -426,6 +428,7 @@ class ReminderCandidateFactory:
                             priority=2,
                             evidence={
                                 "activity_state": "work",
+                                "session_id": session_id,
                                 "user_declared": True,
                                 "continuous_work_sec": payload.get("continuous_work_sec"),
                                 "interval_minutes": policy.interval_minutes,
@@ -435,6 +438,12 @@ class ReminderCandidateFactory:
                         )
                     )
         return candidates
+
+    def visual_episode_active(self, kind: str, sensor_id: str) -> bool:
+        monitor = self.posture if kind == "posture_low_sustained" else self.screen_distance
+        with monitor._lock:
+            window = monitor._windows.get(sensor_id)
+            return bool(window and window.emitted)
 
     @staticmethod
     def from_forecast(
@@ -453,6 +462,7 @@ class ReminderCandidateFactory:
             priority=4,
             evidence={
                 "forecast_id": forecast.forecast_id,
+                "window_minutes": forecast.window_minutes,
                 "break_priority": forecast.break_priority.model_dump(mode="json"),
                 "input_quality": forecast.input_quality,
                 "coverage_ratio": forecast.input_coverage_ratio,
@@ -463,79 +473,131 @@ class ReminderCandidateFactory:
 
 
 class DeferredReminderCoordinator:
-    """Load due candidates and discard those that recovered or expired."""
+    """Read due work without consuming it. Acknowledge only after a decision."""
 
-    def __init__(self, repository: AgentRepository) -> None:
+    def __init__(
+        self, repository: AgentRepository, forecast: WellnessForecastService | None = None,
+    ) -> None:
         self.repository = repository
+        self.forecast = forecast
 
     def due_candidates(self, now: datetime | None = None) -> list[ReminderCandidate]:
+        return [candidate for _, candidate in self.due_reviews(now)]
+
+    def due_reviews(self, now: datetime | None = None) -> list[tuple[str, ReminderCandidate]]:
         current = now or datetime.now(timezone.utc)
-        candidates: list[ReminderCandidate] = []
-        for row in self.repository.due_reminder_decisions(current):
+        ready = []
+        for row in self.repository.due_reminder_decisions(current, limit=100):
+            decision_id = row["decision_id"]
             raw = (row.get("payload") or {}).get("candidate")
             if not raw:
-                self.repository.update_reminder_decision(row["decision_id"], "expired")
+                self.repository.update_reminder_decision(decision_id, "expired")
                 continue
-            candidate = ReminderCandidate.model_validate(raw)
-            if current >= candidate.expires_at:
-                self.repository.update_reminder_decision(row["decision_id"], "expired")
-                continue
-            if not self._still_valid(candidate):
-                self.repository.update_reminder_decision(row["decision_id"], "cancelled")
-                continue
-            self.repository.update_reminder_decision(row["decision_id"], "completed")
-            candidates.append(candidate)
-        return candidates
+            original = ReminderCandidate.model_validate(raw)
+            status, candidate = self.review(original, current)
+            if candidate is not None:
+                ready.append((decision_id, candidate))
+            elif status != "pending":
+                self.repository.update_reminder_decision(decision_id, status)
+        return ready
 
-    def _still_valid(self, candidate: ReminderCandidate) -> bool:
-        evidence = candidate.evidence
-        if candidate.kind == "continuous_work":
-            latest = self.repository.latest("activity_context")
-            return bool(
-                latest
-                and latest["payload"].get("activity_state") == "work"
-                and float(latest["payload"].get("continuous_work_sec") or 0.0)
-                >= float(evidence.get("continuous_work_sec") or 0.0)
+    def review(
+        self, original: ReminderCandidate, now: datetime
+    ) -> tuple[str, ReminderCandidate | None]:
+        """A marker can survive a long meeting, an expired observation cannot."""
+        evidence = original.evidence
+        work = original.kind == "continuous_work"
+        if now - original.observed_at >= timedelta(days=1):
+            return "expired", None
+        if original.kind == "wellness_break_priority" and self.forecast is not None:
+            fresh = ReminderCandidateFactory.from_forecast(
+                self.forecast.latest(minutes=evidence.get("window_minutes", 15), end=now),
+                user_id=original.user_id,
             )
-        sensor_kind = str(evidence.get("sensor_kind") or "")
-        latest = self.repository.latest(sensor_kind) if sensor_kind else None
+            if fresh is None:
+                return "cancelled", None
+            return "ready", fresh.model_copy(update={"allowed_actions": original.allowed_actions})
+        sensor = "activity_context" if work else evidence.get("sensor_kind")
+        if not sensor:
+            # No per-feature evidence to refresh an old multi-sensor forecast.
+            return "expired", None
+        latest = self.repository.latest(sensor)
         if latest is None:
-            return candidate.kind == "wellness_break_priority"
+            return "pending" if now < original.expires_at else "expired", None
+        observed = datetime.fromisoformat(latest["observed_at"])
         payload = latest["payload"]
-        if candidate.kind == "posture_low_sustained":
-            return bool(
-                payload.get("person_detected")
-                and payload.get("calibrated")
-                and float(payload.get("score") or 100) < float(evidence.get("threshold") or 0)
+        thresholds = self.repository.get_thresholds()
+        policy = self.repository.get_reminder_policy()
+        age = (now - observed).total_seconds()
+        if observed < original.observed_at or age < -5:
+            return "pending", None
+        if work:
+            session = payload.get("session_id")
+            same_session = session == evidence.get("session_id")
+            if session and "session_id" not in evidence:
+                # Before D4 the session was only present in the candidate identity.
+                same_session = make_candidate(
+                    kind=original.kind, reason=original.reason, user_id=original.user_id,
+                    observed_at=original.observed_at, source_id=session, evidence={},
+                ).candidate_id == original.candidate_id
+            if (
+                payload.get("activity_state") != "work"
+                or not payload.get("user_declared")
+                or payload.get("user_id") != original.user_id
+                or not same_session
+                or not policy.enabled
+                or policy.interval_minutes != evidence.get("interval_minutes")
+            ):
+                return "cancelled", None
+            if age > thresholds.activity_stale_after_sec:
+                # The next work heartbeat is still needed even after a long call.
+                return "pending", None
+        elif latest["sensor_id"] != evidence.get("sensor_id"):
+            return "cancelled", None
+        elif sensor == "posture" and age > thresholds.posture_stale_after_sec:
+            return "expired", None
+        elif sensor == "ppg_vital" and age > thresholds.ppg_stale_after_sec:
+            return "expired", None
+        elif sensor == "environment":
+            freshness = describe_environment_freshness(latest, thresholds, now=now)
+            if not freshness or not freshness["valid_for_context"]:
+                return "expired", None
+
+        # Reuse the same quality and threshold rules as live ingestion. In particular,
+        # an isolated low score after a gap must NOT revive the previous episode.
+        factory = ReminderCandidateFactory()
+        rows = [latest]
+        if sensor == "posture":
+            span = (thresholds.posture_reminder_duration_sec
+                    if original.kind == "posture_low_sustained"
+                    else thresholds.screen_distance_reminder_duration_sec)
+            rows = self.repository.feature_range(
+                observed - timedelta(seconds=span + thresholds.posture_reminder_max_gap_sec),
+                observed + timedelta(microseconds=1), ["posture"],
             )
-        if candidate.kind == "screen_distance_too_close_sustained":
-            return bool(
-                payload.get("screen_distance_calibrated")
-                and float(payload.get("screen_distance_cm") or 999)
-                < float(evidence.get("threshold_cm") or 0)
+        fresh = None
+        for row in rows:
+            if row["sensor_id"] != latest["sensor_id"]:
+                continue
+            feature = FeatureEnvelope(
+                sensor_kind=row["sensor_kind"], sensor_id=row["sensor_id"],
+                observed_at=row["observed_at"], confidence=row["confidence"],
+                quality=row["quality"], payload=row["payload"],
             )
-        if candidate.kind == "heart_rate_attention":
-            current = payload.get("heart_rate_bpm")
-            original = evidence.get("heart_rate_bpm")
-            if not isinstance(current, (int, float)) or not isinstance(original, (int, float)):
-                return False
-            thresholds = self.repository.get_thresholds()
-            return bool(
-                current >= thresholds.ppg_attention_high_bpm
-                if original >= thresholds.ppg_attention_high_bpm
-                else current <= thresholds.ppg_attention_low_bpm
-            )
-        if candidate.kind == "environment_attention":
-            thresholds = self.repository.get_thresholds()
-            temperature = payload.get("temperature_c")
-            humidity = payload.get("humidity_percent")
-            return bool(
-                isinstance(temperature, (int, float))
-                and not thresholds.temperature_low_c <= temperature <= thresholds.temperature_high_c
-                or isinstance(humidity, (int, float))
-                and not thresholds.humidity_low_percent <= humidity <= thresholds.humidity_high_percent
-            )
-        return True
+            for candidate in factory.observe(feature, thresholds, policy):
+                if candidate.kind == original.kind:
+                    fresh = candidate
+        if fresh is None:
+            return "cancelled", None
+        if sensor == "posture":
+            # The last sample can have recovered after the replay produced a trigger.
+            if not factory.visual_episode_active(original.kind, latest["sensor_id"]):
+                return "cancelled", None
+            field = "score" if original.kind == "posture_low_sustained" else "screen_distance_cm"
+            fresh.evidence["value" if field == "score" else field] = payload.get(field)
+        if now >= fresh.expires_at:
+            return "expired", None
+        return "ready", fresh.model_copy(update={"allowed_actions": original.allowed_actions})
 
 
 def compact_posture_message(

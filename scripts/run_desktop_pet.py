@@ -14,4 +14,4 @@ from healthdesk_agent.desktop_pet import main
 
 
 if __name__ == "__main__":
-    main()
+    main(show_usage="--show-usage" in sys.argv[1:])

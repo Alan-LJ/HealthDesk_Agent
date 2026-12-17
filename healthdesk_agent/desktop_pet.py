@@ -1,4 +1,4 @@
-"""Xiao Ling desktop companion for the focused HealthDesk MVP.
+"""Xiao Jia desktop companion for the focused HealthDesk MVP.
 
 The current character, chat, reminder and animation shell is retained. Camera
 use is intentionally limited to local PositionDetect-style posture scoring.
@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import queue
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -26,6 +27,9 @@ from typing import Any, Callable
 from tkinter import messagebox, ttk
 
 from .activity_state import activity_context_feature
+from .desktop_context import desktop_blocked, desktop_summary, get_preferences, update_preferences
+from .desktop_preferences_ui import open_desktop_preferences
+from .desktop_service import start_desktop_monitor
 from .companion import (
     CompanionPetBase,
     PROJECT_ROOT,
@@ -40,6 +44,8 @@ from .posture import (
     discover_cameras,
 )
 from .pet_environment import read_environment_variable
+from .screen_guard import POPUP_SECONDS, RISK_KINDS, TINT_SECONDS
+from .screen_guard_io import autostart_enabled as screen_guard_autostart_enabled
 from .user_profile import UserProfile, load_active_profile
 
 
@@ -118,13 +124,14 @@ def format_agent_chat_output(output: dict[str, Any]) -> str:
 
 
 def _acquire_desktop_pet_instance() -> bool:
-    """Prevent two Xiao Ling processes from competing for the webcam."""
+    """Prevent two Xiao Jia processes from competing for the webcam."""
 
     global _INSTANCE_MUTEX
     if os.name != "nt":
         return True
     kernel32 = ctypes.windll.kernel32
     kernel32.CreateMutexW.restype = ctypes.c_void_p
+    # Keep the cross-version lock ID so a previous release cannot start a second pet.
     handle = kernel32.CreateMutexW(
         None, False, "Local\\HealthDeskAgent-XiaoLing-DesktopPet"
     )
@@ -145,6 +152,8 @@ class PetAction:
     priority: int = 1
     interruptible: bool = True
     reason: str = "startup"
+    reminder_kind: str = ""
+    candidate_id: str = ""
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "PetAction":
@@ -155,6 +164,8 @@ class PetAction:
             priority=max(0, min(int(value.get("priority", 1)), 5)),
             interruptible=bool(value.get("interruptible", True)),
             reason=str(value.get("reason", "agent")),
+            reminder_kind=str(value.get("reminder_kind") or ""),
+            candidate_id=str(value.get("candidate_id") or ""),
         )
 
     def frame_state(self) -> str:
@@ -437,7 +448,7 @@ class LocalAgentClient:
 
 
 class HealthDeskPet(CompanionPetBase):
-    """Xiao Ling companion driven by Polar, environment and posture facts."""
+    """Xiao Jia companion driven by Polar, environment and posture facts."""
 
     def __init__(self, api_url: str | None = None) -> None:
         self._runtime_services_started = False
@@ -470,9 +481,18 @@ class HealthDeskPet(CompanionPetBase):
         self._health_refresh_after_id: str | None = None
         self.collector_process: subprocess.Popen[bytes] | None = None
         self.profile_graph_process: subprocess.Popen[bytes] | None = None
+        self.desktop_usage_process: subprocess.Popen[bytes] | None = None
+        self.screen_guard_process: subprocess.Popen[bytes] | None = None
+        self._notification_process: subprocess.Popen[bytes] | None = None
+        self._last_risk_candidate_id = ""
+        self._agent_alert_until = 0.0
         self._last_posture_push_at = 0.0
         self._posture_push_error_at = 0.0
         self._activity_push_lock = threading.Lock()
+        self._desktop_monitor = None
+        self._desktop_panel = None
+        self._desktop_quiet = False
+        self._next_desktop_check = 0.0
         super().__init__()
 
         configured_url = api_url or os.getenv("HEALTHDESK_AGENT_API") or str(
@@ -481,10 +501,14 @@ class HealthDeskPet(CompanionPetBase):
         self.agent_client = LocalAgentClient(configured_url)
         self.agent_muted = bool(self.config.get("mute_proactive", False))
         self.agent_muted_var = tk.BooleanVar(value=self.agent_muted)
+        self._quiet_flags = {
+            name: tk.BooleanVar(value=False)
+            for name in ("manual_meeting", "manual_quiet")
+        }
         self.posture_enabled_var = tk.BooleanVar(
             value=bool(self.config.get("posture_enabled", False))
         )
-        self._augment_menu()
+        self.theme.paint(self._augment_menu(), "menu")
         if not self.profile_needs_onboarding:
             self._start_runtime_services()
 
@@ -492,13 +516,16 @@ class HealthDeskPet(CompanionPetBase):
         if self._runtime_services_started:
             return
         self._runtime_services_started = True
+        self._desktop_monitor = start_desktop_monitor()
+        if screen_guard_autostart_enabled():
+            self.root.after(1200, lambda: self.open_screen_guard(autostart=True))
         self._start_agent_listener()
         self._sync_reminder_policy()
         self.on_activity_context_updated()
         self.root.after(100, self._poll_agent_events)
         self.root.after(
             700,
-            lambda: self._request_healthdesk(
+            lambda: None if desktop_blocked() else self._request_healthdesk(
                 "请同步当前办公健康快照。",
                 show_action=True,
                 user_id="desktop-pet-startup",
@@ -564,20 +591,88 @@ class HealthDeskPet(CompanionPetBase):
         _value: Any,
         error: Exception | None,
     ) -> None:
-        if error is not None:
+        # Repeated checkpoints carry the current session and working time.
+        # Let the server re-evaluate after reconnect instead of playing a stale
+        # local bubble on top of its pending reminder.
+        if (error is not None and not self.agent_muted and not desktop_blocked()
+                and not desktop_summary()["enabled"]):
             CompanionPetBase.study_reminder(self)
+
+    def _sync_desktop_quiet(self) -> None:
+        now = time.monotonic()
+        if now < self._next_desktop_check:
+            return
+        self._next_desktop_check = now + 0.5
+        blocked = desktop_blocked()
+        if blocked == self._desktop_quiet:
+            return
+        self._desktop_quiet = blocked
+        if blocked:
+            self._dismiss_bubbles()
+            self._clear_agent_alert()
+            self.play_state("idle", 0.5)
+        else:
+            # Retry the current session, not a popup captured before the meeting.
+            self.on_activity_context_updated()
+
+    def show_bubble(self, text: str, duration_ms: int = 8000) -> None:
+        if not desktop_blocked():
+            super().show_bubble(text, duration_ms)
+
+    def _show_menu(self, event: tk.Event) -> None:
+        try:
+            prefs = get_preferences()
+            for key, flag in self._quiet_flags.items():
+                flag.set(prefs[key])
+        except (OSError, ValueError, sqlite3.Error):
+            _LOG.warning("Desktop settings unavailable")
+        super()._show_menu(event)
+
+    def _toggle_quiet_flag(self, name: str) -> None:
+        flag = self._quiet_flags[name]
+        try:
+            update_preferences(**{name: bool(flag.get())})
+        except (OSError, ValueError, sqlite3.Error):
+            flag.set(not flag.get())
+            messagebox.showerror("办公活动与勿扰", "无法保存勿扰状态，请检查本地配置。", parent=self.root)
+            return
+        self._next_desktop_check = 0.0
+        self._sync_desktop_quiet()
+
+    def _open_desktop_panel(self) -> None:
+        if self._desktop_panel is not None and self._desktop_panel.winfo_exists():
+            self._desktop_panel.deiconify()
+            self._desktop_panel.lift()
+            return
+        try:
+            self._desktop_panel = open_desktop_preferences(self.root)
+        except (OSError, ValueError, sqlite3.Error):
+            messagebox.showerror("办公活动与勿扰", "无法读取桌面活动配置。", parent=self.root)
 
     def _apply_profile(self, profile: UserProfile) -> None:
         super()._apply_profile(profile)
         self._start_runtime_services()
 
-    def _augment_menu(self) -> None:
+    def _augment_menu(self) -> tk.Menu:
         health_menu = tk.Menu(self.menu, tearoff=False)
+        for key, flag in getattr(self, "_quiet_flags", {}).items():
+            health_menu.add_checkbutton(
+                label="手动会议模式" if key == "manual_meeting" else "手动勿扰",
+                variable=flag, command=lambda name=key: self._toggle_quiet_flag(name),
+            )
+        health_menu.add_command(label="办公活动与勿扰…", command=self._open_desktop_panel)
+        health_menu.add_separator()
         health_menu.add_command(
             label="实时健康指标…", command=self.open_health_dashboard
         )
         health_menu.add_command(
             label="打开数据采集面板…", command=self.open_data_collector_panel
+        )
+        health_menu.add_command(
+            label="屏幕守护（20 秒间歇监测）…", command=self.open_screen_guard
+        )
+        health_menu.add_command(
+            label="暂停屏幕守护并恢复屏幕", command=self.pause_screen_guard
         )
         health_menu.add_command(
             label="打开用户画像…", command=self.open_profile_graph
@@ -595,7 +690,94 @@ class HealthDeskPet(CompanionPetBase):
             variable=self.agent_muted_var,
             command=self._toggle_agent_mute,
         )
+        health_menu.add_command(label="关闭本次提醒", command=self.dismiss_screen_reminder)
+        health_menu.add_command(label="今日电脑使用情况…", command=self.open_desktop_usage)
         self.menu.insert_cascade(2, label="HealthDesk 健康", menu=health_menu)
+        return health_menu
+
+    @staticmethod
+    def _write_child_command(process: subprocess.Popen[bytes] | None, command: str) -> bool:
+        if process is not None and process.poll() is None and process.stdin is not None:
+            try:
+                process.stdin.write((json.dumps({"command": command})+"\n").encode("utf-8"))
+                process.stdin.flush()
+                return True
+            except (OSError, ValueError):
+                pass
+        return False
+
+    def _send_screen_guard_command(self, command: str) -> bool:
+        return self._write_child_command(getattr(self, "screen_guard_process", None), command)
+
+    def _notify_risk(self, kind: str) -> bool:
+        """Send only the trusted category, never readings or chat content, to Qt."""
+        if kind not in RISK_KINDS:
+            return False
+        command = "notify:" + kind
+        if self._send_screen_guard_command(command):
+            return True
+        if self._write_child_command(getattr(self, "_notification_process", None), command):
+            return True
+        # A separate one-shot process does not start monitoring or take over the camera.
+        try:
+            self._notification_process = subprocess.Popen(
+                [sys.executable, str(PROJECT_ROOT / "scripts" / "run_screen_guard.py"), "--notify-only"],
+                cwd=str(PROJECT_ROOT), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, close_fds=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+            )
+        except OSError:
+            return False
+        return self._write_child_command(self._notification_process, command)
+
+    def _clear_agent_alert(self) -> None:
+        # The helper may already have forwarded the alert to an independent guard.
+        if time.monotonic() < getattr(self, "_agent_alert_until", 0.0):
+            self.dismiss_screen_reminder()
+        else:
+            # A cold Qt launch may start its own five-second timer slightly later.
+            self._write_child_command(getattr(self, "_notification_process", None), "dismiss")
+
+    def dismiss_screen_reminder(self) -> None:
+        self._agent_alert_until = 0.0
+        sent = self._write_child_command(getattr(self, "_notification_process", None), "dismiss")
+        if not self._send_screen_guard_command("dismiss") and not sent:
+            self._control_independent_guard("dismiss")
+
+    def open_screen_guard(self, *, autostart: bool = False) -> None:
+        if self._send_screen_guard_command("start" if autostart else "show"):
+            return
+        if getattr(self, "posture_worker", None) is not None:
+            self._stop_posture(persist=False)
+            self.posture_enabled_var.set(False)
+        command = [sys.executable, str(PROJECT_ROOT / "scripts" / "run_screen_guard.py"), "--managed"]
+        if autostart:
+            command.append("--start")
+        try:
+            self.screen_guard_process = subprocess.Popen(command, cwd=str(PROJECT_ROOT),
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+                close_fds=True)
+        except OSError as exc:
+            self.show_bubble(f"屏幕守护启动失败：{exc}", 6000)
+            return
+        self.show_bubble("屏幕守护已打开。首次先校准，再开始间歇监测；请关闭其他占用摄像头的采集功能。", 6500)
+
+    def pause_screen_guard(self) -> None:
+        self._agent_alert_until = 0.0
+        self._write_child_command(getattr(self, "_notification_process", None), "dismiss")
+        if not self._send_screen_guard_command("pause"):
+            self._control_independent_guard("pause")
+
+    def _control_independent_guard(self, command: str) -> None:
+        try:
+            subprocess.Popen([sys.executable, str(PROJECT_ROOT / "scripts" / "run_screen_guard.py"), "--command", command],
+                cwd=str(PROJECT_ROOT), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+                close_fds=True)
+        except OSError:
+            if command == "pause":
+                self.show_bubble("请从屏幕守护窗口或系统托盘暂停监测。", 4500)
 
     def open_profile_graph(self) -> None:
         process = getattr(self, "profile_graph_process", None)
@@ -630,6 +812,56 @@ class HealthDeskPet(CompanionPetBase):
         except OSError as exc:
             self.play_state("failed", 5)
             self.show_bubble(f"用户画像窗口启动失败：{exc}", 5200)
+
+    def open_desktop_usage(self) -> None:
+        """Reuse our own window, even while Qt is still starting up."""
+        previous = getattr(self, "desktop_usage_process", None)
+        if previous is not None:
+            # A Windows venv can return a launcher's PID. The private pipe
+            # reaches the actual UI and cannot activate an unrelated window.
+            if self._write_child_command(previous, "show"):
+                return
+            if previous.poll() is None:
+                self.show_bubble("无法唤起今日电脑使用情况，请稍后重试。", 4000)
+                return
+            self._close_desktop_usage()
+        try:
+            process = subprocess.Popen(
+                [sys.executable, "-m", "healthdesk_agent.desktop_usage_ui"],
+                cwd=str(PROJECT_ROOT),
+                env=dict(os.environ, HDA_USAGE_MANAGED="1"),
+                stdin=subprocess.PIPE,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+                close_fds=True,
+            )
+        except OSError as exc:
+            self.play_state("failed", 5)
+            self.show_bubble(f"今日电脑使用情况窗口启动失败：{exc}", 5200)
+            return
+        self.desktop_usage_process = process
+        self.root.after(1500, lambda: self._check_desktop_usage(process))
+
+    def _check_desktop_usage(self, process: subprocess.Popen[bytes]) -> None:
+        if self.desktop_usage_process is not process:
+            return
+        code = process.poll()
+        if code is None:
+            self.root.after(1500, lambda: self._check_desktop_usage(process))
+            return
+        self._close_desktop_usage()
+        if code:
+            self.play_state("failed", 5)
+            self.show_bubble("今日电脑使用情况窗口异常退出，请重新打开。", 5200)
+
+    def _close_desktop_usage(self) -> None:
+        process = getattr(self, "desktop_usage_process", None)
+        self.desktop_usage_process = None
+        if process is not None and process.stdin is not None:
+            self._write_child_command(process, "quit")
+            try:
+                process.stdin.close()
+            except (OSError, ValueError):
+                pass
 
     def open_data_collector_panel(self) -> None:
         """Launch Collector without blocking the Tk event loop.
@@ -724,9 +956,7 @@ class HealthDeskPet(CompanionPetBase):
         updated["mute_proactive"] = bool(value.get("mute_proactive", False))
         save_config(updated)
         self.config = updated
-        self.agent_muted = updated["mute_proactive"]
-        if hasattr(self, "agent_muted_var"):
-            self.agent_muted_var.set(self.agent_muted)
+        self._set_agent_muted(updated["mute_proactive"])
         self._schedule_next_reminder()
 
     def _sync_reminder_policy(self) -> None:
@@ -763,8 +993,15 @@ class HealthDeskPet(CompanionPetBase):
             daemon=True,
         ).start()
 
+    def _set_agent_muted(self, muted: bool) -> None:
+        self.agent_muted = muted
+        if hasattr(self, "agent_muted_var"):
+            self.agent_muted_var.set(muted)
+        if muted:
+            self._clear_agent_alert()
+
     def _toggle_agent_mute(self) -> None:
-        self.agent_muted = bool(self.agent_muted_var.get())
+        self._set_agent_muted(bool(self.agent_muted_var.get()))
         self.config["mute_proactive"] = self.agent_muted
         save_config(self.config)
         message = (
@@ -833,6 +1070,8 @@ class HealthDeskPet(CompanionPetBase):
         if self._exiting:
             return
         try:
+            if getattr(self, "_runtime_services_started", False):
+                self._sync_desktop_quiet()
             try:
                 self._poll_posture_events()
             except Exception:
@@ -854,13 +1093,19 @@ class HealthDeskPet(CompanionPetBase):
                     candidates.append(self.agent_actions.get_nowait())
             except queue.Empty:
                 pass
-            if candidates:
+            # Check at presentation time too: a meeting may have started
+            # while an Agent response was being generated or queued.
+            if candidates and not desktop_blocked():
                 action, force = max(candidates, key=lambda item: item[0].priority)
+                # Manual calls and messages can have identical text to a real alert.
+                # Only the additional metadata on the final proactive event authorizes it.
+                risk = not force and action.reminder_kind in RISK_KINDS and bool(action.candidate_id)
                 signature = json.dumps(
                     {
                         "message": action.message,
                         "reason": action.reason,
                         "animation": action.animation,
+                        "reminder_kind": action.reminder_kind if risk else "",
                     },
                     ensure_ascii=False,
                     sort_keys=True,
@@ -869,13 +1114,22 @@ class HealthDeskPet(CompanionPetBase):
                 duplicate = (
                     signature == self._last_agent_action_signature
                     and now - self._last_agent_action_at < 2.5
-                )
+                ) or (risk and action.candidate_id == getattr(self, "_last_risk_candidate_id", ""))
                 if not duplicate and (force or not self.agent_muted):
                     self._last_agent_action_signature = signature
                     self._last_agent_action_at = now
-                    duration = max(5.0, min(14.0, 5.0 + action.priority * 1.5))
+                    duration = POPUP_SECONDS if risk else max(5.0, min(14.0, 5.0 + action.priority * 1.5))
                     self.play_state(action.frame_state(), duration)
-                    if action.message:
+                    if risk:
+                        self._last_risk_candidate_id = action.candidate_id
+                        if self._notify_risk(action.reminder_kind):
+                            self._agent_alert_until = time.monotonic() + TINT_SECONDS
+                        else:
+                            self.show_bubble(
+                                f"{RISK_KINDS[action.reminder_kind]} · {action.message}",
+                                POPUP_SECONDS * 1000,
+                            )
+                    elif action.message:
                         self.show_bubble(action.message, int(duration * 1000))
         except Exception:
             _LOG.exception("Agent UI event polling failed")
@@ -907,40 +1161,31 @@ class HealthDeskPet(CompanionPetBase):
             self._request_health_dashboard_refresh()
             return
 
-        window = tk.Toplevel(self.root)
+        window = self.theme.make(tk.Toplevel, self.root, "window")
         self.health_panel = window
         window.title(f"{self.pet_name} · 实时健康指标")
         window.geometry("680x530")
         window.minsize(620, 500)
         window.attributes("-topmost", True)
-        window.configure(bg="#f0f9ff")
 
-        header = tk.Frame(window, bg="#0c4a6e", padx=20, pady=16)
+        header = self.theme.make(tk.Frame, window, "header", padx=20, pady=16)
         header.pack(fill="x")
-        title_group = tk.Frame(header, bg="#0c4a6e")
+        title_group = self.theme.make(tk.Frame, header, "header")
         title_group.pack(side="left", fill="x", expand=True)
-        tk.Label(
-            title_group,
+        self.theme.make(
+            tk.Label, title_group, "title",
             text="实时健康指标",
-            bg="#0c4a6e",
-            fg="white",
             font=("Microsoft YaHei UI", 16, "bold"),
         ).pack(anchor="w")
-        tk.Label(
-            title_group,
+        self.theme.make(
+            tk.Label, title_group, "subtitle",
             text="直接读取本地 Agent 特征 · 2 秒自动刷新",
-            bg="#0c4a6e",
-            fg="#bae6fd",
             font=("Microsoft YaHei UI", 9),
         ).pack(anchor="w", pady=(3, 0))
-        self.health_refresh_button = tk.Button(
-            header,
+        self.health_refresh_button = self.theme.make(
+            tk.Button, header, "refresh",
             text="立即刷新",
             command=self._request_health_dashboard_refresh,
-            bg="#0284c7",
-            fg="white",
-            activebackground="#0369a1",
-            activeforeground="white",
             relief="flat",
             cursor="hand2",
             padx=16,
@@ -949,19 +1194,17 @@ class HealthDeskPet(CompanionPetBase):
         )
         self.health_refresh_button.pack(side="right")
 
-        body = tk.Frame(window, bg="#f0f9ff", padx=18, pady=14)
+        body = self.theme.make(tk.Frame, window, "window", padx=18, pady=14)
         body.pack(fill="both", expand=True)
         self.health_status_var = tk.StringVar(value="正在读取 HealthDesk Agent…")
-        tk.Label(
-            body,
+        self.theme.make(
+            tk.Label, body, "status",
             textvariable=self.health_status_var,
-            bg="#f0f9ff",
-            fg="#075985",
             anchor="w",
             font=("Microsoft YaHei UI", 9),
         ).pack(fill="x", pady=(0, 10))
 
-        metrics = tk.Frame(body, bg="#f0f9ff")
+        metrics = self.theme.make(tk.Frame, body, "window")
         metrics.pack(fill="both", expand=True)
         metrics.columnconfigure(0, weight=1, uniform="metric")
         metrics.columnconfigure(1, weight=1, uniform="metric")
@@ -969,12 +1212,10 @@ class HealthDeskPet(CompanionPetBase):
         metrics.rowconfigure(1, weight=1)
 
         def metric_card(row: int, column: int, title: str, key: str, detail_key: str) -> None:
-            card = tk.Frame(
-                metrics,
-                bg="white",
+            card = self.theme.make(
+                tk.Frame, metrics, "card",
                 padx=16,
                 pady=13,
-                highlightbackground="#bae6fd",
                 highlightthickness=1,
             )
             card.grid(
@@ -984,29 +1225,23 @@ class HealthDeskPet(CompanionPetBase):
                 padx=(0, 6) if column == 0 else (6, 0),
                 pady=(0, 6) if row == 0 else (6, 0),
             )
-            tk.Label(
-                card,
+            self.theme.make(
+                tk.Label, card, "caption",
                 text=title,
-                bg="white",
-                fg="#475569",
                 font=("Microsoft YaHei UI", 9),
             ).pack(anchor="w")
             value_var = tk.StringVar(value="—")
             detail_var = tk.StringVar(value="等待数据")
             self.health_metric_vars[key] = value_var
             self.health_metric_vars[detail_key] = detail_var
-            tk.Label(
-                card,
+            self.theme.make(
+                tk.Label, card, "metric",
                 textvariable=value_var,
-                bg="white",
-                fg="#0c4a6e",
                 font=("Microsoft YaHei UI", 26, "bold"),
             ).pack(anchor="w", pady=(5, 2))
-            tk.Label(
-                card,
+            self.theme.make(
+                tk.Label, card, "caption",
                 textvariable=detail_var,
-                bg="white",
-                fg="#64748b",
                 justify="left",
                 wraplength=270,
                 font=("Microsoft YaHei UI", 9),
@@ -1017,29 +1252,23 @@ class HealthDeskPet(CompanionPetBase):
         metric_card(1, 0, "坐姿评分", "posture", "posture_detail")
         metric_card(1, 1, "办公环境", "environment", "environment_detail")
 
-        strip = tk.Frame(body, bg="#e8f2f8", padx=12, pady=10)
+        strip = self.theme.make(tk.Frame, body, "strip", padx=12, pady=10)
         strip.pack(fill="x", pady=(12, 0))
         self.health_metric_vars["ppg_status"] = tk.StringVar(value="Polar 状态待同步")
         self.health_metric_vars["updated_at"] = tk.StringVar(value="北京时间 --:--:--")
-        tk.Label(
-            strip,
+        self.theme.make(
+            tk.Label, strip, "strip_title",
             textvariable=self.health_metric_vars["ppg_status"],
-            bg="#e8f2f8",
-            fg="#0c4a6e",
             font=("Microsoft YaHei UI", 9, "bold"),
         ).pack(side="left")
-        tk.Label(
-            strip,
+        self.theme.make(
+            tk.Label, strip, "strip_detail",
             textvariable=self.health_metric_vars["updated_at"],
-            bg="#e8f2f8",
-            fg="#475569",
             font=("Microsoft YaHei UI", 9),
         ).pack(side="right")
-        tk.Label(
-            body,
+        self.theme.make(
+            tk.Label, body, "muted",
             text="指标来自确定性解析与本地聚合，仅用于办公健康趋势参考，不用于医疗诊断。",
-            bg="#f0f9ff",
-            fg="#64748b",
             anchor="w",
             font=("Microsoft YaHei UI", 9),
         ).pack(fill="x", pady=(10, 0))
@@ -1121,6 +1350,11 @@ class HealthDeskPet(CompanionPetBase):
 
     def _start_posture(self) -> None:
         if self._exiting:
+            return
+        guard = getattr(self, "screen_guard_process", None)
+        if guard is not None and guard.poll() is None:
+            self.posture_enabled_var.set(False)
+            self.show_bubble("请先退出屏幕守护，再开启独立坐姿预览，避免两个功能争用摄像头。", 5500)
             return
         if self.posture_worker is not None and self.posture_worker.running:
             return
@@ -1260,7 +1494,7 @@ class HealthDeskPet(CompanionPetBase):
             self.posture_panel.deiconify()
             self.posture_panel.lift()
             return
-        window = tk.Toplevel(self.root)
+        window = self.theme.make(tk.Toplevel, self.root, "window")
         self.posture_panel = window
         window.title(f"{self.pet_name} · 本地坐姿评估")
         window.geometry("720x680")
@@ -1276,9 +1510,12 @@ class HealthDeskPet(CompanionPetBase):
             text="PositionDetect 坐姿评估",
             font=("Microsoft YaHei UI", 13, "bold"),
         ).pack(side="left")
-        ttk.Button(header, text="启动", command=lambda: (self.posture_enabled_var.set(True), self._start_posture())).pack(
-            side="right", padx=(8, 0)
-        )
+        ttk.Button(
+            header,
+            text="启动",
+            style="Primary.TButton",
+            command=lambda: (self.posture_enabled_var.set(True), self._start_posture()),
+        ).pack(side="right", padx=(8, 0))
         ttk.Button(header, text="停止", command=lambda: self._stop_posture(persist=True)).pack(side="right")
         ttk.Button(header, text="重新校准", command=self._recalibrate_posture).pack(side="right", padx=(0, 8))
 
@@ -1288,10 +1525,10 @@ class HealthDeskPet(CompanionPetBase):
         ttk.Label(
             body,
             textvariable=self.posture_status_var,
-            foreground="#0c4a6e",
+            style="Status.TLabel",
             wraplength=660,
         ).pack(fill="x", pady=(0, 10))
-        summary = tk.Frame(body, bg="#f0f9ff")
+        summary = self.theme.make(tk.Frame, body, "window")
         summary.pack(fill="x", pady=(0, 10))
         summary.columnconfigure(0, weight=1, uniform="posture-summary")
         summary.columnconfigure(1, weight=1, uniform="posture-summary")
@@ -1310,12 +1547,10 @@ class HealthDeskPet(CompanionPetBase):
                 ("离屏距离", self.posture_distance_var),
             )
         ):
-            card = tk.Frame(
-                summary,
-                bg="white",
+            card = self.theme.make(
+                tk.Frame, summary, "card",
                 padx=12,
                 pady=9,
-                highlightbackground="#bae6fd",
                 highlightthickness=1,
             )
             card.grid(
@@ -1324,25 +1559,19 @@ class HealthDeskPet(CompanionPetBase):
                 sticky="ew",
                 padx=(0, 4) if column == 0 else ((4, 0) if column == 3 else (4, 4)),
             )
-            tk.Label(
-                card,
+            self.theme.make(
+                tk.Label, card, "caption",
                 text=title,
-                bg="white",
-                fg="#64748b",
                 font=("Microsoft YaHei UI", 8),
             ).pack(anchor="w")
-            tk.Label(
-                card,
+            self.theme.make(
+                tk.Label, card, "metric",
                 textvariable=variable,
-                bg="white",
-                fg="#0c4a6e",
                 font=("Microsoft YaHei UI", 13, "bold"),
             ).pack(anchor="w", pady=(3, 0))
-        self.posture_preview_label = tk.Label(
-            body,
+        self.posture_preview_label = self.theme.make(
+            tk.Label, body, "preview",
             text="本地预览（画面不保存、不上传）",
-            bg="#0f172a",
-            fg="#cbd5e1",
             font=("Microsoft YaHei UI", 11),
         )
         self.posture_preview_label.pack(fill="both", expand=True)
@@ -1353,7 +1582,7 @@ class HealthDeskPet(CompanionPetBase):
                 "双眼一致性和时间窗口门控。画面只在本机内存预览，不保存、不上传。"
             ),
             wraplength=660,
-            foreground="#475569",
+            style="Muted.TLabel",
         ).pack(fill="x", pady=(10, 0))
 
         def close_panel() -> None:
@@ -1457,44 +1686,37 @@ class HealthDeskPet(CompanionPetBase):
             self.chat_window.deiconify()
             self.chat_window.lift()
             return
-        window = tk.Toplevel(self.root)
+        window = self.theme.make(tk.Toplevel, self.root, "window")
         self.chat_window = window
         window.title(f"和{self.pet_name}聊健康与工作")
         window.geometry("520x600")
         window.minsize(440, 480)
         window.attributes("-topmost", True)
-        window.configure(bg="#f8fbfd")
         window.grid_columnconfigure(0, weight=1)
         window.grid_rowconfigure(2, weight=1)
 
-        header = tk.Frame(window, bg="#0c4a6e", padx=14, pady=10)
+        header = self.theme.make(tk.Frame, window, "header", padx=14, pady=10)
         header.grid(row=0, column=0, sticky="ew")
-        tk.Label(
-            header,
+        self.theme.make(
+            tk.Label, header, "title",
             text=f"{self.pet_name} · HealthDesk",
-            bg="#0c4a6e",
-            fg="white",
             font=("Microsoft YaHei UI", 13, "bold"),
         ).pack(side="left")
         provider = str(self.config.get("chat_provider", "healthdesk_agent"))
-        tk.Label(
-            header,
+        self.theme.make(
+            tk.Label, header, "subtitle",
             text="Agent · LLM+RAG" if provider == "healthdesk_agent" else "兼容模型",
-            bg="#0c4a6e",
-            fg="#bae6fd",
             font=("Microsoft YaHei UI", 9),
         ).pack(side="right")
 
-        quick = tk.Frame(window, bg="#f8fbfd", padx=10, pady=8)
+        quick = self.theme.make(tk.Frame, window, "window", padx=10, pady=8)
         quick.grid(row=1, column=0, sticky="ew")
 
-        mode_group = tk.Frame(quick, bg="#f8fbfd")
+        mode_group = self.theme.make(tk.Frame, quick, "window")
         mode_group.pack(side="right")
-        tk.Label(
-            mode_group,
+        self.theme.make(
+            tk.Label, mode_group, "muted",
             text="回答模式",
-            bg="#f8fbfd",
-            fg="#475569",
             font=("Microsoft YaHei UI", 9),
         ).pack(side="left", padx=(0, 5))
         self.knowledge_mode_var = tk.StringVar(
@@ -1519,80 +1741,59 @@ class HealthDeskPet(CompanionPetBase):
             ("传感器", "请检查当前传感器状态。"),
             ("坐姿", "请分析我当前的坐姿评分。"),
         ):
-            tk.Button(
-                quick,
+            self.theme.make(
+                tk.Button, quick, "secondary",
                 text=label,
                 command=lambda value=task: self._send_chat_text(value),
-                bg="#e8f2f8",
-                fg="#0c4a6e",
-                activebackground="#bae6fd",
                 relief="flat",
                 cursor="hand2",
                 padx=10,
                 pady=4,
             ).pack(side="left", padx=(0, 7))
-        tk.Button(
-            quick,
+        self.theme.make(
+            tk.Button, quick, "secondary",
             text="画像",
             command=self.open_profile_graph,
-            bg="#e8f2f8",
-            fg="#0c4a6e",
-            activebackground="#bae6fd",
             relief="flat",
             cursor="hand2",
             padx=10,
             pady=4,
         ).pack(side="left", padx=(0, 7))
 
-        self.chat_log = tk.Text(
-            window,
+        self.chat_log = self.theme.make(
+            tk.Text, window, "message",
             wrap="word",
             state="disabled",
-            bg="#ffffff",
-            fg="#243b4a",
             font=("Microsoft YaHei UI", 10),
             padx=14,
             pady=12,
             relief="flat",
         )
         self.chat_log.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 7))
-        self.chat_log.tag_configure(
-            "user", foreground="#075985", spacing1=9, spacing3=7
-        )
-        self.chat_log.tag_configure(
-            "assistant", foreground="#166534", spacing1=9, spacing3=7
-        )
-        self.chat_log.tag_configure(
-            "error", foreground="#b91c1c", spacing1=9, spacing3=7
-        )
+        for tag in ("user", "assistant", "error"):
+            self.chat_log.tag_configure(tag, spacing1=9, spacing3=7)
 
-        input_frame = tk.Frame(
-            window,
-            bg="#f8fbfd",
+        input_frame = self.theme.make(
+            tk.Frame, window, "composer",
             padx=10,
             pady=10,
-            highlightbackground="#bae6fd",
             highlightthickness=1,
         )
         input_frame.grid(row=3, column=0, sticky="ew", padx=10, pady=(0, 10))
         self.chat_status_var = tk.StringVar(value="输入消息")
-        tk.Label(
-            input_frame,
+        self.theme.make(
+            tk.Label, input_frame, "muted",
             textvariable=self.chat_status_var,
-            bg="#f8fbfd",
-            fg="#475569",
             anchor="w",
             font=("Microsoft YaHei UI", 9, "bold"),
         ).pack(fill="x", pady=(0, 6))
-        input_row = tk.Frame(input_frame, bg="#f8fbfd")
+        input_row = self.theme.make(tk.Frame, input_frame, "window")
         input_row.pack(fill="x")
-        self.chat_entry = tk.Entry(
-            input_row,
+        self.chat_entry = self.theme.make(
+            tk.Entry, input_row, "entry",
             font=("Microsoft YaHei UI", 10),
             relief="solid",
             bd=1,
-            highlightbackground="#cbd5e1",
-            highlightcolor="#0284c7",
             highlightthickness=1,
         )
         self.chat_entry.pack(side="left", fill="x", expand=True, padx=(0, 8), ipady=7)
@@ -1602,14 +1803,10 @@ class HealthDeskPet(CompanionPetBase):
             return "break"
 
         self.chat_entry.bind("<Return>", submit_chat)
-        self.chat_send = tk.Button(
-            input_row,
+        self.chat_send = self.theme.make(
+            tk.Button, input_row, "primary",
             text="发送",
             command=self.send_chat,
-            bg="#0284c7",
-            fg="white",
-            activebackground="#0369a1",
-            activeforeground="white",
             relief="flat",
             cursor="hand2",
             padx=18,
@@ -1648,7 +1845,7 @@ class HealthDeskPet(CompanionPetBase):
         self.chat_entry.configure(state="disabled")
         self.chat_send.configure(state="disabled")
         if self.chat_status_var is not None:
-            self.chat_status_var.set("小加正在思考…")
+            self.chat_status_var.set(f"{self.pet_name}正在思考…")
         self._append_chat("user", text)
         self.messages.append({"role": "user", "content": text})
         self._trim_messages()
@@ -1721,7 +1918,7 @@ class HealthDeskPet(CompanionPetBase):
             self._enable_chat_input()
 
     def open_settings(self) -> None:
-        window = tk.Toplevel(self.root)
+        window = self.theme.make(tk.Toplevel, self.root, "window")
         window.title(f"{self.pet_name} HealthDesk 设置")
         window.geometry("660x650")
         window.minsize(600, 580)
@@ -1737,13 +1934,13 @@ class HealthDeskPet(CompanionPetBase):
         ttk.Label(
             shell,
             text="按场景分组；本地健康知识库已接入，久坐/饮水传感器暂不在本版中。",
-            foreground="#475569",
+            style="Muted.TLabel",
         ).pack(anchor="w", pady=(2, 12))
         settings_status_var = tk.StringVar(value="正在读取 Agent 阈值…")
         ttk.Label(
             shell,
             textvariable=settings_status_var,
-            foreground="#0369a1",
+            style="Status.TLabel",
         ).pack(anchor="w", pady=(0, 8))
         notebook = ttk.Notebook(shell)
         notebook.pack(fill="both", expand=True)
@@ -1778,7 +1975,7 @@ class HealthDeskPet(CompanionPetBase):
                 ttk.Label(
                     parent,
                     text=helper,
-                    foreground="#64748b",
+                    style="Muted.TLabel",
                     wraplength=360,
                 ).grid(row=row + 1, column=1, sticky="w", padx=(16, 0), pady=(0, 6))
             return field
@@ -1816,7 +2013,7 @@ class HealthDeskPet(CompanionPetBase):
         ttk.Label(
             base_tab,
             text=f"隐身后仅保留屏幕边缘的细条热区；提醒出现时会自动唤醒{self.pet_name}。",
-            foreground="#475569",
+            style="Muted.TLabel",
             wraplength=500,
         ).grid(row=8, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
@@ -1833,7 +2030,7 @@ class HealthDeskPet(CompanionPetBase):
         ttk.Label(
             environment_tab,
             text=f"超出舒适区时，{self.pet_name}只给出办公环境调整建议，不进行疾病判断。",
-            foreground="#475569",
+            style="Muted.TLabel",
             wraplength=500,
         ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(18, 0))
 
@@ -1881,7 +2078,7 @@ class HealthDeskPet(CompanionPetBase):
                 "请在数据采集面板中启动或重新校准；程序只向 Agent 推送评分、"
                 "距离、角度和质量，画面不落盘、不上传。"
             ),
-            foreground="#475569",
+            style="Muted.TLabel",
             wraplength=500,
         ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(12, 0))
 
@@ -1903,7 +2100,7 @@ class HealthDeskPet(CompanionPetBase):
                 "请在启动 Agent 前设置 HDA_LLM_* 或 DEEPSEEK_API_KEY；密钥不会写入配置文件。"
                 "openai_compatible 是绕过本地 RAG 的直连调试模式。"
             ),
-            foreground="#475569",
+            style="Muted.TLabel",
             wraplength=500,
         ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(16, 0))
 
@@ -1997,8 +2194,7 @@ class HealthDeskPet(CompanionPetBase):
             self.client.update_config(updated)
             self.agent_client = LocalAgentClient(updated["agent_api_url"])
             self._restart_agent_listener()
-            self.agent_muted = bool(mute_var.get())
-            self.agent_muted_var.set(mute_var.get())
+            self._set_agent_muted(bool(mute_var.get()))
             self.apply_auto_hide_preferences()
             if self.activity_mode == "work":
                 self._schedule_next_reminder()
@@ -2055,7 +2251,9 @@ class HealthDeskPet(CompanionPetBase):
         footer = ttk.Frame(shell)
         footer.pack(fill="x", pady=(14, 0))
         ttk.Button(footer, text="取消", command=window.destroy).pack(side="right")
-        ttk.Button(footer, text="保存设置", command=apply_settings).pack(side="right", padx=(0, 8))
+        ttk.Button(footer, text="保存设置", style="Primary.TButton", command=apply_settings).pack(
+            side="right", padx=(0, 8)
+        )
 
     def _animate(self) -> None:
         if bool(getattr(self, "config", {}).get("reduced_motion", False)):
@@ -2068,14 +2266,25 @@ class HealthDeskPet(CompanionPetBase):
 
     def exit_app(self) -> None:
         self.agent_stop_event.set()
+        self._clear_agent_alert()
+        if self._desktop_monitor is not None:
+            self._desktop_monitor.stop()
+        self._send_screen_guard_command("quit")
+        for guard in (getattr(self, "screen_guard_process", None), getattr(self, "_notification_process", None)):
+            if guard is not None and guard.stdin is not None:
+                try:
+                    guard.stdin.close()
+                except (OSError, ValueError):
+                    pass
         self._stop_posture(persist=False)
+        self._close_desktop_usage()
         graph_process = getattr(self, "profile_graph_process", None)
         if graph_process is not None and graph_process.poll() is None:
             graph_process.terminate()
         super().exit_app()
 
 
-def main() -> None:
+def main(*, show_usage: bool = False) -> None:
     if not _acquire_desktop_pet_instance():
         pet_name = load_active_profile().pet_name
         if os.name == "nt":
@@ -2088,7 +2297,12 @@ def main() -> None:
         return
     api_url = os.getenv("HEALTHDESK_AGENT_API")
     try:
-        HealthDeskPet(api_url).run()
+        pet = HealthDeskPet(api_url)
+        if show_usage and not pet.profile_needs_onboarding:
+            # Make the pet easy to find on this launch without changing the user's preferences.
+            pet.wake_pet(hold_ms=120_000, immediate=True)
+            pet.root.after_idle(pet.open_desktop_usage)
+        pet.run()
     except (tk.TclError, RuntimeError) as exc:
         print(f"{load_active_profile().pet_name} HealthDesk 桌宠启动失败：{exc}")
 

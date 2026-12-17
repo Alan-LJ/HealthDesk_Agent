@@ -15,9 +15,11 @@ from typing import Any
 from .pet_environment import read_environment_variable
 
 
-PROFILE_VERSION = 1
+PROFILE_VERSION = 2
 PROMPT_VERSION = "persona-mvp-v1"
-DEFAULT_PET_NAME = "小灵"
+DEFAULT_PET_NAME = "小加"
+_V1_DEFAULT_NAME = "小灵"
+_BUILTIN_NAMES = re.compile("|".join(map(re.escape, (DEFAULT_PET_NAME, _V1_DEFAULT_NAME))))
 DEFAULT_STYLE_DESCRIPTION = "温柔、亲近、略带俏皮，回复简短自然，不说教。"
 
 
@@ -81,8 +83,17 @@ class UserProfile:
         greeting = str(value.get("sample_greeting") or f"你好，我是{name}。").strip()[:160]
         if not rewritten or not persona:
             raise ValueError("用户资料缺少人格风格")
+        # Migrate the v1 default in memory. Do not rewrite a user's saved profile on load.
+        version = int(value.get("profile_version", 1))
+        if version == 1:
+            if name == _V1_DEFAULT_NAME:
+                name = DEFAULT_PET_NAME
+                rewritten = rewritten.replace(_V1_DEFAULT_NAME, name)
+                persona = persona.replace(_V1_DEFAULT_NAME, name)
+                greeting = greeting.replace(_V1_DEFAULT_NAME, name)
+            version = PROFILE_VERSION
         return cls(
-            profile_version=int(value.get("profile_version", PROFILE_VERSION)),
+            profile_version=version,
             prompt_version=str(value.get("prompt_version") or PROMPT_VERSION),
             pet_name=name,
             style_description=description,
@@ -114,9 +125,10 @@ def compile_system_prompt(profile: UserProfile) -> str:
 
 
 def personalize_text(value: str, pet_name: str) -> str:
-    """Replace the legacy default character name in deterministic copy."""
+    """Personalize both current copy and reminders from a previous installation."""
 
-    return str(value).replace(DEFAULT_PET_NAME, normalize_pet_name(pet_name))
+    name = normalize_pet_name(pet_name)
+    return _BUILTIN_NAMES.sub(lambda _: name, str(value))
 
 
 def default_profile(*, note: str = "内置默认资料") -> UserProfile:

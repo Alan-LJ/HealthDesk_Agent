@@ -17,11 +17,13 @@ from typing import TYPE_CHECKING, Any, Callable, Literal
 
 from pydantic import Field
 
+from .desktop_context import desktop_summary, activity_history
 from .environment_policy import describe_environment_freshness
 from .fusion import WellnessForecastService
 from .health_summary import HealthSummaryQuery, HealthSummaryService
 from .intent import analysis_task_type, parse_intent
 from .repository import AgentRepository
+from .user_profile import DEFAULT_PET_NAME
 from .profile_graph import ProfileGraphProjector, ProfileGraphQueryService
 from .schemas import (
     IntentBundle,
@@ -40,6 +42,10 @@ if TYPE_CHECKING:
 
 class NoToolArguments(StrictModel):
     pass
+
+
+class DesktopHistoryArguments(StrictModel):
+    days: int = Field(default=1, ge=1, le=7)
 
 
 class WellnessForecastArguments(StrictModel):
@@ -415,6 +421,17 @@ class HealthDeskTools:
         self.registry = registry or ToolRegistry()
         self._registration_disposers: list[Callable[[], None]] = []
         defaults = {
+            "get_desktop_context": ToolDefinition(
+                "get_desktop_context",
+                "按需查询本机前台类别、持续时间、近5分钟切换次数、独立会议状态和是否允许打扰。切换次数不代表分心或疲劳。",
+                self.get_desktop_context,
+            ),
+            "get_desktop_activity_summary": ToolDefinition(
+                "get_desktop_activity_summary",
+                "查询含今天在内的1至7个自然日的本机分类活跃时长及会议时长。会议与前台可重叠，不能相加。无窗口或网页内容。",
+                self.get_desktop_activity_summary,
+                DesktopHistoryArguments,
+            ),
             "get_health_snapshot": ToolDefinition(
                 "get_health_snapshot",
                 "获取最新的 Polar 派生生命体征、环境温湿度、本地坐姿、离屏距离和用户声明的活动上下文。",
@@ -481,7 +498,7 @@ class HealthDeskTools:
             ),
             "analyze_current_health": ToolDefinition(
                 "analyze_current_health",
-                "基于本地阈值汇总当前办公健康状态，并生成安全的小灵动作。",
+                f"基于本地阈值汇总当前办公健康状态，并为{DEFAULT_PET_NAME}生成安全的动作。",
                 self.analyze_current_health,
                 CurrentHealthArguments,
             ),
@@ -551,6 +568,12 @@ class HealthDeskTools:
 
         while self._registration_disposers:
             self._registration_disposers.pop()()
+
+    def get_desktop_context(self):
+        return desktop_summary(self.repository)
+
+    def get_desktop_activity_summary(self, days: int = 1):
+        return activity_history(self.repository, days)
 
     def query_profile_graph(
         self,
@@ -1130,7 +1153,7 @@ class HealthDeskTools:
             if not posture:
                 risk_tags.append("posture_unavailable")
                 summary_parts.append("本地坐姿评估尚未启用")
-                recommendations.append("可在小灵右键菜单中启动坐姿评估并完成正坐姿校准。")
+                recommendations.append(f"可在{DEFAULT_PET_NAME}右键菜单中启动坐姿评估并完成正坐姿校准。")
             elif posture["stale"]:
                 risk_tags.append("posture_stale")
                 summary_parts.append(f"坐姿评估已 {posture['age_seconds']:.0f} 秒未更新")
@@ -1215,7 +1238,7 @@ class HealthDeskTools:
         if not summary_parts:
             summary_parts.append("当前没有足够的数据可供分析")
         if not recommendations:
-            recommendations.append("继续保持现在的节奏；小灵会在状态变化时再提醒你。")
+            recommendations.append(f"继续保持现在的节奏。{DEFAULT_PET_NAME}会在状态变化时再提醒你。")
             emotion, animation = "happy", "wave"
 
         unique_risks = list(dict.fromkeys(risk_tags))

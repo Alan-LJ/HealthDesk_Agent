@@ -19,6 +19,7 @@ SensorKind = Literal[
 ]
 ActivityState = Literal["work", "rest", "exercise", "meal"]
 AgentIntent = Literal[
+    "desktop_activity",
     "general_chat",
     "personal_context",
     "external_search",
@@ -1087,6 +1088,7 @@ class MemoryBackfillCommitResult(StrictModel):
 
 class AgentFinalOutput(StrictModel):
     task_type: Literal[
+        "desktop_activity",
         "general_chat",
         "personal_context",
         "health_snapshot",

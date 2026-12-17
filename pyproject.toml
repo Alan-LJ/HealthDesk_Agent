@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "healthdesk-agent"
 version = "0.7.0"
-description = "Office-health Agent MVP with Polar, BLE environment, posture, local RAG and Xiao Ling"
+description = "Office-health Agent MVP with Polar, BLE environment, posture, local RAG and Xiao Jia"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -55,7 +55,12 @@ include = ["local_collector*", "healthdesk_agent*"]
 [tool.setuptools.package-data]
 healthdesk_agent = [
   "assets/ATTRIBUTION.md",
+  "assets/LICENSE-MediaPipe.txt",
   "assets/pet_config.example.json",
+  "assets/ui_palettes.json",
+  "assets/ui_theme.css",
+  "assets/ui_theme.js",
+  "assets/ui_schedule.js",
   "assets/mcp_servers.example.json",
   "assets/frames/**/*.png",
   "models/pose_landmarker_lite.task",

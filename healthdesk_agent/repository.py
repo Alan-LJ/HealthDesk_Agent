@@ -20,6 +20,7 @@ from .schemas import (
     FeatureEnvelope,
     MemoryDecisionOutcome,
     NormalizedMemorySignal,
+    ReminderCandidate,
     ReminderPolicy,
     RiskForecast,
     UserFeedback,
@@ -427,6 +428,8 @@ class AgentRepository:
             self._connection.executescript(SCHEMA)
             self._migrate_schema()
             self._connection.commit()
+            self.reminders_pending = threading.Event()
+            self._sync_reminder_signal()
 
     def _migrate_schema(self) -> None:
         """Apply additive migrations needed by databases created by older releases."""
@@ -2829,6 +2832,16 @@ class AgentRepository:
                     now,
                 ),
             )
+            if not cursor.rowcount and effect_type == "proactive_notification":
+                # Only an explicitly withheld, never published notification may be retried.
+                cursor = self._connection.execute(
+                    """UPDATE agent_effects
+                       SET trace_id=?, payload_json=?, created_at=?, completed_at=NULL,
+                           status='reserved', result_json='{}'
+                       WHERE idempotency_key=? AND candidate_id=? AND status='blocked'
+                         AND effect_type='proactive_notification'""",
+                    (trace_id, json.dumps(payload), now, idempotency_key, candidate_id),
+                )
             self._connection.commit()
         return cursor.rowcount == 1
 
@@ -2919,7 +2932,71 @@ class AgentRepository:
                 ),
             )
             self._connection.commit()
+            if action == "defer" and decision_status == "pending":
+                self.reminders_pending.set()
         return decision_id
+
+    def _sync_reminder_signal(self) -> None:
+        """Called under _lock so a late clear cannot hide a concurrent enqueue."""
+        pending = self._connection.execute(
+            "SELECT 1 FROM reminder_decisions WHERE status='pending' AND action='defer' LIMIT 1"
+        ).fetchone()
+        if pending:
+            self.reminders_pending.set()
+        else:
+            self.reminders_pending.clear()
+
+    def has_reminder_action(self, trace_id: str, candidate_id: str, action: str) -> bool:
+        with self._lock:
+            return self._connection.execute(
+                """SELECT 1 FROM reminder_decisions
+                   WHERE candidate_id=? AND trace_id=? AND action=? LIMIT 1""",
+                (candidate_id, trace_id, action),
+            ).fetchone() is not None
+
+    def defer_desktop_need(self, candidate: ReminderCandidate) -> str:
+        """Keep one outstanding reason per user/kind, independently of a popup's expiry."""
+        trace = f"desktop_recheck:{candidate.cooldown_key}"
+        payload = {"candidate": candidate.model_dump(mode="json")}
+        current = datetime.now(timezone.utc)
+        with self._lock:
+            row = self._connection.execute(
+                """SELECT decision_id, candidate_id, payload_json FROM reminder_decisions
+                   WHERE trace_id=? AND action='defer' AND status='pending' LIMIT 1""",
+                (trace,),
+            ).fetchone()
+            if row is None:
+                return self.save_reminder_decision(
+                    candidate.candidate_id, trace, "defer", rationale="desktop_recheck",
+                    defer_until=current, payload=payload,
+                )
+            if row["candidate_id"] != candidate.candidate_id:
+                prior = ReminderCandidate.model_validate(json.loads(row["payload_json"])["candidate"])
+                if candidate.observed_at >= prior.observed_at:
+                    self._connection.execute(
+                        """UPDATE reminder_decisions SET candidate_id=?, payload_json=?, updated_at=?
+                           WHERE decision_id=? AND status='pending'""",
+                        (candidate.candidate_id, json.dumps(payload), current.isoformat(), row["decision_id"]),
+                    )
+                    self._connection.commit()
+            return row["decision_id"]
+
+    def withhold_notification(self, trace_id: str, idempotency_key: str, decision_id: str) -> None:
+        """A protected activity began between authorization and delivery to the SSE broker."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._connection:
+            result = self._connection.execute(
+                """UPDATE agent_effects SET status='blocked', result_json='{}'
+                   WHERE trace_id=? AND idempotency_key=? AND effect_type='proactive_notification'
+                     AND status='completed'""",
+                (trace_id, idempotency_key),
+            )
+            if result.rowcount:
+                self._connection.execute(
+                    """UPDATE reminder_decisions SET status='cancelled', updated_at=?
+                       WHERE trace_id=? AND decision_id=? AND action='notify_now'""",
+                    (now, trace_id, decision_id),
+                )
 
     def due_reminder_decisions(
         self,
@@ -2976,6 +3053,7 @@ class AgentRepository:
                 (status, datetime.now(timezone.utc).isoformat(), decision_id),
             )
             self._connection.commit()
+            self._sync_reminder_signal()
         return cursor.rowcount == 1
 
     def count(self, table: str) -> int:

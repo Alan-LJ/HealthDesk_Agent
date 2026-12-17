@@ -8,6 +8,8 @@ import socket
 import threading
 from typing import Any
 
+from healthdesk_agent.web_theme import apply_theme, theme_markup
+
 from ..storage.db import SQLiteStorage
 from ..storage.file_store import LocalFileStore
 from .base import BaseTransport
@@ -25,6 +27,14 @@ input{display:block;margin:22px 0;width:100%} small{color:#667085}
 <form action="/upload" method="post" enctype="multipart/form-data">
 <input type="file" name="file" required><button type="submit">上传文件</button></form>
 <p><small>请仅在可信的家庭或办公局域网中启用服务。</small></p></div></body></html>"""
+
+
+UPLOAD_PAGE = apply_theme(UPLOAD_PAGE, "upload")
+_RESULT_HEAD = (
+    '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+    '<meta name="viewport" content="width=device-width,initial-scale=1">'
+    '<title>HealthDesk 文件上传</title>' + theme_markup("upload") + '<body>'
+)
 
 
 def local_ip() -> str:
@@ -81,10 +91,11 @@ class HttpUploadTransport(BaseTransport):
                 transport.events.emit("file", record)
                 transport._status("received", f"HTTP 上传成功：{record.filename}")
                 safe_name = html.escape(record.filename)
-                return f"<meta charset='utf-8'><h2>上传成功</h2><p>{safe_name}</p><a href='/'>继续上传</a>"
+                return _RESULT_HEAD + f"<h2>上传成功</h2><p>{safe_name}</p><a href='/'>继续上传</a></body></html>"
             except Exception as exc:
                 transport._error(f"HTTP 文件入库失败：{exc}", exc)
-                return HTMLResponse(f"<meta charset='utf-8'><h2>上传失败</h2><p>{html.escape(str(exc))}</p>", status_code=500)
+                message = _RESULT_HEAD + f"<h2>上传失败</h2><p>{html.escape(str(exc))}</p></body></html>"
+                return HTMLResponse(message, status_code=500)
             finally:
                 await file.close()
 

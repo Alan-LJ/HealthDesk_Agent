@@ -20,6 +20,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+if __package__:
+    from .face_range import DistanceEstimate, FaceRangeCalibration, ScreenGeometry, iris_agreement, observe_face_geometry
+else:
+    from face_range import DistanceEstimate, FaceRangeCalibration, ScreenGeometry, iris_agreement, observe_face_geometry
+
 
 APP_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = APP_DIR.parent
@@ -133,6 +138,8 @@ class ScreenDistanceReading:
     confidence: float
     sample_count: int
     too_close: bool
+    method: str = "iris"
+    iris_agrees: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +189,7 @@ class CalibrationData:
     head_scale_ratio: float = 0.0
     mode: str = SCORING_MODE
     screen_distance: ScreenDistanceCalibration | None = None
+    face_range: FaceRangeCalibration | None = None
 
     @property
     def head_angle(self) -> float:
@@ -216,12 +224,18 @@ class CalibrationData:
                 head_scale_ratio=float(value["head_scale_ratio"]),
                 mode=SCORING_MODE,
                 screen_distance=distance_calibration,
+                face_range=FaceRangeCalibration.from_mapping(value.get("face_range")),
             )
         except (KeyError, TypeError, ValueError):
             return None
 
     def to_mapping(self) -> dict[str, Any]:
-        return asdict(self)
+        value = asdict(self)
+        if self.face_range is None:
+            value.pop("face_range")
+        elif self.face_range.screen is None:
+            value["face_range"].pop("screen")
+        return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -461,6 +475,20 @@ def evaluate_face_distance_observation(
     )
 
 
+def iris_frame_estimate(calibration, observation, frame_width, frame_height):
+    if calibration is None or not observation.usable or observation.iris_diameter_px is None:
+        return None
+    reference_aspect = calibration.frame_width / calibration.frame_height
+    current_aspect = frame_width / max(1, frame_height)
+    if abs(current_aspect - reference_aspect) / reference_aspect > 0.03:
+        return None
+    diameter = calibration.iris_diameter_px * frame_width / calibration.frame_width
+    raw_distance = calibration.reference_distance_cm * diameter / observation.iris_diameter_px
+    if not 15.0 <= raw_distance <= 200.0:
+        return None
+    return DistanceEstimate(raw_distance, observation.confidence, "iris")
+
+
 class ScreenDistanceEstimator:
     """One-point iris ranging with quality gates and a short median window."""
 
@@ -490,36 +518,29 @@ class ScreenDistanceEstimator:
         frame_height: int,
     ) -> ScreenDistanceReading | None:
         calibration = self.calibration
-        if (
-            calibration is None
-            or not observation.usable
-            or observation.iris_diameter_px is None
-            or not math.isfinite(timestamp)
-        ):
-            return None
-        reference_aspect = calibration.frame_width / calibration.frame_height
-        current_aspect = frame_width / max(1, frame_height)
-        if abs(current_aspect - reference_aspect) / reference_aspect > 0.03:
-            self.samples.clear()
-            return None
-        resolution_scale = frame_width / calibration.frame_width
-        calibrated_diameter = calibration.iris_diameter_px * resolution_scale
-        raw_distance = (
-            calibration.reference_distance_cm
-            * calibrated_diameter
-            / observation.iris_diameter_px
-        )
-        if not 15.0 <= raw_distance <= 200.0:
-            return None
+        if calibration is not None and observation.usable:
+            reference_aspect = calibration.frame_width / calibration.frame_height
+            current_aspect = frame_width / max(1, frame_height)
+            if abs(current_aspect - reference_aspect) / reference_aspect > .03:
+                self.samples.clear()
+        estimate = iris_frame_estimate(calibration, observation, frame_width, frame_height)
+        return self.add_estimate(estimate, timestamp) if estimate is not None else None
 
+    def add_estimate(self, estimate: DistanceEstimate | None, timestamp: float, *, iris_agrees=None):
+        if not math.isfinite(timestamp):
+            return None
         while self.samples and timestamp - self.samples[0][0] > self.window_seconds:
             self.samples.popleft()
+        if estimate is None:
+            self.samples.clear()
+            return None
+        raw_distance = estimate.cm
         if self.samples:
             recent_median = statistics.median(sample[1] for sample in self.samples)
             jump_limit = max(15.0, recent_median * 0.35)
             if abs(raw_distance - recent_median) > jump_limit:
                 return None
-        self.samples.append((timestamp, raw_distance, observation.confidence))
+        self.samples.append((timestamp, raw_distance, estimate.quality))
         if len(self.samples) < self.minimum_samples:
             return None
 
@@ -537,6 +558,8 @@ class ScreenDistanceEstimator:
             confidence=confidence,
             sample_count=len(self.samples),
             too_close=distance < self.too_close_threshold_cm,
+            method=estimate.method,
+            iris_agrees=iris_agrees,
         )
 
 
@@ -742,6 +765,8 @@ class PostureMonitorConfig:
     face_model_path: Path = DEFAULT_FACE_MODEL_PATH
     screen_distance_reference_cm: float = 60.0
     screen_distance_attention_cm: float = 50.0
+    face_geometry_ranging: bool = False
+    screen_geometry: ScreenGeometry | None = None
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "PostureMonitorConfig":
@@ -917,10 +942,16 @@ class PostureSnapshot:
                     else None
                 ),
                 "screen_distance_hint": (
-                    observation.hint if observation is not None else "等待人脸虹膜测距。"
+                    observation.hint if observation is not None else "等待有效的人脸测距观测。"
                 ),
             }
         )
+        if reading is not None and reading.method in ("face_geometry", "face_geometry_d3"):
+            payload["screen_distance_method"] = reading.method
+            if reading.method == "face_geometry":
+                payload["screen_distance_iris_agrees"] = reading.iris_agrees
+            else:
+                payload["screen_distance_hint"] = "D3 · 四眼角中心到屏幕平面的垂距估计"
         return payload
 
 
@@ -1162,6 +1193,8 @@ class CameraPostureWorker:
         reference_distance_cm: float = 60.0,
         frame_width: int = 640,
         frame_height: int = 480,
+        geometry_samples=(),
+        screen_geometry: ScreenGeometry | None = None,
     ) -> CalibrationData:
         usable_diameters = [
             sample.iris_diameter_px
@@ -1170,7 +1203,7 @@ class CameraPostureWorker:
         ]
         required_face_samples = max(5, math.ceil(len(samples) * 0.6))
         distance_calibration = None
-        if len(usable_diameters) >= required_face_samples:
+        if screen_geometry is None and len(usable_diameters) >= required_face_samples:
             distance_calibration = ScreenDistanceCalibration(
                 reference_distance_cm=reference_distance_cm,
                 iris_diameter_px=statistics.median(usable_diameters),
@@ -1186,6 +1219,10 @@ class CameraPostureWorker:
             statistics.median(sample.head_scale_ratio for sample in samples),
             SCORING_MODE,
             distance_calibration,
+            FaceRangeCalibration.fit(
+                geometry_samples, reference_distance_cm, frame_width, frame_height,
+                minimum_samples=required_face_samples, screen=screen_geometry,
+            ),
         )
 
     @staticmethod
@@ -1267,7 +1304,7 @@ class CameraPostureWorker:
                 )
             if not self.config.face_model_path.exists():
                 raise RuntimeError(
-                    "缺少 face_landmarker.task，无法进行双眼虹膜离屏测距。"
+                    "缺少 face_landmarker.task，无法提取面部测距关键点。"
                 )
             capture, first_frame, camera_selection = _open_usable_camera(
                 cv2,
@@ -1302,7 +1339,7 @@ class CameraPostureWorker:
                 min_face_detection_confidence=0.5,
                 min_face_presence_confidence=0.5,
                 min_tracking_confidence=0.5,
-                output_facial_transformation_matrixes=True,
+                output_facial_transformation_matrixes=self.config.screen_geometry is None,
             )
             face_landmarker = mp.tasks.vision.FaceLandmarker.create_from_options(
                 face_options
@@ -1319,6 +1356,15 @@ class CameraPostureWorker:
             )
             calibration_samples: list[PostureAngles] = []
             face_calibration_samples: list[FaceDistanceObservation] = []
+            geometry_samples = []
+            use_geometry = self.config.face_geometry_ranging or self.config.screen_geometry is not None
+            geometry_calibration = scorer.baseline.face_range if use_geometry and scorer.baseline else None
+            screen = self.config.screen_geometry
+            if geometry_calibration is not None and geometry_calibration.screen != screen:
+                raise ValueError("屏幕几何参数与个人基线不一致，请重新校准。")
+            if screen is not None and (not use_geometry or screen.camera_index != active_camera_index):
+                raise ValueError("D3 需要使用标定时的摄像头和人脸几何测距。")
+            distance_calibrated = bool(geometry_calibration if use_geometry else distance_estimator.calibration)
             started_at = time.monotonic()
             last_timestamp_ms = -1
             last_no_pose_emit = 0.0
@@ -1333,9 +1379,7 @@ class CameraPostureWorker:
                 0.0,
                 observed_at=datetime.now(timezone.utc).isoformat(),
                 calibration_sample_target=self.config.calibration_samples,
-                screen_distance_calibrated=bool(
-                    scorer.baseline and scorer.baseline.screen_distance
-                ),
+                screen_distance_calibrated=distance_calibrated,
                 screen_distance_attention_cm=self.config.screen_distance_attention_cm,
             )
             self._emit(
@@ -1352,8 +1396,8 @@ class CameraPostureWorker:
                     f"{camera_selection.frame_width}×{camera_selection.frame_height}），"
                     "已加载个人正坐姿基线"
                     + (
-                        "和虹膜距离基线。"
-                        if scorer.baseline.screen_distance is not None
+                        ("和人脸几何距离基线。" if use_geometry else "和虹膜距离基线。")
+                        if distance_calibrated
                         else "；离屏距离尚未校准，请点击重新校准。"
                     )
                 ),
@@ -1396,6 +1440,7 @@ class CameraPostureWorker:
                             self.config.frame_height,
                         )
                         self._capture = capture
+                        distance_estimator.samples.clear()
                         active_camera_index = camera_selection.index
                         self._camera_description = (
                             f"设备 {active_camera_index} · {camera_selection.backend_name} · "
@@ -1416,6 +1461,9 @@ class CameraPostureWorker:
                     scorer.baseline = None
                     calibration_samples.clear()
                     face_calibration_samples.clear()
+                    geometry_samples.clear()
+                    geometry_calibration = None
+                    distance_calibrated = False
                     distance_estimator.set_calibration(None)
                     evaluation.reset()
                     alert_gate.reset()
@@ -1438,23 +1486,27 @@ class CameraPostureWorker:
                     if face_result.face_landmarks
                     else None
                 )
-                face_matrix = (
-                    face_result.facial_transformation_matrixes[0]
-                    if face_result.facial_transformation_matrixes
-                    else None
-                )
-                face_observation = evaluate_face_distance_observation(
-                    face_landmarks,
-                    face_matrix,
-                    frame.shape[1],
-                    frame.shape[0],
-                )
-                screen_distance = distance_estimator.add(
-                    face_observation,
-                    loop_started,
-                    frame.shape[1],
-                    frame.shape[0],
-                )
+                height, width = frame.shape[:2]
+                face_observation = None
+                if screen is None:
+                    matrices = face_result.facial_transformation_matrixes
+                    face_observation = evaluate_face_distance_observation(
+                        face_landmarks, matrices[0] if matrices else None, width, height
+                    )
+                if screen is not None and active_camera_index != screen.camera_index:
+                    raise ValueError("D3 采集设备已改变，请重新标定。")
+                geometry = (observe_face_geometry(cv2, face_landmarks, width, height, screen=screen)
+                            if use_geometry else None)
+                if use_geometry:
+                    primary = geometry_calibration.estimate(geometry) if geometry_calibration else None
+                    # Never use or cross-check a camera-range estimate as screen-normal distance.
+                    agreement = None
+                    if screen is None:
+                        iris = iris_frame_estimate(distance_estimator.calibration, face_observation, width, height)
+                        agreement = iris_agreement(primary, iris)
+                    screen_distance = distance_estimator.add_estimate(primary, loop_started, iris_agrees=agreement)
+                else:
+                    screen_distance = distance_estimator.add(face_observation, loop_started, width, height)
 
                 if landmarks is None or not landmark_quality.usable:
                     # A webcam commonly loses one landmark for a frame or two.
@@ -1483,9 +1535,7 @@ class CameraPostureWorker:
                             quality_hint=landmark_quality.hint,
                             face_observation=face_observation,
                             screen_distance=screen_distance,
-                            screen_distance_calibrated=bool(
-                                scorer.baseline and scorer.baseline.screen_distance
-                            ),
+                            screen_distance_calibrated=distance_calibrated,
                             screen_distance_attention_cm=self.config.screen_distance_attention_cm,
                         )
                         self._emit_observation(frame, latest_snapshot, loop_started)
@@ -1500,8 +1550,10 @@ class CameraPostureWorker:
                     )
                     if scorer.baseline is None:
                         calibration_samples.append(angles)
-                        if face_observation.usable:
+                        if face_observation is not None and face_observation.usable:
                             face_calibration_samples.append(face_observation)
+                        if geometry is not None:
+                            geometry_samples.append(geometry)
                         latest_snapshot = PostureSnapshot(
                             active_camera_index,
                             True,
@@ -1514,7 +1566,8 @@ class CameraPostureWorker:
                             calibration_sample_count=len(calibration_samples),
                             calibration_sample_target=self.config.calibration_samples,
                             quality_hint=(
-                                f"{landmark_quality.hint} {face_observation.hint}"
+                                f"{landmark_quality.hint} "
+                                + (face_observation.hint if face_observation else "保持参考垂距，正在采集 D3 基线。")
                             ),
                             face_observation=face_observation,
                             screen_distance=screen_distance,
@@ -1529,13 +1582,18 @@ class CameraPostureWorker:
                                 self.config.screen_distance_reference_cm,
                                 frame.shape[1],
                                 frame.shape[0],
+                                geometry_samples,
+                                screen_geometry=screen,
                             )
                             scorer.set_baseline(baseline)
                             distance_estimator.set_calibration(
                                 baseline.screen_distance
                             )
+                            geometry_calibration = baseline.face_range
+                            distance_calibrated = bool(geometry_calibration if use_geometry else baseline.screen_distance)
                             calibration_samples.clear()
                             face_calibration_samples.clear()
+                            geometry_samples.clear()
                             self._emit("calibrated", baseline)
                             baseline_angles = PostureAngles(
                                 baseline.neck_inclination,
@@ -1557,9 +1615,7 @@ class CameraPostureWorker:
                                 quality_hint=landmark_quality.hint,
                                 face_observation=face_observation,
                                 screen_distance=None,
-                                screen_distance_calibrated=bool(
-                                    baseline.screen_distance
-                                ),
+                                screen_distance_calibrated=distance_calibrated,
                                 screen_distance_attention_cm=self.config.screen_distance_attention_cm,
                             )
                             self._emit("snapshot", latest_snapshot)
@@ -1589,7 +1645,7 @@ class CameraPostureWorker:
                                 landmark_quality.hint,
                                 face_observation,
                                 screen_distance,
-                                bool(scorer.baseline.screen_distance),
+                                distance_calibrated,
                                 self.config.screen_distance_attention_cm,
                             )
                             self._emit_observation(frame, latest_snapshot, loop_started)

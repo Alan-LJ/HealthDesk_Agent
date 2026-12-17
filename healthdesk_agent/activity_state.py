@@ -1,4 +1,4 @@
-"""Local, privacy-preserving tracking for Xiao Ling's declared user state.
+"""Local, privacy-preserving tracking for Xiao Jia's declared user state.
 
 The desktop pet records only a state label and timestamps.  It does not infer
 what the user is doing and it does not store screenshots or camera frames.

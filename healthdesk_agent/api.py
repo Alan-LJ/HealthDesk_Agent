@@ -12,6 +12,9 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
+from . import desktop_context
+from .desktop_reminder_gate import DesktopReminderGate
+from .desktop_service import install_desktop_routes, start_desktop_monitor
 from .events import EventBroker
 from .fusion import FusionWindowService, WellnessForecastService
 from .repository import AgentRepository
@@ -92,7 +95,8 @@ class HealthDeskService:
         self.events = EventBroker()
         self.reminder_candidates = ReminderCandidateFactory()
         self.posture_reminders = self.reminder_candidates.posture
-        self.deferred_reminders = DeferredReminderCoordinator(self.repository)
+        self.deferred_reminders = DeferredReminderCoordinator(self.repository, self.forecast)
+        self.reminder_gate = DesktopReminderGate(self)
 
 
 def create_app(db_path: str | Path | None = None) -> FastAPI:
@@ -103,9 +107,13 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         service.mcp_host.start()
+        worker = start_desktop_monitor(service.repository)
+        service.reminder_gate.start()
         try:
             yield
         finally:
+            await asyncio.to_thread(service.reminder_gate.stop)
+            worker.stop()
             service.mcp_bridge.dispose_all()
             service.mcp_host.close()
             service.runtime.close()
@@ -117,11 +125,12 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         version="0.7.0",
         description=(
             "Local-first office health Agent for Polar PPG, BLE environment data, "
-            "local posture assessment and Xiao Ling companion actions."
+            "local posture assessment and Xiao Jia companion actions."
         ),
         lifespan=lifespan,
     )
     app.state.healthdesk = service
+    install_desktop_routes(app, service)
 
     @app.get("/")
     async def root() -> dict[str, Any]:
@@ -134,6 +143,8 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             "time_aligned_fusion_windows",
             "explainable_wellness_forecast",
             "declared_activity_context",
+            "local_desktop_activity",
+            "meeting_aware_reminders",
             "langgraph_constrained_adaptive_agent",
             "thread_scoped_checkpoints",
             "cross_session_memory",
@@ -173,64 +184,12 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                 "quality": feature.quality,
             },
         )
-        proactive_action = None
-        reminder_decision = None
-        reminder_trace_id = None
-        thresholds = service.repository.get_thresholds()
-        policy = service.repository.get_reminder_policy()
         candidates = service.reminder_candidates.observe(
-            feature,
-            thresholds,
-            policy,
+            feature, service.repository.get_thresholds(), service.repository.get_reminder_policy(),
         )
-        candidates.extend(service.deferred_reminders.due_candidates())
-        candidates.sort(key=lambda item: item.priority, reverse=True)
-        for candidate in candidates:
-            response = await asyncio.to_thread(
-                service.runtime.run_reminder_candidate,
-                candidate,
-            )
-            reminder_trace_id = response.output.trace_id
-            decision = response.decision
-            reminder_decision = decision.action if decision is not None else "suppress"
-            effect_committed = False
-            if decision is not None and decision.effect is not None:
-                effect = service.repository.effect(decision.effect.idempotency_key)
-                effect_committed = bool(
-                    effect
-                    and effect.get("status") == "completed"
-                    and (effect.get("result") or {}).get("ready_to_publish")
-                )
-            if decision is not None and decision.action == "notify_now" and effect_committed:
-                proactive_action = response.output.pet_action
-                service.events.publish(
-                    "health_reminder",
-                    {
-                        "candidate_id": candidate.candidate_id,
-                        "kind": candidate.kind,
-                        "reason": candidate.reason,
-                        "observed_at": candidate.observed_at.isoformat(),
-                        "evidence": candidate.evidence,
-                        "knowledge_query": candidate.knowledge_query,
-                        "knowledge_domains": candidate.knowledge_domains,
-                        "knowledge_grounded": bool(response.output.sources),
-                        "evidence_sources": response.output.sources[:5],
-                        "message": proactive_action.message,
-                        "trace_id": response.output.trace_id,
-                    },
-                )
-                service.events.publish(
-                    "pet_action", proactive_action.model_dump(mode="json")
-                )
-                break
-            if decision is not None and decision.action == "notify_now":
-                reminder_decision = "suppress"
-        return IngestionResponse(
-            event_id=event_id,
-            proactive_action=proactive_action,
-            reminder_decision=reminder_decision,
-            trace_id=reminder_trace_id,
-        )
+        if not candidates and not service.repository.reminders_pending.is_set():
+            return IngestionResponse(event_id=event_id)
+        return await asyncio.to_thread(service.reminder_gate.dispatch, candidates, event_id)
 
     @app.post("/sensors/vital/update", response_model=IngestionResponse, deprecated=True)
     async def legacy_vital_update(payload: dict[str, Any]) -> IngestionResponse:
@@ -300,6 +259,22 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
     ) -> RiskForecast:
         """Record an eligible high-priority reminder and start its cooldown."""
 
+        delivered = service.repository.last_completed_effect("wellness_break_priority:local-user")
+        if delivered and delivered.get("completed_at"):
+            previous = datetime.fromisoformat(delivered["completed_at"])
+            elapsed = (datetime.now(timezone.utc) - previous).total_seconds()
+            remaining = service.repository.get_thresholds().proactive_cooldown_sec - elapsed
+            if 0 < remaining <= 86400:
+                return service.forecast.latest(minutes).model_copy(update={
+                    "alert_eligible": False, "cooldown_active": True,
+                    "cooldown_remaining_sec": max(1, int(remaining)),
+                })
+        if desktop_context.desktop_blocked(service.repository):
+            forecast = service.forecast.latest(minutes)
+            need = service.reminder_candidates.from_forecast(forecast)
+            if need is not None:
+                service.repository.defer_desktop_need(need)
+            return forecast.model_copy(update={"alert_eligible": False})
         return service.forecast.latest(minutes, consume_alert=True)
 
     @app.post("/api/v1/feedback", status_code=201)

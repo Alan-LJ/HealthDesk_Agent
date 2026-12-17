@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import Any
 from tkinter import messagebox, ttk
 
+from .tk_theme import TkTheme
 from .user_profile import (
     DEFAULT_PET_NAME,
     DEFAULT_STYLE_DESCRIPTION,
@@ -42,7 +43,8 @@ def show_profile_editor(
 ) -> tk.Toplevel:
     """Open a single profile editor and apply only reviewed persona output."""
 
-    window = tk.Toplevel(parent)
+    theme = TkTheme.for_window(parent)
+    window = theme.make(tk.Toplevel, parent, "window")
     window.title("首次设置 HealthDesk 桌宠" if first_run else "用户资料与桌宠风格")
     window.geometry("720x690")
     window.minsize(640, 600)
@@ -63,7 +65,7 @@ def show_profile_editor(
             "只需提供桌宠名称和期望的说话方式。配置了 LLM 时会自动优化；"
             "没有网络或 API Key 时会立即使用本地模板。"
         ),
-        foreground="#475569",
+        style="Muted.TLabel",
         wraplength=650,
     ).pack(anchor="w", pady=(4, 16))
 
@@ -76,8 +78,8 @@ def show_profile_editor(
     name_entry.grid(row=0, column=1, sticky="ew", padx=(16, 0), pady=6)
 
     ttk.Label(form, text="对话风格").grid(row=1, column=0, sticky="nw", pady=6)
-    style_text = tk.Text(
-        form,
+    style_text = theme.make(
+        tk.Text, form, "editor",
         height=5,
         wrap="word",
         font=("Microsoft YaHei UI", 10),
@@ -89,20 +91,19 @@ def show_profile_editor(
     ttk.Label(
         form,
         text="示例：温柔简洁，像可靠的朋友；偶尔幽默，不说教，少用 Emoji。",
-        foreground="#64748b",
+        style="Muted.TLabel",
         wraplength=540,
     ).grid(row=2, column=1, sticky="w", padx=(16, 0), pady=(0, 10))
 
     status_var = tk.StringVar(value=profile.generation_note)
-    ttk.Label(shell, textvariable=status_var, foreground="#0369a1").pack(
+    ttk.Label(shell, textvariable=status_var, style="Status.TLabel").pack(
         anchor="w", pady=(8, 6)
     )
-    preview = tk.Text(
-        shell,
+    preview = theme.make(
+        tk.Text, shell, "profile",
         height=18,
         wrap="word",
         font=("Microsoft YaHei UI", 9),
-        background="#f8fafc",
         relief="solid",
         borderwidth=1,
         padx=10,
@@ -126,7 +127,7 @@ def show_profile_editor(
     footer = ttk.Frame(shell)
     footer.pack(fill="x", pady=(14, 0))
     generate_button = ttk.Button(footer, text="生成并预览")
-    save_button = ttk.Button(footer, text="保存并启用")
+    save_button = ttk.Button(footer, text="保存并启用", style="Primary.TButton")
 
     def inputs() -> tuple[str, str]:
         return (
@@ -219,7 +220,7 @@ def show_profile_editor(
             return
         if messagebox.askyesno(
             "使用默认资料？",
-            "首次设置尚未保存。是否先使用默认桌宠“小灵”进入应用？",
+            f"首次设置尚未保存。是否先使用默认桌宠“{DEFAULT_PET_NAME}”进入应用？",
             parent=window,
         ):
             value = default_profile(note="首次启动暂时使用默认资料")
@@ -245,7 +246,7 @@ def show_profile_editor(
             "隐私说明：仅在配置了模型接口时发送桌宠名字和风格描述；"
             "健康记录、传感器数据和 API Key 不会用于人格生成。"
         ),
-        foreground="#64748b",
+        style="Muted.TLabel",
         wraplength=650,
     ).pack(anchor="w", pady=(10, 0))
 
