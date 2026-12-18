@@ -312,3 +312,21 @@ HealthDesk 用于办公习惯记录和健康趋势参考，不提供医疗诊断
 - [反馈问题](https://github.com/Alan-LJ/HealthDesk_Agent/issues) 时请注明运行版本和复现步骤，移除密钥、个人健康记录和原始摄像头画面。
 
 桌宠形象与交互沿用 [DeskPet-CompaniomAgent](https://github.com/Alan-LJ/DeskPet-CompaniomAgent)。坐姿评分参考 [PositionDetect](https://github.com/Alan-LJ/PositionDetect) 和 [LearnOpenCV](https://github.com/spmallick/learnopencv/tree/master/Posture-analysis-system-using-MediaPipe-Pose)。模型及素材使用范围见[素材说明](healthdesk_agent/assets/ATTRIBUTION.md)。
+
+## License & Copyright
+
+Copyright © 2026 Alan-LJ. All rights reserved.
+
+HealthDesk Agent is publicly available for demonstration
+and academic exchange purposes.
+
+No commercial license is granted for the original code
+of this project. Commercial use, redistribution, and
+integration into commercial products require prior
+written permission from the copyright holder.
+
+Third-party software, models, datasets, and assets remain
+subject to their respective licenses.
+
+For academic collaboration and commercial licensing,
+please contact the author（plusl@qq.com）.
