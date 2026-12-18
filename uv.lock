@@ -858,6 +858,7 @@ dependencies = [
     { name = "bleak" },
     { name = "fastapi" },
     { name = "fastembed" },
+    { name = "httpx" },
     { name = "jsonschema" },
     { name = "langgraph" },
     { name = "langgraph-checkpoint-sqlite" },
@@ -872,19 +873,20 @@ dependencies = [
     { name = "pyserial" },
     { name = "pyside6" },
     { name = "python-multipart" },
+    { name = "tokenizers" },
     { name = "uvicorn" },
     { name = "watchdog" },
 ]
 
 [package.optional-dependencies]
 dev = [
-    { name = "httpx" },
     { name = "pytest" },
 ]
 rag = [
     { name = "beautifulsoup4" },
     { name = "lxml" },
     { name = "opencv-python" },
+    { name = "pymupdf" },
     { name = "pymupdf4llm" },
     { name = "rapidocr-onnxruntime" },
 ]
@@ -899,7 +901,7 @@ requires-dist = [
     { name = "bleak", specifier = ">=0.22,<2" },
     { name = "fastapi", specifier = ">=0.111,<1" },
     { name = "fastembed", specifier = ">=0.7,<1" },
-    { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27,<1" },
+    { name = "httpx", specifier = ">=0.27.1,<1" },
     { name = "jsonschema", specifier = ">=4.23,<5" },
     { name = "langgraph", specifier = ">=0.6,<2" },
     { name = "langgraph-checkpoint-sqlite", specifier = ">=3.1,<4" },
@@ -912,12 +914,14 @@ requires-dist = [
     { name = "opencv-python", marker = "extra == 'rag'", specifier = "==4.13.0.92" },
     { name = "psutil", specifier = ">=5.9,<8" },
     { name = "pydantic", specifier = ">=2.7,<3" },
+    { name = "pymupdf", marker = "extra == 'rag'", specifier = ">=1.24.3,<2" },
     { name = "pymupdf4llm", marker = "extra == 'rag'", specifier = ">=0.2.9,<1" },
     { name = "pyserial", specifier = ">=3.5,<4" },
     { name = "pyside6", specifier = ">=6.7,<7" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.2,<9" },
     { name = "python-multipart", specifier = ">=0.0.9,<1" },
     { name = "rapidocr-onnxruntime", marker = "extra == 'rag'", specifier = ">=1.4,<2" },
+    { name = "tokenizers", specifier = ">=0.15,<1" },
     { name = "uvicorn", specifier = ">=0.30,<1" },
     { name = "watchdog", specifier = ">=4,<7" },
 ]

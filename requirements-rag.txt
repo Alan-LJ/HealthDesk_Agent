@@ -1,5 +1,8 @@
+# RAG without MediaPipe. With vision installed, use scripts/install_rag.ps1 to reuse cv2.
 beautifulsoup4>=4.12,<5
 fastembed>=0.7,<1
 lxml>=5,<7
+opencv-python==4.13.0.92
+pymupdf>=1.24.3,<2
 pymupdf4llm>=0.2.9,<1
 rapidocr-onnxruntime>=1.4,<2
