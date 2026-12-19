@@ -65,6 +65,7 @@ healthdesk_agent = [
   "assets/ui_schedule.js",
   "assets/mcp_servers.example.json",
   "assets/frames/**/*.png",
+  "assets/characters/companions.png",
   "models/pose_landmarker_lite.task",
   "models/face_landmarker.task",
 ]

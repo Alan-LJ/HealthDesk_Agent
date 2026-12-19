@@ -16,6 +16,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+GUARD_COMMANDS = ("open", "show", "pause", "quit", "start", "autostart", "dismiss")
 
 
 def server_name():
@@ -47,7 +48,7 @@ def send_command(name, command, demo=None):
 def parent_commands(commands, *, notify_only=False):
     """Only the child reads this pipe. EOF always clears a transient reminder."""
     from healthdesk_agent.screen_guard import risk_command
-    allowed = ("dismiss",) if notify_only else ("show", "pause", "quit", "start", "dismiss")
+    allowed = ("dismiss",) if notify_only else GUARD_COMMANDS
     try:
         # Avoid leaving a daemon thread holding the interpreter's stdin buffer on exit.
         with open(sys.stdin.fileno(), "rb", buffering=0, closefd=False) as source:
@@ -190,12 +191,20 @@ elif mode=='burst': emit('measurement',source='camera',t=time.monotonic(),distan
         transport.launch_worker("watch")
         transport.process.waitForStarted(1000)
         transport.pause()
+        transport.command("open")
         finish_child()
-        assert transport.policy.state == "paused"
+        # Resuming resets the schedule after tick() has read the current time.
+        # The new measurement may therefore be due on the following tick.
+        transport.tick()
+        transport.tick()
+        finish_child()
+        reopened = transport.running and transport.policy.counts["distance"] == 1
+        transport.pause()
         transport.shutdown()
+        assert reopened and transport.policy.state == "paused" and transport.process is None
         print(json.dumps({"status": "ok", "states_exercised": sorted(states), "camera_opened": False,
                           "overlay_flags_checked": True, "synthetic_worker_transport": True,
-                          "screen_restored": True, "ark_calls": 0}))
+                          "reopened_after_pause": True, "screen_restored": True, "ark_calls": 0}))
     return 0
 
 
@@ -203,7 +212,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--demo", action="store_true", help="ten-times accelerated synthetic measurements; no camera")
     parser.add_argument("--start", action="store_true", help="begin using existing calibration after opening")
-    parser.add_argument("--managed", action="store_true", help="exit when the owning Agent's stdin closes")
+    parser.add_argument("--managed", action="store_true",
+                        help="open from the pet, resume with valid calibration and exit when the owner's stdin closes")
     parser.add_argument("--notify-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--command", choices=("show", "pause", "quit", "dismiss"), help="control the existing instance only")
     parser.add_argument("--self-check", action="store_true", help="offscreen UI/policy checks without a camera")
@@ -258,7 +268,13 @@ def main(argv=None):
                 window.shutdown()
             return 0
         name = server_name()
-        exists, reply = send_command(name, "start" if args.start else "show", args.demo)
+        # A deliberate pet click brings the panel forward and resumes monitoring.
+        # An automatic launch must respect a pause in an existing instance.
+        if args.managed:
+            command = "autostart" if args.start else "open"
+        else:
+            command = "start" if args.start else "show"
+        exists, reply = send_command(name, command, args.demo)
         if exists:
             print(json.dumps(reply, ensure_ascii=False))
             return 0 if reply.get("ok") else 2
@@ -286,7 +302,7 @@ def main(argv=None):
                         request = json.loads(s._guard_buffer.split(b"\n", 1)[0])
                         if "demo" in request and request["demo"] != window.demo:
                             response = {"ok": False, "message": "另一模式正在运行，请先退出当前屏幕守护，再切换模拟 / 实测。"}
-                        elif (request.get("command") not in ("show", "pause", "quit", "start", "dismiss")
+                        elif (request.get("command") not in GUARD_COMMANDS
                               and not risk_command(request.get("command"))):
                             response = {"ok": False, "message": "无效命令"}
                         else:
@@ -308,7 +324,7 @@ def main(argv=None):
         signal.signal(signal.SIGINT, lambda *_: window.shutdown())
         if not (args.managed and args.start and window.desktop_quiet):
             window.show()
-        if args.start or args.demo:
+        if args.managed or args.start or args.demo:
             QTimer.singleShot(0, window.start)
         try:
             return app.exec()

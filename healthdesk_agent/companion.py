@@ -1,4 +1,4 @@
-"""Small, focused Tkinter shell for the Xiao Jia desktop companion."""
+"""Tkinter shell for HealthDesk desktop companions."""
 
 from __future__ import annotations
 
@@ -10,9 +10,10 @@ import tkinter as tk
 import ctypes
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from tkinter import messagebox
 from typing import Any
 
 from .activity_state import (
@@ -21,6 +22,7 @@ from .activity_state import (
     format_activity_duration,
     normalize_activity_state,
 )
+from .pet_characters import CHARACTERS, DEFAULT_CHARACTER_ID
 from .pet_environment import read_environment_variable
 from .profile_ui import show_profile_editor
 from .tk_theme import TkTheme
@@ -232,7 +234,8 @@ class CompanionPetBase:
         self.profile_store = UserProfileStore()
         stored_profile = self.profile_store.load()
         self.profile_needs_onboarding = stored_profile is None
-        self.profile = stored_profile or default_profile(note="等待完成首次设置")
+        self._raw_profile = stored_profile or default_profile(note="等待完成首次设置")
+        self.profile = self._raw_profile.effective()
         self.config["pet_name"] = self.profile.pet_name
         self.config["system_prompt"] = self.profile.system_prompt
         self.client = OpenAICompatibleClient(self.config)
@@ -269,7 +272,19 @@ class CompanionPetBase:
             state="hidden",
         )
         self.theme.paint(self.canvas, "dock")
-        self.frames = self._load_frames()
+        self._frame_cache: dict[str, dict[str, list[tk.PhotoImage]]] = {}
+        displayed_id = self.profile.character_id
+        try:
+            self.frames = self._frames_for(displayed_id)
+        except (ImportError, ValueError, RuntimeError, OSError, tk.TclError) as exc:
+            if displayed_id == DEFAULT_CHARACTER_ID:
+                raise
+            # Keep the saved identity in sync with the Agent even if its art is unavailable.
+            displayed_id = DEFAULT_CHARACTER_ID
+            self.frames = self._frames_for(displayed_id)
+            messagebox.showwarning(
+                "桌宠形象", f"{exc}\n暂用小加的外观，保留原名称和风格。", parent=self.root
+            )
         self.state = "idle"
         self.frame_index = 0
         self.temporary_state_until = 0.0
@@ -302,7 +317,7 @@ class CompanionPetBase:
         self._dock_geometry: PetDockGeometry | None = None
         self._visibility_hold_until = 0.0
 
-        self._build_menu()
+        self._build_menu(displayed_id)
         self._bind_events()
         self.root.protocol("WM_DELETE_WINDOW", self.exit_app)
         self._place_bottom_right()
@@ -321,20 +336,75 @@ class CompanionPetBase:
             raise RuntimeError(f"缺少桌宠帧目录：{ASSET_DIR}")
         frames: dict[str, list[tk.PhotoImage]] = {}
         for state_dir in sorted(path for path in ASSET_DIR.iterdir() if path.is_dir()):
-            values = [tk.PhotoImage(file=str(path)) for path in sorted(state_dir.glob("*.png"))]
+            values = [
+                tk.PhotoImage(master=self.root, file=str(path))
+                for path in sorted(state_dir.glob("*.png"))
+            ]
             if values:
                 frames[state_dir.name] = values
         if "idle" not in frames:
             raise RuntimeError("桌宠资源缺少 idle 动画。")
         return frames
 
-    def _build_menu(self) -> None:
+    def _frames_for(self, character_id: str) -> dict[str, list[tk.PhotoImage]]:
+        if character_id not in self._frame_cache:
+            if character_id == DEFAULT_CHARACTER_ID:
+                frames = self._load_frames()
+            else:
+                from .pet_portraits import portrait_png
+
+                png = portrait_png(CHARACTERS[character_id])
+                frames = {"idle": [tk.PhotoImage(master=self.root, data=png)]}
+            self._frame_cache[character_id] = frames
+        return self._frame_cache[character_id]
+
+    def _show_character_icons(self) -> None:
+        # Defer loading other characters until the user opens the submenu.
+        for index, character_id in enumerate(CHARACTERS):
+            if character_id in self._character_icons:
+                continue
+            try:
+                portrait = self._frames_for(character_id)["idle"][0]
+                icon = portrait.subsample(5, 5)
+                self.character_menu.entryconfigure(index, image=icon, compound="left")
+                self._character_icons[character_id] = icon
+            except (ImportError, ValueError, RuntimeError, OSError, tk.TclError):
+                # Keep a text option. Selecting it can retry and explain the error.
+                continue
+
+    def _on_character_change(self) -> None:
+        character_id = self.character_var.get()
+        if character_id == self._displayed_id == self.profile.character_id:
+            return
+        if character_id not in CHARACTERS:
+            self.character_var.set(self._displayed_id)
+            return
+        profile = replace(self._raw_profile, character_id=character_id)
+        try:
+            frames = self._frames_for(character_id)
+            self.profile_store.save(profile)
+        except (ImportError, ValueError, RuntimeError, OSError, tk.TclError) as exc:
+            self.character_var.set(self._displayed_id)
+            messagebox.showerror("切换形象失败", f"已保留原形象。\n{exc}", parent=self.root)
+            return
+        self._displayed_id = character_id
+        self.frames = frames
+        self.state = "idle"
+        self.frame_index = 0
+        self.temporary_state_until = 0.0
+        self.canvas.itemconfigure(self.canvas_image, image=frames["idle"][0])
+        self._update_identity(profile)
+        self.wake_pet(hold_ms=3000, immediate=True)
+
+    def _build_menu(self, displayed_id: str | None = None) -> None:
         self.menu = self.theme.make(tk.Menu, self.root, "menu", tearoff=False)
         self.menu.add_command(
             label=f"和{self.profile.pet_name}聊天", command=self.open_chat
         )
         self.chat_menu_index = int(self.menu.index("end"))
-        self.menu.add_command(label="现在关心我一下", command=self.study_reminder)
+        self.menu.add_command(
+            label="现在关心我一下", command=lambda: self.study_reminder(manual=True)
+        )
         self.menu.add_separator()
         self.activity_menu = self.theme.make(tk.Menu, self.menu, "menu", tearoff=False)
         self.activity_menu.add_command(
@@ -357,6 +427,20 @@ class CompanionPetBase:
         self.menu.add_cascade(label="活动状态", menu=self.activity_menu)
         self.menu.add_separator()
         self.menu.add_command(label="暂时隐身", command=self.hide_pet_now)
+        self._displayed_id = displayed_id or self.profile.character_id
+        self.character_var = tk.StringVar(self.root, self._displayed_id)
+        self._character_icons: dict[str, tk.PhotoImage] = {}
+        self.character_menu = self.theme.make(
+            tk.Menu, self.menu, "menu", tearoff=False, postcommand=self._show_character_icons
+        )
+        for character_id, character in CHARACTERS.items():
+            self.character_menu.add_radiobutton(
+                label=f"{character.name} · {character.role}",
+                value=character_id,
+                variable=self.character_var,
+                command=self._on_character_change,
+            )
+        self.menu.add_cascade(label="切换形象", menu=self.character_menu)
         self.menu.add_command(
             label="用户资料与桌宠风格…", command=self.open_profile_editor
         )
@@ -368,28 +452,32 @@ class CompanionPetBase:
     def open_profile_editor(self, *, first_run: bool = False) -> None:
         show_profile_editor(
             self.root,
-            self.profile,
+            self._raw_profile,
             self.config,
             self.profile_store,
             self._apply_profile,
             first_run=first_run,
         )
 
-    def _apply_profile(self, profile: UserProfile) -> None:
-        """Apply a reviewed profile and discard chat context from the old persona."""
-
-        old_name = self.profile.pet_name
-        self.profile = profile
-        self.profile_needs_onboarding = False
-        self.config["pet_name"] = profile.pet_name
-        self.config["system_prompt"] = profile.system_prompt
+    def _update_identity(self, profile: UserProfile) -> None:
+        self._raw_profile = profile
+        self.profile = profile.effective()
+        self.config.update(pet_name=self.pet_name, system_prompt=self.profile.system_prompt)
         self.client.update_config(self.config)
-        self.messages = [{"role": "system", "content": profile.system_prompt}]
-        self.root.title(f"{profile.pet_name} HealthDesk 健康桌宠")
-        self.menu.entryconfigure(
-            self.chat_menu_index,
-            label=f"和{profile.pet_name}聊天",
-        )
+        self.messages[0] = {"role": "system", "content": self.profile.system_prompt}
+        self.root.title(f"{self.pet_name} HealthDesk 健康桌宠")
+        self.menu.entryconfigure(self.chat_menu_index, label=f"和{self.pet_name}聊天")
+        if self.chat_window is not None and self.chat_window.winfo_exists():
+            self.chat_window.title(f"和{self.pet_name}聊健康与工作")
+            self.chat_heading.configure(text=f"{self.pet_name} · HealthDesk")
+
+    def _apply_profile(self, profile: UserProfile) -> None:
+        """Apply deliberately edited preferences and reset chat as before."""
+
+        old_name = self.pet_name
+        self._update_identity(profile)
+        self.profile_needs_onboarding = False
+        self.messages = self.messages[:1]
         if self.chat_window is not None and self.chat_window.winfo_exists():
             self.chat_window.destroy()
         self.chat_window = None
@@ -400,11 +488,11 @@ class CompanionPetBase:
         self.root.after(
             100,
             lambda: self.show_bubble(
-                f"设置好了，我是{profile.pet_name}。以后会用你喜欢的方式陪伴你。",
+                f"设置好了，我是{self.pet_name}。以后会用你喜欢的方式陪伴你。",
                 5200,
             ),
         )
-        if old_name != profile.pet_name:
+        if old_name != self.pet_name:
             self._dock_geometry = None
 
     def _bind_events(self) -> None:
@@ -716,6 +804,9 @@ class CompanionPetBase:
         frame.pack(fill="both", expand=True)
 
     def show_bubble(self, text: str, duration_ms: int = 8000) -> None:
+        self._create_bubble(text, duration_ms)
+
+    def _create_bubble(self, text: str, duration_ms: int) -> tk.Toplevel:
         self.wake_pet(hold_ms=duration_ms + 800, immediate=True)
         bubble = self.theme.make(tk.Toplevel, self.root, "window")
         bubble.attributes("-topmost", True)
@@ -735,17 +826,22 @@ class CompanionPetBase:
         self._place_bubble_beside_pet(bubble, frame)
         self._bubbles.add(bubble)
         bubble.after(duration_ms, lambda: self._close_bubble(bubble))
+        return bubble
 
     def _close_bubble(self, bubble: tk.Toplevel) -> None:
         self._bubbles.discard(bubble)
+        if self.reminder_window is bubble:
+            self.reminder_window = None
         if bubble.winfo_exists():
             bubble.destroy()
 
-    def _dismiss_bubbles(self) -> None:
+    def _dismiss_bubbles(self, *, keep_manual: bool = False) -> None:
         for bubble in tuple(self._bubbles):
-            self._close_bubble(bubble)
-        self._visibility_hold_until = 0.0
-        self._schedule_auto_hide()
+            if not keep_manual or bubble is not self.reminder_window:
+                self._close_bubble(bubble)
+        if not self._bubbles:
+            self._visibility_hold_until = 0.0
+            self._schedule_auto_hide()
 
     def _schedule_next_reminder(self) -> None:
         if self.reminder_after_id is not None:
@@ -777,21 +873,25 @@ class CompanionPetBase:
 
         return False
 
-    def study_reminder(self) -> None:
+    def study_reminder(self, *, manual: bool = False) -> None:
         if self.activity_mode != "work":
             feedback = activity_feedback(self.activity_mode)
             self.play_state(feedback.animation, feedback.seconds)
-            self.show_bubble(
-                personalize_text(feedback.message, self.pet_name),
-                5600,
-            )
+            message, duration_ms = feedback.message, 5600
+        else:
+            messages = self.config.get("reminder_messages") or ["陪我活动一下肩颈，再继续工作吧。"]
+            self.play_state("jumping", 6)
+            message, duration_ms = str(random.choice(messages)), 7000
+        text = personalize_text(message, self.pet_name)
+        if not manual:
+            self.show_bubble(text, duration_ms)
             return
-        messages = self.config.get("reminder_messages") or ["陪我活动一下肩颈，再继续工作吧。"]
-        self.play_state("jumping", 6)
-        self.show_bubble(
-            personalize_text(str(random.choice(messages)), self.pet_name),
-            7000,
-        )
+
+        # Only a direct click gets a local reply during quiet mode.
+        if self.reminder_window is not None:
+            self._close_bubble(self.reminder_window)
+        self.reminder_window = self._create_bubble(text, duration_ms)
+        self.reminder_window.lift()
 
     def _on_activity_change(self) -> None:
         new_mode = normalize_activity_state(self.activity_var.get())
@@ -948,11 +1048,11 @@ class CompanionPetBase:
             self._refresh_activity_summary,
         )
 
-    def _append_chat(self, tag: str, text: str) -> None:
-        if self.chat_log is None:
+    def _append_chat(self, tag: str, text: str, *, sender: str | None = None) -> None:
+        if self.chat_log is None or not self.chat_log.winfo_exists():
             return
         self.chat_log.configure(state="normal")
-        label = self.pet_name if tag == "assistant" else CHAT_ROLE_LABELS.get(tag, tag)
+        label = (sender or self.pet_name) if tag == "assistant" else CHAT_ROLE_LABELS.get(tag, tag)
         self.chat_log.insert("end", f"{label}\n{text}\n\n", tag)
         self.chat_log.see("end")
         self.chat_log.configure(state="disabled")

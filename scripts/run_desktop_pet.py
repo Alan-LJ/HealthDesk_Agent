@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+sys.path.insert(0, str(PROJECT_ROOT))
 
 from healthdesk_agent.desktop_pet import main
 
 
 if __name__ == "__main__":
-    main(show_usage="--show-usage" in sys.argv[1:])
+    parser = argparse.ArgumentParser(description="Start the HealthDesk desktop pet")
+    parser.add_argument("--show-usage", action="store_true")
+    parser.add_argument("--show-pet", action="store_true")
+    parser.add_argument("--startup-report", type=Path, help=argparse.SUPPRESS)
+    main(**vars(parser.parse_args()))

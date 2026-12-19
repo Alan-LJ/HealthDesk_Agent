@@ -246,8 +246,14 @@ def _windows() -> _Local:
         if hwnd != foreground and not user.IsWindowVisible(hwnd):
             return True
         pid = wt.DWORD()
-        if not user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) or pid.value == os.getpid():
-            return True  # avoid synchronous messages to our own UI thread
+        if not user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)):
+            return True
+        if pid.value == os.getpid():
+            # The pet or guard can own the sampler. Recognize its foreground
+            # window without sending synchronous title queries to our UI thread.
+            if hwnd == foreground:
+                result.app = "healthdesk"
+            return True
         if pid.value not in names:
             names[pid.value] = process_name(pid.value)
         app = names[pid.value]

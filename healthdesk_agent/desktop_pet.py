@@ -1,4 +1,4 @@
-"""Xiao Jia desktop companion for the focused HealthDesk MVP.
+"""Desktop companions for HealthDesk.
 
 The current character, chat, reminder and animation shell is retained. Camera
 use is intentionally limited to local PositionDetect-style posture scoring.
@@ -22,6 +22,8 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import partial
+from pathlib import Path
 from typing import Any, Callable
 
 from tkinter import messagebox, ttk
@@ -448,7 +450,7 @@ class LocalAgentClient:
 
 
 class HealthDeskPet(CompanionPetBase):
-    """Xiao Jia companion driven by Polar, environment and posture facts."""
+    """Desktop companion driven by Polar, environment and posture facts."""
 
     def __init__(self, api_url: str | None = None) -> None:
         self._runtime_services_started = False
@@ -608,7 +610,7 @@ class HealthDeskPet(CompanionPetBase):
             return
         self._desktop_quiet = blocked
         if blocked:
-            self._dismiss_bubbles()
+            self._dismiss_bubbles(keep_manual=True)
             self._clear_agent_alert()
             self.play_state("idle", 0.5)
         else:
@@ -669,7 +671,7 @@ class HealthDeskPet(CompanionPetBase):
             label="打开数据采集面板…", command=self.open_data_collector_panel
         )
         health_menu.add_command(
-            label="屏幕守护（20 秒间歇监测）…", command=self.open_screen_guard
+            label="屏幕守护（启动或恢复监测）…", command=self.open_screen_guard
         )
         health_menu.add_command(
             label="暂停屏幕守护并恢复屏幕", command=self.pause_screen_guard
@@ -745,7 +747,7 @@ class HealthDeskPet(CompanionPetBase):
             self._control_independent_guard("dismiss")
 
     def open_screen_guard(self, *, autostart: bool = False) -> None:
-        if self._send_screen_guard_command("start" if autostart else "show"):
+        if self._send_screen_guard_command("autostart" if autostart else "open"):
             return
         if getattr(self, "posture_worker", None) is not None:
             self._stop_posture(persist=False)
@@ -761,7 +763,8 @@ class HealthDeskPet(CompanionPetBase):
         except OSError as exc:
             self.show_bubble(f"屏幕守护启动失败：{exc}", 6000)
             return
-        self.show_bubble("屏幕守护已打开。首次先校准，再开始间歇监测；请关闭其他占用摄像头的采集功能。", 6500)
+        if not autostart:
+            self.show_bubble("正在打开屏幕守护。已有有效校准时会恢复监测，首次使用请先校准。", 6500)
 
     def pause_screen_guard(self) -> None:
         self._agent_alert_until = 0.0
@@ -1697,11 +1700,12 @@ class HealthDeskPet(CompanionPetBase):
 
         header = self.theme.make(tk.Frame, window, "header", padx=14, pady=10)
         header.grid(row=0, column=0, sticky="ew")
-        self.theme.make(
+        self.chat_heading = self.theme.make(
             tk.Label, header, "title",
             text=f"{self.pet_name} · HealthDesk",
             font=("Microsoft YaHei UI", 13, "bold"),
-        ).pack(side="left")
+        )
+        self.chat_heading.pack(side="left")
         provider = str(self.config.get("chat_provider", "healthdesk_agent"))
         self.theme.make(
             tk.Label, header, "subtitle",
@@ -1780,13 +1784,24 @@ class HealthDeskPet(CompanionPetBase):
             highlightthickness=1,
         )
         input_frame.grid(row=3, column=0, sticky="ew", padx=10, pady=(0, 10))
+        status_row = self.theme.make(tk.Frame, input_frame, "window")
+        status_row.pack(fill="x", pady=(0, 6))
+        self.theme.make(
+            tk.Button, status_row, "secondary",
+            text="现在关心我一下",
+            command=lambda: self.study_reminder(manual=True),
+            relief="flat",
+            cursor="hand2",
+            padx=10,
+            pady=3,
+        ).pack(side="right")
         self.chat_status_var = tk.StringVar(value="输入消息")
         self.theme.make(
-            tk.Label, input_frame, "muted",
+            tk.Label, status_row, "muted",
             textvariable=self.chat_status_var,
             anchor="w",
             font=("Microsoft YaHei UI", 9, "bold"),
-        ).pack(fill="x", pady=(0, 6))
+        ).pack(side="left", fill="x", expand=True)
         input_row = self.theme.make(tk.Frame, input_frame, "window")
         input_row.pack(fill="x")
         self.chat_entry = self.theme.make(
@@ -1856,6 +1871,7 @@ class HealthDeskPet(CompanionPetBase):
             return
 
         task = text
+        sender = self.pet_name
         knowledge_response_mode = normalize_knowledge_response_mode(
             self.knowledge_mode_var.get()
             if self.knowledge_mode_var is not None
@@ -1871,7 +1887,7 @@ class HealthDeskPet(CompanionPetBase):
                     return
                 output = value.get("output", {})
                 answer = format_agent_chat_output(output)
-                self._finish_chat_answer(answer)
+                self._finish_chat_answer(answer, sender)
             except Exception:
                 _LOG.exception("Chat response rendering failed")
                 self._append_chat("error", "回复已返回，但界面显示失败，请重试。")
@@ -1890,29 +1906,30 @@ class HealthDeskPet(CompanionPetBase):
     def _send_external_chat(self) -> None:
         self.play_state("waiting", 60)
         request_messages = [dict(message) for message in self.messages]
+        completed = partial(self._external_chat_completed, sender=self.pet_name)
 
         def work() -> None:
             try:
                 answer = self.client.chat(request_messages)
-                self.agent_ui_callbacks.put((self._external_chat_completed, answer, None))
+                self.agent_ui_callbacks.put((completed, answer, None))
             except Exception as exc:
-                self.agent_ui_callbacks.put((self._external_chat_completed, None, exc))
+                self.agent_ui_callbacks.put((completed, None, exc))
 
         threading.Thread(target=work, name="desktop-pet-chat", daemon=True).start()
 
-    def _external_chat_completed(self, value: Any, error: Exception | None) -> None:
+    def _external_chat_completed(self, value: Any, error: Exception | None, *, sender: str) -> None:
         if error is not None:
             self._append_chat("error", str(error))
             self.play_state("failed", 5)
             self._enable_chat_input()
             return
-        self._finish_chat_answer(str(value))
+        self._finish_chat_answer(str(value), sender)
 
-    def _finish_chat_answer(self, answer: str) -> None:
+    def _finish_chat_answer(self, answer: str, sender: str) -> None:
         try:
             self.messages.append({"role": "assistant", "content": answer})
             self._trim_messages()
-            self._append_chat("assistant", answer)
+            self._append_chat("assistant", answer, sender=sender)
             self.play_state("waving", 4)
         finally:
             self._enable_chat_input()
@@ -2284,7 +2301,24 @@ class HealthDeskPet(CompanionPetBase):
         super().exit_app()
 
 
-def main(*, show_usage: bool = False) -> None:
+def _report_pet_startup(pet: HealthDeskPet, path: Path) -> None:
+    """Tell the launcher which process and menu actually finished loading."""
+    menu = pet.character_menu
+    report = {
+        "pid": os.getpid(),
+        "project": str(PROJECT_ROOT),
+        "menu": pet.menu.entrycget("切换形象", "label"),
+        "characters": [
+            menu.entrycget(i, "label") for i in range(menu.index("end") + 1)
+        ],
+    }
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(report, stream, ensure_ascii=False)
+
+
+def main(
+    *, show_usage: bool = False, show_pet: bool = False, startup_report: Path | None = None
+) -> None:
     if not _acquire_desktop_pet_instance():
         pet_name = load_active_profile().pet_name
         if os.name == "nt":
@@ -2298,10 +2332,13 @@ def main(*, show_usage: bool = False) -> None:
     api_url = os.getenv("HEALTHDESK_AGENT_API")
     try:
         pet = HealthDeskPet(api_url)
-        if show_usage and not pet.profile_needs_onboarding:
+        if (show_usage or show_pet) and not pet.profile_needs_onboarding:
             # Make the pet easy to find on this launch without changing the user's preferences.
             pet.wake_pet(hold_ms=120_000, immediate=True)
-            pet.root.after_idle(pet.open_desktop_usage)
+            if show_usage:
+                pet.root.after_idle(pet.open_desktop_usage)
+        if startup_report is not None:
+            _report_pet_startup(pet, startup_report)
         pet.run()
     except (tk.TclError, RuntimeError) as exc:
         print(f"{load_active_profile().pet_name} HealthDesk 桌宠启动失败：{exc}")

@@ -5,9 +5,11 @@ from __future__ import annotations
 import threading
 import tkinter as tk
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 from tkinter import messagebox, ttk
 
+from .pet_characters import CHARACTERS
 from .tk_theme import TkTheme
 from .user_profile import (
     DEFAULT_PET_NAME,
@@ -22,8 +24,10 @@ from .user_profile import (
 
 
 def _preview_text(profile: UserProfile) -> str:
+    profile = profile.effective()
     return "\n\n".join(
         (
+            f"生效名称：{profile.pet_name}",
             f"生成方式：{profile.generation_note}",
             f"改写后的风格：\n{profile.rewritten_style}",
             f"示例开场：\n{profile.sample_greeting}",
@@ -44,6 +48,9 @@ def show_profile_editor(
     """Open a single profile editor and apply only reviewed persona output."""
 
     theme = TkTheme.for_window(parent)
+    active = profile.effective()
+    character_id = active.character_id
+    character = CHARACTERS[character_id]
     window = theme.make(tk.Toplevel, parent, "window")
     window.title("首次设置 HealthDesk 桌宠" if first_run else "用户资料与桌宠风格")
     window.geometry("720x690")
@@ -62,8 +69,9 @@ def show_profile_editor(
     ttk.Label(
         shell,
         text=(
-            "只需提供桌宠名称和期望的说话方式。配置了 LLM 时会自动优化；"
-            "没有网络或 API Key 时会立即使用本地模板。"
+            f"当前形象为{character.name}。名字保留“{DEFAULT_PET_NAME}”时随形象更名，"
+            "默认风格也会随形象变化。自定义的名字和风格会一直保留。"
+            "可用“恢复默认”重新跟随当前形象。"
         ),
         style="Muted.TLabel",
         wraplength=650,
@@ -95,7 +103,7 @@ def show_profile_editor(
         wraplength=540,
     ).grid(row=2, column=1, sticky="w", padx=(16, 0), pady=(0, 10))
 
-    status_var = tk.StringVar(value=profile.generation_note)
+    status_var = tk.StringVar(value=active.generation_note)
     ttk.Label(shell, textvariable=status_var, style="Status.TLabel").pack(
         anchor="w", pady=(8, 6)
     )
@@ -146,9 +154,10 @@ def show_profile_editor(
         if error is not None or value is None:
             status_var.set(f"无法生成：{error}")
             return
+        value = replace(value, character_id=character_id)
         candidate["profile"] = value
         candidate["source"] = source
-        status_var.set(value.generation_note)
+        status_var.set(value.effective().generation_note)
         render(value)
         save_button.configure(state="normal")
 
@@ -182,7 +191,7 @@ def show_profile_editor(
         threading.Thread(target=work, name="profile-persona-generation", daemon=True).start()
 
     def restore_default() -> None:
-        value = default_profile(note="已恢复内置默认资料")
+        value = replace(default_profile(note="已恢复内置默认资料"), character_id=character_id)
         name_var.set(DEFAULT_PET_NAME)
         style_text.delete("1.0", "end")
         style_text.insert("1.0", DEFAULT_STYLE_DESCRIPTION)
@@ -220,10 +229,10 @@ def show_profile_editor(
             return
         if messagebox.askyesno(
             "使用默认资料？",
-            f"首次设置尚未保存。是否先使用默认桌宠“{DEFAULT_PET_NAME}”进入应用？",
+            f"首次设置尚未保存。是否先使用默认桌宠“{character.name}”进入应用？",
             parent=window,
         ):
-            value = default_profile(note="首次启动暂时使用默认资料")
+            value = replace(default_profile(note="首次启动暂时使用默认资料"), character_id=character_id)
             try:
                 store.save(value)
             except OSError as exc:

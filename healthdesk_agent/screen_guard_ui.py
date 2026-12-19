@@ -111,6 +111,7 @@ class GuardWindow(QMainWindow):
         self.worker_stderr = b""
         self.camera_status = "关闭"
         self.resume_at = None
+        self.manual_pause = self.needs_calibration = False
         self.desktop_quiet = self.resume_when_clear = False
         self._next_quiet_check = 0.
         self.demo_rows, self.demo_index, self.demo_started = [], 0, 0.
@@ -330,21 +331,29 @@ class GuardWindow(QMainWindow):
         self.journal("range_mode", method="face_geometry_d3" if screen else "face_geometry")
 
     def start(self):
-        if self.closing or self.process is not None or (self.running and not self.demo):
+        if self.closing or (self.running and not self.demo):
             return
-        if self._sync_desktop_quiet():
+        if self.process is not None and not self.stopping:
+            return
+        self.manual_pause = self.needs_calibration = False
+        self.resume_at = None
+        # A new open request may arrive before the previous worker releases
+        # the camera. tick() retries once both the worker and quiet mode clear.
+        if self._sync_desktop_quiet() or self.process is not None:
             self.resume_when_clear = True
             self.render()
             return
         self.resume_when_clear = False
-        self.resume_at = None
         if not self.demo:
             self.save_preferences()
             try:
                 baseline = load_calibration(self.calibration_path, self.settings["camera_index"], self.settings["reference_cm"], self.display_context())
                 self.show_distance_method(baseline.face_range.screen)
             except (OSError, ValueError, TypeError) as exc:
-                self.message(f"请先完成本机位校准：{exc}")
+                self.needs_calibration = True
+                self.message("请先完成本机位校准。" if isinstance(exc, FileNotFoundError)
+                             else f"请先完成本机位校准：{exc}")
+                self.render()
                 return
         self.policy.start()
         self.running = True
@@ -385,6 +394,8 @@ class GuardWindow(QMainWindow):
         return blocked
 
     def pause(self, seconds=None, *, for_quiet=False):
+        self.manual_pause = not for_quiet
+        self.needs_calibration = False
         self.resume_when_clear = bool(for_quiet and self.running)
         self.running = False
         self.resume_at = self.clock()+seconds if seconds else None
@@ -630,10 +641,18 @@ class GuardWindow(QMainWindow):
         n = self.policy.config.consecutive
         self.value_labels["counts"].setText(f'距 {self.policy.counts["distance"]}/{n}  姿 {self.policy.counts["posture"]}/{n}')
         calibrating = self.process is not None and self.worker_mode == "calibrate" and not self.stopping
-        self.level.setText("正在校准" if calibrating else STATES[self.policy.state])
+        level = STATES[self.policy.state]
         waiting = "未开始" if not self.running else ("加密检查中" if self.policy.active else f'下次约 {max(0,self.schedule.next_due-now):.0f} 秒')
         if calibrating:
+            level = "正在校准"
             waiting = "请保持参考距离并自然正坐，等待校准进度完成"
+        elif self.resume_when_clear:
+            level = "等待勿扰结束" if self.desktop_quiet else "正在恢复监测"
+            waiting = "等待摄像头释放后恢复监测"
+        elif self.needs_calibration:
+            level = "请先校准"
+            waiting = "请点击“1. 校准坐姿与距离”"
+        self.level.setText(level)
         if self.demo:
             waiting = "模拟运行 · 10 倍加速" if self.running else "可播放模拟流程"
         if self.desktop_quiet:
@@ -657,6 +676,10 @@ class GuardWindow(QMainWindow):
         if self.overlay.active:
             causes = "、".join(dict.fromkeys(RISK_KINDS[k] for k in self.overlay.details))
             self.reason.setText(f"本次提醒：{causes}\n关闭本次提醒不会暂停监测。")
+        elif self.resume_when_clear:
+            self.reason.setText("已收到启动请求，点击暂停可取消。")
+        elif self.needs_calibration:
+            self.reason.setText("尚无匹配当前机位和屏幕的有效校准，摄像头未开启。")
         else:
             causes = "、".join({"distance": "距离偏近", "posture": "坐姿低分"}[c] for c in sorted(self.policy.causes)) or "尚未触发"
             self.reason.setText(f'触发记录：{causes}\n状态：{REASONS.get(self.policy.reason, "等待有效测量")}\n测量不可用时不会凭计时升级。')
@@ -669,7 +692,7 @@ class GuardWindow(QMainWindow):
         self.start_button.setEnabled(not self.desktop_quiet and not busy and not self.closing and (not self.running or self.demo))
         self.camera_index.setEnabled(not self.demo and not busy and not self.running)
         self.reference.setEnabled(not self.demo and not busy and not self.running)
-        self.tray.setToolTip(f'HealthDesk 屏幕守护 · {STATES[self.policy.state]}')
+        self.tray.setToolTip(f'HealthDesk 屏幕守护 · {level}')
 
     def command(self, command):
         kind = risk_command(command)
@@ -681,9 +704,14 @@ class GuardWindow(QMainWindow):
             self.dismiss_notice()
         elif command == "show":
             self.show_panel()
+        elif command == "open" and not self.log_file.closed:
+            # The user may reopen while a window close is waiting for release.
+            self.closing = False
+            self.show_panel()
+            self.start()
         elif command == "pause":
             self.pause()
-        elif command == "start":
+        elif command == "start" or (command == "autostart" and not self.manual_pause):
             self.start()
         elif command == "quit":
             self.shutdown()

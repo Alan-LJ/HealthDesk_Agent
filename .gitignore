@@ -1,4 +1,7 @@
 .venv/
+# Keep local portrait packs out of public commits and distributions.
+/healthdesk_agent/assets/characters/*
+!/healthdesk_agent/assets/characters/companions.png
 # Project-local credentials and atomic-write temporary files.
 /ark_config.local.json
 /.ark_config.*.tmp

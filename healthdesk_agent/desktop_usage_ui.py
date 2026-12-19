@@ -19,7 +19,7 @@ from .qt_theme import PALETTES, QtTheme
 
 TITLE = "今日电脑使用情况"
 INTERVAL_MS = 10_000
-ENABLE = "右键小加，选择「HealthDesk 健康 → 办公活动与勿扰…」，勾选「启用本地桌面活动判断」并保存。"
+ENABLE = "右键桌宠，选择「HealthDesk 健康 → 办公活动与勿扰…」，勾选「启用本地桌面活动判断」并保存。"
 GUIDE = (
     ("统计范围", "按电脑当地时间从零点统计至最近一次有效采样。每 10 秒更新，也可按 F5。"
      "移到图表上可查看具体时长。旧版只有日汇总，分时、连续活跃和提醒从新版开始记录。"),
@@ -31,7 +31,7 @@ GUIDE = (
      "近 7 天包含今天，横线表示缺少记录。"),
     ("提醒与隐私", "按弹窗实际显示的类别计数，同一弹窗同类只记一次。模拟和聊天气泡不计。本地存储持续繁忙时可能漏计。"
      "数据仅在本机汇总，保留最近 7 个自然日，不保存窗口标题或网址。"),
-    ("如何开始记录", ENABLE + "保持小加、Agent 或屏幕守护至少一项运行。打开此窗口不会启动监测。"),
+    ("如何开始记录", ENABLE + "保持桌宠、Agent 或屏幕守护至少一项运行。打开此窗口不会启动监测。"),
 )
 
 _STYLE = """
@@ -68,7 +68,7 @@ def status(d):
         return "未启用", ENABLE
     at = d["last_sample"]
     if at is None:
-        return "等待采样", "暂未收到实时数据。请保持小加、Agent 或屏幕守护运行。"
+        return "等待采样", "暂未收到实时数据。请保持桌宠、Agent 或屏幕守护运行。"
     if d["as_of"] - at > STALE_SECONDS:
         last = datetime.fromtimestamp(at).strftime("%m月%d日 %H:%M:%S")
         return "采样中断", f"上次采样在 {last}。中断时段不计入使用时长。"
@@ -91,7 +91,7 @@ def summary(d):
     key = max(d["categories"], key=d["categories"].get)
     lead = f"{CATEGORY_LABELS[key]}用时最多，累计 {duration(d['categories'][key])}。"
     if d["longest_seconds"] is None:
-        return lead + "重启正在运行的小加、Agent 和屏幕守护后，可记录分时明细。"
+        return lead + "重启正在运行的桌宠、Agent 和屏幕守护后，可记录分时明细。"
     counts = d["notices"]
     if counts["posture"] or counts["distance"]:
         return lead + "下次切换任务时，可以顺手检查坐姿和视距。"

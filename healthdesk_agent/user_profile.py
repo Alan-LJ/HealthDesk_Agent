@@ -12,15 +12,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .pet_characters import CHARACTERS, DEFAULT_CHARACTER_ID, normalize_character_id
 from .pet_environment import read_environment_variable
 
 
 PROFILE_VERSION = 2
 PROMPT_VERSION = "persona-mvp-v1"
-DEFAULT_PET_NAME = "小加"
+DEFAULT_PET_NAME = CHARACTERS[DEFAULT_CHARACTER_ID].name
 _V1_DEFAULT_NAME = "小灵"
 _BUILTIN_NAMES = re.compile("|".join(map(re.escape, (DEFAULT_PET_NAME, _V1_DEFAULT_NAME))))
-DEFAULT_STYLE_DESCRIPTION = "温柔、亲近、略带俏皮，回复简短自然，不说教。"
+DEFAULT_STYLE_DESCRIPTION = CHARACTERS[DEFAULT_CHARACTER_ID].style
 
 
 def _utc_now() -> str:
@@ -60,6 +61,39 @@ class UserProfile:
     generation_note: str
     created_at: str
     updated_at: str
+    character_id: str = DEFAULT_CHARACTER_ID
+
+    def effective(self) -> "UserProfile":
+        """Resolve defaults for the current character without changing saved preferences."""
+
+        character_id = normalize_character_id(self.character_id)
+        character = CHARACTERS[character_id]
+        name = character.name if self.pet_name == DEFAULT_PET_NAME else self.pet_name
+        if (
+            self.style_description == DEFAULT_STYLE_DESCRIPTION
+            and character.style != DEFAULT_STYLE_DESCRIPTION
+        ):
+            # Built-in styles are always local. Never send a character switch to a model.
+            template = offline_profile(
+                name, character.style, generation_note="使用当前形象的内置风格"
+            )
+            return replace(
+                template,
+                character_id=character_id,
+                created_at=self.created_at,
+                updated_at=self.updated_at,
+            )
+        if name != self.pet_name:
+            # Keep the reviewed style, including LLM edits, when only the name follows.
+            return replace(
+                self,
+                character_id=character_id,
+                pet_name=name,
+                rewritten_style=personalize_text(self.rewritten_style, name),
+                persona_instructions=personalize_text(self.persona_instructions, name),
+                sample_greeting=personalize_text(self.sample_greeting, name),
+            )
+        return self if character_id == self.character_id else replace(self, character_id=character_id)
 
     @property
     def system_prompt(self) -> str:
@@ -67,7 +101,9 @@ class UserProfile:
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
-        payload["system_prompt"] = self.system_prompt
+        active = self.effective()
+        payload["character_id"] = active.character_id
+        payload["system_prompt"] = active.system_prompt
         return payload
 
     @classmethod
@@ -104,6 +140,7 @@ class UserProfile:
             generation_note=str(value.get("generation_note") or "本地资料"),
             created_at=str(value.get("created_at") or _utc_now()),
             updated_at=str(value.get("updated_at") or _utc_now()),
+            character_id=normalize_character_id(value.get("character_id")),
         )
 
 
@@ -208,7 +245,7 @@ class UserProfileStore:
 
 
 def load_active_profile() -> UserProfile:
-    return UserProfileStore().load_or_default()
+    return UserProfileStore().load_or_default().effective()
 
 
 def _strip_json_fence(value: str) -> str:
