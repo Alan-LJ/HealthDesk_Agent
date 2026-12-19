@@ -49,21 +49,30 @@ def test_external_art_is_opt_in_with_bundled_fallback(monkeypatch, tmp_path):
     assert pet_portraits._load_portrait(character)[0] == bundled
 
 
-@pytest.fixture
-def start_pet(tmp_path, monkeypatch):
-    real_tk = tk.Tk
-    windows = []
-
-    def withdrawn_root():
-        try:
-            root = real_tk()
-        except tk.TclError as exc:
+@pytest.fixture(scope="module")
+def tk_desktop():
+    # PhotoImages belong to a Tcl interpreter. Keep one interpreter and one
+    # real set of animation frames alive across the independent pet windows.
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        if os.name != "nt" and "display" in str(exc).lower():
             pytest.skip(f"No Tk display available: {exc}")
+        raise
+    try:
         root.withdraw()
-        windows.append(root)
-        return root
+        loader = companion.CompanionPetBase.__new__(companion.CompanionPetBase)
+        loader.root = root
+        yield root, loader._load_frames()
+    finally:
+        root.destroy()
 
-    monkeypatch.setattr(tk, "Tk", withdrawn_root)
+
+@pytest.fixture
+def start_pet(tmp_path, monkeypatch, tk_desktop):
+    root, frames = tk_desktop
+    monkeypatch.setattr(tk, "Tk", lambda: tk.Toplevel(root))
+    monkeypatch.setattr(HealthDeskPet, "_load_frames", lambda self: frames)
     original = tk.Toplevel.__init__
 
     def withdrawn_window(window, *args, **options):
@@ -78,9 +87,12 @@ def start_pet(tmp_path, monkeypatch):
     monkeypatch.setattr(companion.messagebox, "showwarning", Mock())
     UserProfileStore().save(default_profile())
     yield HealthDeskPet
-    for window in windows:
-        if window.children:
-            window.destroy()
+    # destroy() removes Python callbacks but leaves Tcl's timers queued.
+    for timer in root.tk.call("after", "info"):
+        root.tk.call("after", "cancel", timer)
+    for window in root.winfo_children():
+        window.destroy()
+    root.update_idletasks()
 
 
 def choose(pet, key):
@@ -89,6 +101,9 @@ def choose(pet, key):
 
 def test_launcher_reports_real_character_menu(start_pet, tmp_path):
     pet = start_pet()
+    assert sum(map(len, pet.frames.values())) == len(list(companion.ASSET_DIR.glob("*/*.png")))
+    assert all((frame.width(), frame.height()) == (192, 208)
+               for sequence in pet.frames.values() for frame in sequence)
     report = tmp_path / "ready.json"
     _report_pet_startup(pet, report)
     actual = json.loads(report.read_text(encoding="utf-8"))

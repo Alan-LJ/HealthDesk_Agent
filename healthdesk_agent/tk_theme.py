@@ -64,12 +64,16 @@ def _colorable_elements(style: ttk.Style) -> None:
     """Only replace Vista's hard-coded native paint surfaces, keeping its metrics."""
     if style.theme_use() != "vista" or "clam" not in style.theme_names():
         return
+    # Toplevel windows using the same interpreter share ttk elements.
+    registered = set(style.element_names())
     for widget, element in (
         ("TButton", "Button.border"), ("TEntry", "Entry.field"),
         ("TCombobox", "Combobox.field"), ("TNotebook", "Notebook.client"),
         ("TNotebook.Tab", "Notebook.tab"),
     ):
         name = "HealthDesk." + element
+        if name in registered:
+            continue
         style.element_create(name, "from", "clam", element)
         layout = list(_strip_native_fills(style.layout(widget)))
         layout[0] = (name, layout[0][1])
