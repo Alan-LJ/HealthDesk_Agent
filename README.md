@@ -1,6 +1,9 @@
 <div align="center">
   <img src="healthdesk_agent/assets/frames/waving/03.png" alt="桌宠小加挥手问好" width="106">
   <h1>HealthDesk Agent</h1>
+  <p><strong>以人为中心的多模态主动智能（Human-Centered Multimodal Proactive Intelligence）。</strong></p>
+  <p>硬件赋予智能体感知现实的能力，大模型赋予它理解情境的能力，而人文社科帮助我们回答智能体应该如何对待人。</p>
+  <p><strong>当 AI 越来越善于帮助人完成工作时，我也希望它越来越懂得关心正在工作的人。</strong></p>
   <h3>你专注工作，小加关心你的状态。</h3>
   <p><strong>HealthDesk remembers your routine, senses how you're doing, and proactively cares for you in ways that fit you.</strong></p>
   <p><strong>记住你的工作习惯，感知你的身心状态，在需要时，以你喜欢的方式主动关心。</strong></p>
