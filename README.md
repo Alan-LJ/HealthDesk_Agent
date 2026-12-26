@@ -1,6 +1,7 @@
 <div align="center">
   <img src="https://raw.githubusercontent.com/Alan-LJ/HealthDesk_Agent/0d8d450c9447bcc0b5d1200f0961d71b3b0ecf18/qi-wave.png" alt="齐先生手持书卷，挥手问好" width="106">
   <h1>HealthDesk Agent</h1>
+  <p><strong><a href="https://healthdesk-companion.royalcupcake128.chatgpt.site/">访问 HealthDesk 产品官网</a></strong></p>
   <p><strong>以人为中心的多模态主动智能（Human-Centered Multimodal Proactive Intelligence）。</strong></p>
   <p>硬件赋予智能体感知现实的能力，大模型赋予它理解情境的能力，而人文社科帮助我们回答智能体应该如何对待人。</p>
   <p><strong>当 AI 越来越善于帮助人完成工作时，我也希望它越来越懂得关心正在工作的人。</strong></p>
